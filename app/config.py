@@ -30,7 +30,29 @@ def api_key() -> str:
 
 VERSION = "0.1.0"
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./data/market_agent.db")
+def database_url(raw: str) -> str:
+    """Hosting services (Render, Neon, Supabase...) give postgres://user:pass@host/db?sslmode=require. This backend talks
+    to PostgreSQL through asyncpg: it needs postgresql+asyncpg://, ssl= instead of sslmode=, and knows no
+    channel_binding (the connection is still encrypted with ssl=require)."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    raw = (raw or "").strip()
+    for prefix in ("postgres://", "postgresql://"):
+        if raw.startswith(prefix):
+            raw = "postgresql+asyncpg://" + raw[len(prefix):]
+    if not raw.startswith("postgresql+asyncpg://"):
+        return raw
+    parts = urlsplit(raw)
+    query = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        if k == "sslmode":
+            query.append(("ssl", v))
+        elif k != "channel_binding":
+            query.append((k, v))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+DATABASE_URL = database_url(os.getenv("DATABASE_URL", "") or "sqlite+aiosqlite:///./data/market_agent.db")
 
 # The SmartAgentic ML Server: its /v1/finance routes (Kronos, FinBERT, LightGBM / XGBoost direction, Chronos-2 on
 # prices). No token while the ML server has no ML_FINANCE_TOKEN; if it sets one, ML_FINANCE_TOKEN here must match.

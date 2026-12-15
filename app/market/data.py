@@ -29,6 +29,47 @@ from . import symbols
 
 logger = logging.getLogger("market.data")
 
+
+class YahooRefusals(logging.Filter):
+    """yfinance logs every request Yahoo refuses at ERROR. Yahoo often refuses cloud servers' addresses (HTTP 401
+    "Invalid Crumb" / "User is unable to access this feature"), which is dozens of lines a minute on such a server.
+    Those lines are kept out of the log; when it happened is kept, and said once every 30 minutes in plain words.
+    The callers already handle the failure itself (company facts, search and history from Yahoo come back missing)."""
+
+    SAY_EVERY = 1800.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+        self.last = 0.0
+        self._said = 0.0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        text = record.getMessage()
+        if not any(w in text for w in ("HTTP Error 401", "Unauthorized", "Invalid Crumb", "unable to access this feature")):
+            return True
+        self.count += 1
+        self.last = time.time()
+        if self.last - self._said >= self.SAY_EVERY:
+            self._said = self.last
+            logger.warning(
+                "Yahoo Finance refuses requests from this server (HTTP 401; %d so far). Yahoo often refuses cloud "
+                "servers' addresses: company facts, results dates, fundamentals and search may be missing here. "
+                "Prices come from Upstox when UPSTOX_ACCESS_TOKEN is set.", self.count,
+            )
+        return False
+
+    def note(self) -> Optional[dict]:
+        """For /health: when Yahoo last refused this server, or None."""
+        if not self.count:
+            return None
+        return {"refused": self.count, "last": datetime.fromtimestamp(self.last, timezone.utc).isoformat(),
+                "why": "Yahoo Finance refuses this server's address (common on cloud servers)"}
+
+
+YAHOO_REFUSALS = YahooRefusals()
+logging.getLogger("yfinance").addFilter(YAHOO_REFUSALS)
+
 RETRY_PAUSES = (0.0, 1.0, 3.0)  # seconds before each attempt at Yahoo
 
 
@@ -216,7 +257,8 @@ class YahooMarketData:
         return {
             "provider": "yahoo",
             "covers": "NSE live, BSE about 15 minutes late, prices abroad about 10 minutes late; no MCX (set UPSTOX_ACCESS_TOKEN)",
-            "ok": True,
+            "ok": YAHOO_REFUSALS.note() is None or time.time() - YAHOO_REFUSALS.last > 600,
+            "yahoo": YAHOO_REFUSALS.note(),
         }
 
     async def candles(self, symbol: str) -> Candles:

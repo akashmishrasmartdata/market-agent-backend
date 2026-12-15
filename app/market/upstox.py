@@ -35,7 +35,7 @@ import numpy as np
 
 from .. import config
 from . import symbols
-from .data import Candles, LiveQuote, MarketDataError, YahooMarketData
+from .data import YAHOO_REFUSALS, Candles, LiveQuote, MarketDataError, YahooMarketData
 
 logger = logging.getLogger("market.upstox")
 
@@ -277,6 +277,7 @@ class UpstoxMarketData:
             "ok": self.last_error is None,
             "last_ok": datetime.fromtimestamp(self.last_ok, timezone.utc).isoformat() if self.last_ok else None,
             "error": self.last_error,
+            "yahoo": YAHOO_REFUSALS.note(),
         }
 
     def _lock(self, key: str) -> asyncio.Lock:

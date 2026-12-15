@@ -472,3 +472,32 @@ def test_upstox_blocked_by_the_network_is_told_plainly(client):
     client.app.add_api_route("/v1/test-upstox-down", boom)
     r = client.get("/v1/test-upstox-down")
     assert r.status_code == 502 and r.json()["detail"].startswith("Upstox could not be reached: this network cut") and r.json()["detail"].endswith("Try again in a minute.")
+
+
+def test_yahoo_refusing_a_cloud_server_is_one_plain_warning_not_a_flood(caplog):
+    import logging
+
+    from app.market.data import YAHOO_REFUSALS, YahooRefusals
+
+    assert YAHOO_REFUSALS in logging.getLogger("yfinance").filters
+    f = YahooRefusals()
+    yf_log = logging.getLogger("yfinance.test-refusals")
+    yf_log.addFilter(f)
+    with caplog.at_level(logging.INFO):
+        for _ in range(20):
+            yf_log.error('HTTP Error 401: {"finance":{"result":null,"error":{"code":"Unauthorized","description":"Invalid Crumb"}}}')
+        yf_log.error("some other yfinance problem")
+    texts = [r.getMessage() for r in caplog.records]
+    assert sum("Invalid Crumb" in t for t in texts) == 0  # the flood is gone
+    assert sum("Yahoo Finance refuses requests from this server" in t for t in texts) == 1  # said once
+    assert "some other yfinance problem" in texts  # other errors still show
+    assert f.count == 20 and f.note()["refused"] == 20
+
+
+def test_hosting_services_database_addresses_work_with_asyncpg():
+    from app.config import database_url
+
+    assert database_url("postgres://u:p@dpg-x.oregon-postgres.render.com/db") == "postgresql+asyncpg://u:p@dpg-x.oregon-postgres.render.com/db"
+    assert database_url("postgresql://u:p@ep-x.neon.tech/db?sslmode=require&channel_binding=require") == "postgresql+asyncpg://u:p@ep-x.neon.tech/db?ssl=require"
+    assert database_url("postgresql+asyncpg://u:p@market-agent-db:5432/market_agent") == "postgresql+asyncpg://u:p@market-agent-db:5432/market_agent"
+    assert database_url("sqlite+aiosqlite:///./data/x.db") == "sqlite+aiosqlite:///./data/x.db"
