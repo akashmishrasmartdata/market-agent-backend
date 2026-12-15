@@ -100,14 +100,24 @@ In `.env` on the server:
   `ant auth login` signs in one machine only and does not reach a server;
 - optional: `BACKEND_MEMORY=2g`.
 
-Put the data in before the backend starts for the first time:
+Also add `MONGO_PASSWORD=` (letters and digits, e.g. `openssl rand -hex 24`): the backend keeps its data in the
+compose's MongoDB.
+
+Put the data in before the backend starts for the first time: the dump goes into PostgreSQL, then it is copied into
+MongoDB:
 
 ```bash
 cd ~/Backend
-docker compose up -d market-agent-db
-sleep 10
+docker compose up -d --wait market-agent-db market-agent-mongo
 docker exec -i market-agent-db pg_restore -U market_agent -d market_agent --no-owner < ~/market_agent.dump
+docker compose build market-agent
+docker compose run --rm --no-deps market-agent python -m app.copy_to_mongo
 ```
+
+(If the laptop already runs on MongoDB, move that instead: `docker exec market-agent-mongo mongodump
+-u market_agent -p <MONGO_PASSWORD> --authenticationDatabase admin --db market_agent --archive > ~/market_agent.archive`
+on the laptop, and `docker exec -i market-agent-mongo mongorestore -u market_agent -p <MONGO_PASSWORD>
+--authenticationDatabase admin --archive < ~/market_agent.archive` on the server.)
 
 ## 4. Start it
 
@@ -169,10 +179,11 @@ cd ~/Backend && $C up -d --build
 
 To go back: `docker tag market-agent-backend:before-update market-agent-backend:0.1.0 && $C up -d --no-build`.
 
-**Back up the database** now and then:
+**Back up the database** now and then (`<MONGO_PASSWORD>` from `.env`):
 
 ```bash
-docker exec market-agent-db pg_dump -U market_agent -d market_agent -Fc > ~/backup-$(date +%F).dump
+docker exec market-agent-mongo mongodump -u market_agent -p <MONGO_PASSWORD> --authenticationDatabase admin \
+  --db market_agent --archive > ~/backup-$(date +%F).archive
 ```
 
 **Keep the free server.** Oracle may reclaim Always Free machines it sees as idle. Upgrading the account to Pay As You

@@ -10,7 +10,7 @@ live gate is open (see /governance); nothing here places a real order by itself.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -21,7 +21,7 @@ from .. import db
 from ..llm import LlmError
 from ..llm.pricing import cost_usd
 from ..security import require_api_key
-from ..trading import allocation, engines as engines_mod, lab, learning, portfolio as portfolio_mod, store
+from ..trading import allocation, engines as engines_mod, history, lab, learning, portfolio as portfolio_mod, store
 from ..trading import strategy as strategies
 from ..trading.engine import TraderConfig
 from ..trading.governance import Breakers, Governance, Limits
@@ -146,7 +146,7 @@ async def delete_agent(agent_id: str, request: Request) -> Response:
 
 def trade_out(t: db.TradingTrade, full: bool = False) -> dict:
     d = {
-        "id": t.id, "mode": t.mode, "status": t.status, "strategy_id": t.strategy_id, "strategy": t.strategy_name, "timeframe": t.timeframe,
+        "id": t.id, "agent_id": t.agent_id, "day": (history.ist_day(t.entry_time) or date.today()).isoformat(), "mode": t.mode, "status": t.status, "strategy_id": t.strategy_id, "strategy": t.strategy_name, "timeframe": t.timeframe,
         "symbol": t.symbol, "underlying": t.underlying, "sector": t.sector, "instrument": t.instrument, "side": t.side, "qty": t.qty, "lot": t.lot,
         "entry_price": t.entry_price, "watch_entry": t.watch_entry, "stop": t.stop, "target": t.target, "cur_stop": t.cur_stop,
         "entry_time": _iso(t.entry_time), "exit_time": _iso(t.exit_time), "exit_price": t.exit_price, "exit_reason": t.exit_reason,
@@ -171,11 +171,82 @@ async def trades(agent_id: str, status: Optional[str] = None, mode: str = "live"
 
 @router.get("/trades/{trade_id}")
 async def trade(trade_id: str) -> dict:
+    """One trade's full report: its numbers, why it was taken and closed in words, the money, the orders and the
+    timeline, besides the decision and the review as the trader saved them."""
     async with db.sessions()() as s:
         t = await s.get(db.TradingTrade, trade_id)
-    if t is None:
-        raise HTTPException(404, "That trade does not exist.")
-    return trade_out(t, full=True)
+        if t is None:
+            raise HTTPException(404, "That trade does not exist. It may have been deleted with its trader.")
+        agent = await s.get(db.TradingAgent, t.agent_id)
+        orders = (await s.execute(select(db.TradingOrder).where(db.TradingOrder.trade_id == t.id).order_by(db.TradingOrder.created_at))).scalars().all()
+        start, end = history.window(t)
+        logged = (
+            await s.execute(
+                select(db.TradingEvent)
+                .where(db.TradingEvent.agent_id == t.agent_id, db.TradingEvent.mode == t.mode, db.TradingEvent.at >= start, db.TradingEvent.at <= end)
+                .order_by(db.TradingEvent.at)
+                .limit(2000)
+            )
+        ).scalars().all()
+    mine = [e for e in logged if (e.data or {}).get("trade_id") == t.id]
+    out = trade_out(t, full=True)
+    out.update(
+        {
+            "agent": agent.name if agent else None,
+            "held_minutes": history._held_minutes(t),
+            "story": history.story(t),
+            "money": history.money(t),
+            "orders": [order_out(o) for o in orders],
+            "timeline": history.timeline(t, orders, mine),
+            "partials": (t.track or {}).get("partials") or [],
+        }
+    )
+    return out
+
+
+@router.get("/history")
+async def trade_history(
+    days: int = 30, start: Optional[date] = None, end: Optional[date] = None, agent_id: Optional[str] = None, outcome: Optional[str] = None,
+    q: Optional[str] = None, mode: str = "live",
+) -> dict:
+    """Every trade of every trader (or one), grouped by IST day, with each day's totals and the totals of the range.
+    days=0 means from the first trade; start / end (YYYY-MM-DD, IST) override days. outcome: win | loss | open."""
+    today = history.ist_day(datetime.now(timezone.utc))
+    end = end or today
+    if start is None and days > 0:
+        start = end - timedelta(days=days - 1)
+    async with db.sessions()() as s:
+        query = select(db.TradingTrade).where(db.TradingTrade.mode == mode, db.TradingTrade.entry_time < history.ist_start(end + timedelta(days=1)))
+        if start is not None:
+            query = query.where(db.TradingTrade.entry_time >= history.ist_start(start))
+        if agent_id:
+            query = query.where(db.TradingTrade.agent_id == agent_id)
+        rows = (await s.execute(query.order_by(desc(db.TradingTrade.entry_time)).limit(5000))).scalars().all()
+        agents = (await s.execute(select(db.TradingAgent.id, db.TradingAgent.name))).all()
+    names = {i: n for i, n in agents}
+    trades = []
+    for t in rows:
+        d = trade_out(t)
+        d["agent"] = names.get(t.agent_id, "deleted trader")
+        d["held_minutes"] = history._held_minutes(t)
+        trades.append(d)
+    if outcome == "win":
+        trades = [t for t in trades if t["status"] == "closed" and (t["net"] or 0) > 0]
+    elif outcome == "loss":
+        trades = [t for t in trades if t["status"] == "closed" and (t["net"] or 0) < 0]
+    elif outcome == "open":
+        trades = [t for t in trades if t["status"] == "open"]
+    if q and q.strip():
+        needle = q.strip().lower()
+        trades = [t for t in trades if any(needle in (t.get(k) or "").lower() for k in ("symbol", "underlying", "strategy", "agent", "exit_reason"))]
+    return {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat(),
+        "totals": history.summary(trades),
+        "days": history.by_day(trades),
+        "agents": [{"id": i, "name": n} for i, n in agents],
+        "capped": len(rows) >= 5000,
+    }
 
 
 @router.get("/agents/{agent_id}/events")

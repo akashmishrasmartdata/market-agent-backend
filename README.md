@@ -310,16 +310,16 @@ documentation and has **not** been run against a real account; start with the sm
 
 ## Run it
 
-**Docker** (with its own PostgreSQL):
+**Docker** (with its own MongoDB):
 
 ```bash
-cp .env.example .env    # BACKEND_API_KEY, POSTGRES_PASSWORD, ML_SERVER_URL, ANTHROPIC_API_KEY
+cp .env.example .env    # BACKEND_API_KEY, MONGO_PASSWORD, POSTGRES_PASSWORD, ML_SERVER_URL, ANTHROPIC_API_KEY
 docker compose up -d --build
 curl http://127.0.0.1:9400/health
 ```
 
-`docker compose logs -f market-agent` follows the log; `docker compose down` stops it and keeps the database (its
-volume); `docker compose down -v` deletes the database too. The API listens on `127.0.0.1:9400` only. An ML server on
+`docker compose logs -f market-agent` follows the log; `docker compose down` stops it and keeps the databases (their
+volumes); `docker compose down -v` deletes the databases too. The API listens on `127.0.0.1:9400` only. An ML server on
 the same machine is `ML_SERVER_URL=http://host.docker.internal:<port>`, and it must listen on Docker's bridge address
 (`--host 172.17.0.1`), not on `127.0.0.1`. In Docker, Claude needs `ANTHROPIC_API_KEY`: `ant auth login` signs in
 this machine only and is not copied into containers.
@@ -333,27 +333,31 @@ address Render gives it (`RENDER_EXTERNAL_URL`), so the call counts as a visit; 
 It cannot wake a service that is already asleep (after a Render restart the first request does). Render's 750 free
 hours a month cover one service running all month (744 hours), not two.
 
-**MongoDB (e.g. Atlas)** instead of PostgreSQL: with `MONGODB_URL` set, every table is a MongoDB collection
-(`app/mongo.py` runs the same queries there) and `DATABASE_URL` is not used. `/health` then shows
-`"database_kind": "mongodb"`. The switch, with the data:
+**The database.** With `MONGODB_URL` set, every table is a MongoDB collection (`app/mongo.py` runs the same queries
+there) and `DATABASE_URL` is not used; `/health` shows `"database_kind": "mongodb"`. In Docker that is the compose's
+own MongoDB container (volume `market-agent-mongo`, password `MONGO_PASSWORD`, on `127.0.0.1:27019` of the machine
+only), unless `.env` sets another `MONGODB_URL`. Without Docker and without `MONGODB_URL`: SQLite in `./data`.
 
-1. In Atlas: a cluster (the free M0 holds 512 MB; this backend's data is a few MB), a database user, and under
-   Network Access the addresses that connect (a Render backend has no fixed address: `0.0.0.0/0`, the password then
-   protects it). Copy the connection string from Connect -> Drivers.
-2. Put `MONGODB_URL=<that string>` in `.env` (and `MONGODB_DB` if the string names no database).
-3. Copy the data before any backend starts on the empty database (a backend that finds no agent creates the default
-   one). The copy reads the SQL database, never changes it, and stops if MongoDB already holds data (`--merge` adds
-   to it, same id = replaced; `--check` only counts):
+**From PostgreSQL to MongoDB, once.** The data from before MongoDB stays in the PostgreSQL container. Copy it before
+the backend first starts on the empty MongoDB (a backend that finds no agent creates the default one). The copy reads
+PostgreSQL, never changes it, and stops if MongoDB already holds data (`--merge` adds to it, same id = replaced;
+`--check` only counts):
 
-   ```bash
-   docker compose build market-agent
-   docker compose stop market-agent
-   docker compose run --rm --no-deps market-agent python -m app.copy_to_mongo
-   docker compose up -d market-agent
-   ```
+```bash
+docker compose build market-agent
+docker compose stop market-agent
+docker compose up -d --wait market-agent-mongo
+docker compose run --rm --no-deps market-agent python -m app.copy_to_mongo
+docker compose up -d market-agent
+```
 
-   Without Docker: `COPY_FROM=<the SQL database URL> .venv/bin/python -m app.copy_to_mongo`.
-4. Elsewhere (e.g. Render): the same `MONGODB_URL` in its environment.
+Without Docker: `COPY_FROM=<the SQL database URL> MONGODB_URL=<...> .venv/bin/python -m app.copy_to_mongo`.
+
+**MongoDB Atlas** (or any MongoDB on the internet) is the way for a host that runs no containers of yours, such as
+Render: the compose's MongoDB lives on its own machine only. In Atlas: a cluster (the free M0 holds 512 MB; this
+backend's data is a few MB), a database user, and under Network Access the addresses that connect (Render has no
+fixed address: `0.0.0.0/0`, the password then protects it). Put the string from Connect -> Drivers in `MONGODB_URL`,
+copy the data in as above, then give Render the same `MONGODB_URL`.
 
 Only one backend per database may run the background work (schedules, alerts, paper orders, the traders): any
 other backend on the same database gets `SCHEDULER_ENABLED=off`. Schedules are claimed safely by several backends,
