@@ -1,0 +1,117 @@
+"""Settings, all from environment variables (see .env.example). Read once at import; tests set them before."""
+
+from __future__ import annotations
+
+import os
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _on(name: str, default: str = "on") -> bool:
+    return os.getenv(name, default).strip().lower() not in ("0", "off", "false", "no", "")
+
+
+def api_key() -> str:
+    """Every /v1 call carries it in X-API-Key. Read on every call so tests can change it. Empty = /v1 is closed."""
+    return os.getenv("BACKEND_API_KEY", "")
+
+
+VERSION = "0.1.0"
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./data/market_agent.db")
+
+# The SmartAgentic ML Server: its /v1/finance routes (Kronos, FinBERT, LightGBM / XGBoost direction, Chronos-2 on
+# prices). No token while the ML server has no ML_FINANCE_TOKEN; if it sets one, ML_FINANCE_TOKEN here must match.
+ML_SERVER_URL = os.getenv("ML_SERVER_URL", "http://127.0.0.1:9351").rstrip("/")
+ML_FINANCE_TOKEN = os.getenv("ML_FINANCE_TOKEN", "")
+ML_TIMEOUT_SECONDS = _float("ML_TIMEOUT_SECONDS", 180)
+
+# The agent's LLM (the Supervisor): plans the steps, calls the specialists, explains. Numbers never come from it.
+#   anthropic (default): ANTHROPIC_API_KEY, or a profile from `ant auth login`
+#   openai: OPENAI_API_KEY        ollama: a local Ollama (OpenAI-compatible API) at OLLAMA_BASE_URL, $0 per request
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic").strip().lower()
+LLM_MODEL = os.getenv("LLM_MODEL", "")  # empty = the provider's default (anthropic: claude-opus-5-5)
+LLM_EFFORT = os.getenv("LLM_EFFORT", "medium")  # anthropic: low | medium | high | xhigh | max
+LLM_MAX_TOKENS = _int("LLM_MAX_TOKENS", 16000)
+LLM_TIMEOUT_SECONDS = _float("LLM_TIMEOUT_SECONDS", 300)
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+
+# The agent loop.
+MAX_ROUNDS = _int("AGENT_MAX_ROUNDS", 8)
+MAX_PARALLEL_CALLS = _int("AGENT_MAX_PARALLEL_CALLS", 4)
+SKILL_TIMEOUT_SECONDS = _float("SKILL_TIMEOUT_SECONDS", 240)
+HISTORY_MESSAGES = _int("AGENT_HISTORY_MESSAGES", 20)
+RESULT_CHARS = _int("AGENT_RESULT_CHARS", 8000)
+
+# Schedules (e.g. a daily market analysis before the open) and the daily check of past predictions.
+SCHEDULER_ENABLED = _on("SCHEDULER_ENABLED")
+SCHEDULER_TICK_SECONDS = _int("SCHEDULER_TICK_SECONDS", 30)
+
+# Market data: Yahoo Finance (yfinance) daily candles, cached for a few minutes. NSE symbols end in .NS (BSE .BO).
+MARKET_TIMEZONE = os.getenv("MARKET_TIMEZONE", "Asia/Kolkata")
+MARKET_CACHE_SECONDS = _int("MARKET_CACHE_SECONDS", 600)
+# Upstox (NSE, BSE and MCX straight from the exchanges, live): the owner's Analytics Token, read-only and valid a year,
+# made at https://account.upstox.com/developer/apps#analytics. Empty = Yahoo Finance only (no MCX).
+UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+# Live prices (the latest trade, for the dashboard and quotes): kept this many seconds, so many viewers cost one request.
+LIVE_CACHE_SECONDS = _int("LIVE_CACHE_SECONDS", 10)
+HISTORY_YEARS = _int("HISTORY_YEARS", 5)
+
+# News: Google News RSS search ({query} is filled in), plus any extra RSS feeds (comma-separated), filtered by name.
+NEWS_RSS_SEARCH = os.getenv(
+    "NEWS_RSS_SEARCH", "https://news.google.com/rss/search?q={query}+when:{days}d&hl=en-IN&gl=IN&ceid=IN:en"
+)
+NEWS_EXTRA_FEEDS = [u.strip() for u in os.getenv("NEWS_EXTRA_FEEDS", "").split(",") if u.strip()]
+NEWS_CACHE_SECONDS = _int("NEWS_CACHE_SECONDS", 900)
+
+# Price models the forecast uses by default (any of the ML server's finance price models). Kronos-mini is the
+# fastest; add kronos-small / kronos-base / timesfm-2.5 per request or here.
+FORECAST_MODELS = [m.strip() for m in os.getenv("FORECAST_MODELS", "kronos-mini,chronos-2").split(",") if m.strip()]
+FORECAST_LOOKBACK = _int("FORECAST_LOOKBACK", 256)
+FORECAST_SAMPLES = _int("FORECAST_SAMPLES", 16)
+FORECAST_BACKTEST_WINDOWS = _int("FORECAST_BACKTEST_WINDOWS", 4)
+
+# A schedule that was due while the backend was down runs only if it is at most this late; older ones are skipped
+# (a pre-market report is no use at noon) and shown as "missed".
+SCHEDULE_GRACE_MINUTES = _int("SCHEDULE_GRACE_MINUTES", 30)
+# How long a claimed schedule run may take before another worker may claim it again.
+SCHEDULE_CLAIM_MINUTES = _int("SCHEDULE_CLAIM_MINUTES", 30)
+# Past predictions are checked against the real closes this often.
+EVALUATE_EVERY_MINUTES = _int("EVALUATE_EVERY_MINUTES", 60)
+
+# Alerts (app/alerts.py): checked on every live trade (Upstox feed) and, every ALERT_POLL_SECONDS, on the latest prices.
+# Where they are sent besides the dashboard: app/notify.py (Telegram, email, WhatsApp; keys only in this .env).
+ALERTS_ENABLED = _on("ALERTS_ENABLED")
+ALERT_POLL_SECONDS = _int("ALERT_POLL_SECONDS", 20)
+# The dashboard's address, for "open in the dashboard" links in messages (e.g. http://localhost:5400). Empty = none.
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip().rstrip("/")
+
+# Paper portfolios (app/paper.py): how often pending orders, signal exits and the signals portfolios are worked.
+PAPER_TICK_SECONDS = _int("PAPER_TICK_SECONDS", 15)
+
+# The autonomous intraday paper-trading agents (app/trading): agents that were running are started again after a
+# restart, with their open positions. Off = they stay stopped until started from the dashboard.
+TRADING_ENABLED = _on("TRADING_ENABLED")
+# Real orders through a broker (app/trading/broker.py): OFF unless LIVE_TRADING_ENABLED=1. Even then a trader sends
+# real orders only after it is switched to the broker in its settings AND live trading is allowed for it on the Safety
+# page (typed confirmation). Upstox's Analytics Token is read-only: orders need the daily OAuth access token.
+LIVE_TRADING_ENABLED = _on("LIVE_TRADING_ENABLED", "off")
+UPSTOX_TRADING_TOKEN = os.getenv("UPSTOX_TRADING_TOKEN", "").strip()
+
+# On first start, with no agent in the database, create the Stock Market Intelligence agent (app/agent/defaults.py).
+SEED_DEFAULT_AGENT = _on("SEED_DEFAULT_AGENT")
+
+# Browsers allowed to call the API (comma-separated origins, e.g. http://localhost:5173). Empty = none.
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]

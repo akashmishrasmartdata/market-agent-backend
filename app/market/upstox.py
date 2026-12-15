@@ -1,0 +1,572 @@
+"""
+Upstox market data (https://upstox.com/developer/api-documentation): live prices and daily candles straight from NSE,
+BSE, MCX and NSE currency futures, read with the owner's Analytics Token (UPSTOX_ACCESS_TOKEN: read-only, valid one year, made at
+https://account.upstox.com/developer/apps#analytics; market data needs no static IP).
+
+Symbols stay Yahoo-style everywhere else in the backend:
+- RELIANCE.NS -> NSE_EQ|<ISIN>, RELIANCE.BO (or 500325.BO) -> BSE_EQ|<ISIN>, from Upstox's daily instrument files;
+- ^NSEI, ^NSEBANK, ^BSESN... (symbols.INDICES) -> NSE_INDEX|... / BSE_INDEX|...;
+- GOLD.MCX, SILVER.MCX, CRUDEOIL.MCX... and USDINR.CDS, EURINR.CDS... (symbols.FUTURES) -> the nearest monthly futures
+  contract (MCX_FO from the MCX file, NCD_FO from the NSE file; it rolls to the next contract after its last trading
+  day, like GOLD1! on charting sites). Its history is that contract's own: Upstox gives expired contracts only to
+  Upstox Plus, and not for MCX.
+
+Indian markets only: a symbol not listed in India (US shares, S&P 500, COMEX...) is refused. Company facts and the
+name search come from Yahoo (data.YahooMarketData), search filtered to NSE/BSE, and so does an NSE/BSE price when
+Upstox fails (token expired, rate limit, outage). Futures have no other source: an Upstox failure there is said
+plainly. Exchange rates (=X) stay reachable for converting a company's reported figures.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+import logging
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import httpx
+import numpy as np
+
+from .. import config
+from . import symbols
+from .data import Candles, LiveQuote, MarketDataError, YahooMarketData
+
+logger = logging.getLogger("market.upstox")
+
+IST = ZoneInfo("Asia/Kolkata")
+API = "https://api.upstox.com"
+BOD_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"  # public, refreshed ~06:00 IST
+QUOTES_PER_CALL = 500  # Upstox's limit for a market quote request
+AT_ONCE = 4  # requests in flight (Upstox allows 50 a second, 500 a minute)
+
+INDEX_KEYS = {sym: key for sym, (key, _) in symbols.INDICES.items()}
+INDEX_FUTURES = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}  # index futures the trading agent can paper-trade
+
+# Regular hours in IST, (open, close). MCX's evening close follows US daylight saving (23:30 or 23:55): the later one.
+# CDS = NSE currency derivatives.
+HOURS = {"NSE": ((9, 15), (15, 30)), "BSE": ((9, 15), (15, 30)), "MCX": ((9, 0), (23, 55)), "CDS": ((9, 0), (17, 0))}
+
+# Chart intervals: name -> (Upstox unit, size, calendar days shown). Upstox gives at most a month of 1-15 minute
+# candles a request and a quarter of longer ones (from 2022), so a longer span is asked in pieces; today's candles come
+# from its intraday endpoint.
+INTERVALS = {
+    "1m": ("minutes", 1, 7), "3m": ("minutes", 3, 20), "5m": ("minutes", 5, 30), "10m": ("minutes", 10, 60),
+    "15m": ("minutes", 15, 60), "30m": ("minutes", 30, 120), "1h": ("hours", 1, 365),
+}
+BARS_CACHE_SECONDS = 600  # earlier days' bars (they do not change)
+TODAY_CACHE_SECONDS = 15  # today's bars
+
+TOKEN_HELP = (
+    "make a new Analytics Token at account.upstox.com/developer/apps#analytics and put it in Backend/.env as "
+    "UPSTOX_ACCESS_TOKEN, then restart the backend"
+)
+
+
+def unreachable(exc: Exception) -> str:
+    """Why Upstox could not be reached, in plain words. A connection cut while it is being set up (reset during the TLS
+    handshake) while other sites work is what a network firewall that blocks upstox.com does."""
+    text = str(exc).lower()
+    if isinstance(exc, httpx.ConnectError) and any(w in text for w in ("reset by peer", "ssl", "eof", "handshake")):
+        return ("Upstox could not be reached: this network cut the connection to upstox.com (usually a firewall that "
+                "blocks the site). Check that upstox.com opens in a browser on this network, or use another network")
+    return f"Upstox could not be reached ({type(exc).__name__})"
+
+
+class UpstoxError(Exception):
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class Instrument:
+    key: str  # Upstox instrument key, e.g. NSE_EQ|INE002A01018
+    exchange: str  # NSE, BSE, MCX or CDS (NSE currency futures): sets the trading hours
+    name: str
+    currency: str  # "INR", or "" for an index (points)
+    unit: str = ""  # futures: what the price is per (e.g. "per 10 g", "per $1")
+    contract: str = ""  # futures: the contract, e.g. "GOLD FUT 05 FEB 27"
+
+
+# --- pure helpers (tested without the network) ----------------------------------------------------------------------
+
+
+def session_open(exchange: str, now: datetime) -> bool:
+    """Within the exchange's regular hours on a weekday (holidays are caught by the last trade's age)."""
+    local = now.astimezone(IST)
+    if local.weekday() >= 5:
+        return False
+    (oh, om), (ch, cm) = HOURS[exchange]
+    return (oh, om) <= (local.hour, local.minute) < (ch, cm)
+
+
+def session_over(exchange: str, day: date, now: datetime) -> bool:
+    """Is `day`'s session finished (15 minutes after its close, so the closing figures are final)?"""
+    local = now.astimezone(IST)
+    if day != local.date():
+        return day < local.date()
+    ch, cm = HOURS[exchange][1]
+    return local >= datetime(local.year, local.month, local.day, ch, cm, tzinfo=IST) + timedelta(minutes=15)
+
+
+def book_day(now: datetime) -> date:
+    """The instrument files are rebuilt around 06:00 IST: before 06:30 the day's file is yesterday's."""
+    return (now.astimezone(IST) - timedelta(hours=6, minutes=30)).date()
+
+
+def parse_book(rows: List[dict]) -> dict:
+    """An exchange's instrument file -> what the symbols need: equities by trading symbol (BSE also by its numeric
+    code), as (key, name); and the monthly futures of symbols.FUTURES by underlying (MCX commodities, NSE currencies),
+    as [(last trading time ms, key, contract)] soonest first. Weekly contracts are left out (thinly traded)."""
+    eq: Dict[str, tuple] = {}
+    fut: Dict[str, list] = {}
+    idx: Dict[str, list] = {}
+    wanted = {(seg, u) for seg, u, _, _ in symbols.FUTURES.values()}
+    for r in rows:
+        seg, key = r.get("segment"), r.get("instrument_key")
+        if not key:
+            continue
+        if seg == "NSE_FO" and r.get("instrument_type") == "FUT" and r.get("underlying_symbol") in INDEX_FUTURES:
+            last = int(r.get("last_trading_date") or r.get("expiry") or 0)
+            idx.setdefault(r["underlying_symbol"], []).append((last, key, str(r.get("trading_symbol") or key), int(r.get("lot_size") or 1)))
+            continue
+        if seg in ("NSE_EQ", "BSE_EQ"):
+            name = str(r.get("short_name") or r.get("name") or "")
+            names = [str(r.get("trading_symbol") or "").upper()]
+            if seg == "BSE_EQ" and r.get("exchange_token"):
+                names.append(str(r["exchange_token"]))
+            for n in filter(None, names):
+                # The equity line wins over a bond or other listing with the same symbol.
+                if n not in eq or r.get("instrument_type") in ("EQ", "A", "B"):
+                    eq[n] = (key, name or n)
+        elif r.get("instrument_type") == "FUT" and (seg, r.get("underlying_symbol")) in wanted and not r.get("weekly"):
+            last = int(r.get("last_trading_date") or r.get("expiry") or 0)
+            fut.setdefault(r["underlying_symbol"], []).append((last, key, str(r.get("trading_symbol") or key)))
+    for v in list(fut.values()) + list(idx.values()):
+        v.sort()
+    return {"eq": eq, "fut": fut, "idx_fut": idx}
+
+
+def front(contracts: List[tuple], now: datetime) -> Optional[tuple]:
+    """The nearest futures contract still trading (its last trading time not yet passed)."""
+    ms = now.timestamp() * 1000
+    return next((c for c in contracts if c[0] > ms), None)
+
+
+def candles_from(symbol: str, inst: Instrument, rows: List[list], now: datetime) -> Candles:
+    """Upstox daily candles ([time, open, high, low, close, volume, oi], any order) -> Candles, one per day, oldest
+    first, without a session that is still running."""
+    by_day: Dict[date, tuple] = {}
+    for r in rows:
+        try:
+            d = date.fromisoformat(str(r[0])[:10])  # e.g. 2026-12-11T00:00:00+05:30 (IST)
+            o, h, lo, c = (float(x) for x in r[1:5])
+            v = float(r[5] or 0) if len(r) > 5 else 0.0
+        except (TypeError, ValueError, IndexError):
+            continue
+        if c > 0:
+            by_day[d] = (o, h, lo, c, v)
+    days = sorted(by_day)
+    if inst.contract:
+        # A futures contract is listed months before it trades: until its first trade Upstox repeats a placeholder
+        # price with no volume. Those days are not prices.
+        while days and by_day[days[0]][4] <= 0:
+            days.pop(0)
+    dropped = bool(days) and not session_over(inst.exchange, days[-1], now)
+    if dropped:
+        days = days[:-1]
+    if len(days) < 2:
+        raise MarketDataError(f"too little price history for {symbol} on Upstox ({len(days)} days)")
+    a = np.array([by_day[d] for d in days], float)
+    name = f"{inst.name} · {inst.contract}" if inst.contract else inst.name
+    return Candles(
+        symbol=symbol, dates=days, open=a[:, 0], high=a[:, 1], low=a[:, 2], close=a[:, 3], volume=a[:, 4],
+        currency=inst.currency, name=name, dropped_in_progress=dropped, unit=inst.unit,
+    )
+
+
+def bars_from(rows: List[list]) -> Dict[int, list]:
+    """Upstox candles ([time, open, high, low, close, volume, oi], any order) -> {epoch seconds: [t, o, h, l, c, v]}."""
+    out: Dict[int, list] = {}
+    for r in rows:
+        try:
+            t = int(datetime.fromisoformat(str(r[0])).timestamp())
+            o, h, lo, c = (float(x) for x in r[1:5])
+            v = float(r[5] or 0) if len(r) > 5 else 0.0
+        except (TypeError, ValueError, IndexError):
+            continue
+        if c > 0:
+            out[t] = [t, o, h, lo, c, v]
+    return out
+
+
+def pieces(frm: date, to: date, days: int) -> List[Tuple[date, date]]:
+    """[frm, to] in spans of at most `days` days (each (from, to), both included), newest first."""
+    out = []
+    end = to
+    while end >= frm:
+        start = max(frm, end - timedelta(days=days - 1))
+        out.append((start, end))
+        end = start - timedelta(days=1)
+    return out
+
+
+def live_from(entry: dict, symbol: str, inst: Instrument, now: datetime) -> Optional[LiveQuote]:
+    """One entry of Upstox's full market quote -> LiveQuote. The previous close is cp when given, else the last price
+    less net_change (the change from yesterday's close)."""
+    try:
+        price = float(entry["last_price"])
+        if entry.get("cp"):
+            prev = float(entry["cp"])
+        else:
+            prev = price - float(entry["net_change"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if price <= 0 or prev <= 0:
+        return None
+    try:
+        traded = datetime.fromtimestamp(int(entry["last_trade_time"]) / 1000, timezone.utc)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        traded = now
+    if traded.year < 2000:  # "0" for an instrument that has not traded
+        traded = now
+    is_open = session_open(inst.exchange, now) and now - traded < timedelta(minutes=20)
+    return LiveQuote(symbol=symbol, price=price, previous_close=prev, time=traded, currency=inst.currency, market_open=is_open, unit=inst.unit)
+
+
+# --- the market data source ----------------------------------------------------------------------------------------
+
+
+class UpstoxMarketData:
+    """MarketData from Upstox for Indian exchanges, Yahoo for the rest (and for NSE/BSE when Upstox fails)."""
+
+    def __init__(
+        self,
+        token: str = config.UPSTOX_ACCESS_TOKEN,
+        fallback=None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        years: int = config.HISTORY_YEARS,
+        cache_seconds: int = config.MARKET_CACHE_SECONDS,
+    ) -> None:
+        self.token = token
+        self.yahoo = fallback if fallback is not None else YahooMarketData()
+        self._transport = transport
+        self.years = min(years, 10)  # Upstox gives up to a decade of daily candles in one request
+        self.cache_seconds = cache_seconds
+        self._books: Dict[str, Tuple[date, dict]] = {}
+        self._candles: Dict[str, Tuple[str, Candles]] = {}  # symbol -> (instrument key, candles): a roll refetches
+        self._live: Dict[str, Tuple[float, LiveQuote]] = {}
+        self._bars: Dict[tuple, tuple] = {}  # (symbol, interval, days) -> ((key, day), fetched at, {t: bar}) for earlier days
+        self._today: Dict[tuple, tuple] = {}  # (symbol, interval) -> (key, fetched at, {t: bar}) for today
+        self._timings: Dict[date, tuple] = {}  # day -> (open, close) in UTC, or () when closed
+        self._locks: Dict[str, asyncio.Lock] = {}
+        self._sem: Optional[asyncio.Semaphore] = None
+        self.last_ok: Optional[float] = None
+        self.last_error: Optional[str] = None
+
+    def describe(self) -> dict:
+        return {
+            "provider": "upstox",
+            "covers": "NSE, BSE, MCX and NSE currency futures, live (Indian markets only); company facts and search from Yahoo Finance",
+            "ok": self.last_error is None,
+            "last_ok": datetime.fromtimestamp(self.last_ok, timezone.utc).isoformat() if self.last_ok else None,
+            "error": self.last_error,
+        }
+
+    def _lock(self, key: str) -> asyncio.Lock:
+        if key not in self._locks:
+            self._locks[key] = asyncio.Lock()
+        return self._locks[key]
+
+    # --- HTTP ------------------------------------------------------------------------------------------------------
+
+    def _fail(self, message: str, status: Optional[int] = None) -> UpstoxError:
+        self.last_error = message
+        return UpstoxError(message, status)
+
+    async def _get(self, path: str, params: Optional[dict] = None, timeout: float = 20.0) -> dict:
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(AT_ONCE)
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {self.token}"}
+        try:
+            async with self._sem:
+                async with httpx.AsyncClient(base_url=API, timeout=timeout, transport=self._transport, headers=headers) as client:
+                    r = await client.get(path, params=params)
+        except httpx.TimeoutException as exc:
+            raise self._fail(f"Upstox did not answer within {int(timeout)} s") from exc
+        except httpx.HTTPError as exc:
+            raise self._fail(unreachable(exc)) from exc
+        if r.status_code == 401:
+            raise self._fail(f"Upstox refused the token (expired or revoked): {TOKEN_HELP}", 401)
+        if r.status_code == 429:
+            raise self._fail("Upstox's rate limit was reached; prices come from Yahoo for a moment", 429)
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if r.status_code >= 400 or body.get("status") != "success":
+            errors = body.get("errors") or [{}]
+            detail = errors[0].get("message") or r.text[:200]
+            raise self._fail(f"Upstox {r.status_code}: {detail}", r.status_code)
+        self.last_ok, self.last_error = time.time(), None
+        return body.get("data") or {}
+
+    async def _book(self, exchange: str) -> dict:
+        """The exchange's instruments (NSE, BSE or MCX; NSE's file also holds its currency futures), downloaded once a day."""
+        today = book_day(datetime.now(timezone.utc))
+        hit = self._books.get(exchange)
+        if hit and hit[0] == today:
+            return hit[1]
+        async with self._lock(f"book:{exchange}"):
+            hit = self._books.get(exchange)
+            if hit and hit[0] == today:
+                return hit[1]
+            try:
+                async with httpx.AsyncClient(timeout=60.0, transport=self._transport) as client:
+                    r = await client.get(BOD_URL.format(exchange))
+                r.raise_for_status()
+                book = await asyncio.to_thread(lambda: parse_book(json.loads(gzip.decompress(r.content))))
+            except Exception as exc:  # noqa: BLE001 - yesterday's list still maps symbols
+                if hit:
+                    logger.warning("Upstox %s instruments not refreshed, using yesterday's: %s", exchange, exc)
+                    return hit[1]
+                raise self._fail(f"Upstox's {exchange} instrument list could not be read ({type(exc).__name__})") from exc
+            self._books[exchange] = (today, book)
+            return book
+
+    # --- symbols ---------------------------------------------------------------------------------------------------
+
+    async def instrument(self, symbol: str) -> Optional[Instrument]:
+        """The Upstox instrument behind a symbol, or None when Upstox does not carry it."""
+        if symbol in INDEX_KEYS:
+            key = INDEX_KEYS[symbol]
+            return Instrument(key, key.split("_")[0], symbols.INDICES[symbol][1], "")
+        if symbol.endswith((".NS", ".BO")):
+            exchange = "NSE" if symbol.endswith(".NS") else "BSE"
+            hit = (await self._book(exchange))["eq"].get(symbol[:-3].upper())
+            return Instrument(hit[0], exchange, hit[1], "INR") if hit else None
+        if symbol in symbols.FUTURES:
+            seg, underlying, name, unit = symbols.FUTURES[symbol]
+            book, exchange = ("MCX", "MCX") if seg == "MCX_FO" else ("NSE", "CDS")
+            contract = front((await self._book(book))["fut"].get(underlying, []), datetime.now(timezone.utc))
+            if contract is None:
+                raise MarketDataError(f"no {underlying} futures contract is trading on {book} today")
+            return Instrument(contract[1], exchange, name, "INR", unit, contract[2])
+        return None
+
+    async def _resolve(self, symbol: str) -> Optional[Instrument]:
+        """instrument(), with an Upstox failure turned into None for NSE/BSE (Yahoo answers) and an error for futures."""
+        if not allowed(symbol):
+            raise MarketDataError(symbols.not_indian(symbol))
+        try:
+            return await self.instrument(symbol)
+        except UpstoxError as exc:
+            if symbol in symbols.FUTURES:
+                raise MarketDataError(f"{venue(symbol)} prices come from Upstox, which failed: {exc}") from exc
+            logger.warning("Upstox cannot map %s, using Yahoo: %s", symbol, exc)
+            return None
+
+    # --- MarketData ------------------------------------------------------------------------------------------------
+
+    async def candles(self, symbol: str) -> Candles:
+        symbol = symbol.strip()
+        inst = await self._resolve(symbol)
+        if inst is None:
+            return await self.yahoo.candles(symbol)
+        async with self._lock(f"c:{symbol}"):
+            hit = self._candles.get(symbol)
+            if hit and hit[0] == inst.key and time.time() - hit[1].fetched_at < self.cache_seconds:
+                return hit[1]
+            now = datetime.now(timezone.utc)
+            to = now.astimezone(IST).date()
+            frm = to - timedelta(days=int(365.25 * self.years))
+            try:
+                data = await self._get(f"/v3/historical-candle/{quote(inst.key, safe='')}/days/1/{to.isoformat()}/{frm.isoformat()}")
+            except UpstoxError as exc:
+                if symbol in symbols.FUTURES:
+                    raise MarketDataError(f"{venue(symbol)} prices come from Upstox, which failed: {exc}") from exc
+                logger.warning("Upstox candles for %s failed, using Yahoo: %s", symbol, exc)
+                return await self.yahoo.candles(symbol)
+            c = candles_from(symbol, inst, data.get("candles") or [], now)
+            self._candles[symbol] = (inst.key, c)
+            return c
+
+    async def live(self, wanted: List[str]) -> Dict[str, LiveQuote]:
+        """Latest trades from Upstox (to the second); Yahoo only for NSE/BSE when Upstox fails. Nothing for a symbol not
+        listed in India."""
+        wanted = list(dict.fromkeys(wanted))
+        insts: Dict[str, Instrument] = {}
+        for s in wanted:
+            try:
+                inst = await self._resolve(s)
+            except MarketDataError:
+                continue  # not Indian, or futures with Upstox down: no price rather than a wrong one
+            if inst is not None:
+                insts[s] = inst
+        now_s = time.time()
+        out = {s: hit[1] for s in insts if (hit := self._live.get(s)) and now_s - hit[0] < config.LIVE_CACHE_SECONDS}
+        missing = {s: i for s, i in insts.items() if s not in out}
+        if missing:
+            try:
+                fresh = await self._fetch_live(missing)
+            except UpstoxError as exc:
+                logger.warning("Upstox live prices failed, using Yahoo: %s", exc)
+                fresh = {}
+            for s, q in fresh.items():
+                self._live[s] = (now_s, q)
+            out.update(fresh)
+        rest = [s for s in wanted if s not in out and s not in symbols.FUTURES and allowed(s)]
+        if rest:
+            out.update(await self.yahoo.live(rest))
+        return out
+
+    async def _fetch_live(self, insts: Dict[str, Instrument]) -> Dict[str, LiveQuote]:
+        by_key = {i.key: s for s, i in insts.items()}
+        keys, out = list(by_key), {}
+        now = datetime.now(timezone.utc)
+        for n in range(0, len(keys), QUOTES_PER_CALL):
+            data = await self._get("/v2/market-quote/quotes", {"instrument_key": ",".join(keys[n : n + QUOTES_PER_CALL])})
+            for entry in data.values():  # keyed "NSE_EQ:RELIANCE"; instrument_token is the key we asked for
+                s = by_key.get(str(entry.get("instrument_token") or ""))
+                q = live_from(entry, s, insts[s], now) if s else None
+                if q:
+                    out[s] = q
+        return out
+
+    # --- chart bars -------------------------------------------------------------------------------------------------
+
+    async def intraday_bars(self, symbol: str, interval: str, days: Optional[int] = None) -> Tuple[Instrument, List[list]]:
+        """Bars of 1 minute to 1 hour (INTERVALS) for the chart: the last days plus today's so far (the newest one still
+        forming while the market is open), oldest first, as [epoch seconds, open, high, low, close, volume]. `days`
+        asks for a longer span than the chart's (intraday research)."""
+        inst = await self._resolve(symbol.strip())
+        if inst is None:
+            raise MarketDataError(f"{symbol}: intraday charts come from Upstox, which does not carry it")
+        return inst, await self.key_bars(inst.key, interval, days, name=symbol)
+
+    async def key_bars(self, key: str, interval: str, days: Optional[int] = None, name: str = "", today_ttl: float = TODAY_CACHE_SECONDS) -> List[list]:
+        """intraday_bars for an Upstox instrument key (also futures and options that have no symbol here)."""
+        unit, size, span = INTERVALS[interval]
+        span = max(span, min(int(days or 0), 1000))
+        qkey = quote(key, safe="")
+        today = datetime.now(IST).date()
+        slot = (name or key, interval, span)
+        try:
+            async with self._lock(f"b:{name or key}:{interval}"):
+                hit = self._bars.get(slot)
+                if hit and hit[0] == (key, today) and time.time() - hit[1] < BARS_CACHE_SECONDS:
+                    earlier = hit[2]
+                else:
+                    step = 28 if unit == "minutes" and size <= 15 else 89
+                    answers = await asyncio.gather(
+                        *(self._get(f"/v3/historical-candle/{qkey}/{unit}/{size}/{b.isoformat()}/{a.isoformat()}") for a, b in pieces(today - timedelta(days=span), today, step))
+                    )
+                    earlier = {}
+                    for d in answers:
+                        earlier.update(bars_from(d.get("candles") or []))
+                    self._bars[slot] = ((key, today), time.time(), earlier)
+                hit = self._today.get(slot[:2])
+                if hit and hit[0] == key and time.time() - hit[1] < today_ttl:
+                    now_bars = hit[2]
+                else:
+                    now_bars = bars_from((await self._get(f"/v3/historical-candle/intraday/{qkey}/{unit}/{size}")).get("candles") or [])
+                    self._today[slot[:2]] = (key, time.time(), now_bars)
+        except UpstoxError as exc:
+            raise MarketDataError(f"intraday prices come from Upstox, which failed: {exc}") from exc
+        merged = {**earlier, **now_bars}
+        return [merged[t] for t in sorted(merged)]
+
+    async def full_quotes(self, keys: List[str]) -> Dict[str, dict]:
+        """Upstox's full market quotes (last price, day OHLC, volume, VWAP as average_price, 5-level depth, circuit
+        limits, last trade time) by instrument key, 500 keys a request."""
+        out: Dict[str, dict] = {}
+        keys = list(dict.fromkeys(keys))
+        for n in range(0, len(keys), QUOTES_PER_CALL):
+            data = await self._get("/v2/market-quote/quotes", {"instrument_key": ",".join(keys[n : n + QUOTES_PER_CALL])})
+            for entry in data.values():
+                k = str(entry.get("instrument_token") or "")
+                if k:
+                    out[k] = entry
+        return out
+
+    async def equity_key(self, symbol: str) -> Optional[str]:
+        """NSE trading symbol (RELIANCE) -> Upstox key, from the day's instrument file."""
+        hit = (await self._book("NSE"))["eq"].get(symbol.upper())
+        return hit[0] if hit else None
+
+    async def index_future(self, underlying: str, now: Optional[datetime] = None) -> Optional[dict]:
+        """The front-month futures contract of NIFTY or BANKNIFTY: key, contract, lot size and last trading time."""
+        contracts = (await self._book("NSE")).get("idx_fut", {}).get(underlying.upper(), [])
+        ms = (now or datetime.now(timezone.utc)).timestamp() * 1000
+        c = next((x for x in contracts if x[0] > ms), None)
+        if c is None:
+            return None
+        return {"key": c[1], "contract": c[2], "lot_size": c[3], "expires_ms": c[0], "underlying": underlying.upper(), "spot": INDEX_FUTURES.get(underlying.upper())}
+
+    async def timings(self, day: date) -> Optional[Tuple[datetime, datetime]]:
+        """NSE's session on `day` (None = closed: a weekend or holiday), from Upstox's market calendar; regular hours if
+        the calendar cannot be read."""
+        hit = self._timings.get(day)
+        if hit is not None:
+            return hit or None
+        try:
+            rows = await self._get(f"/v2/market/timings/{day.isoformat()}")
+            nse = next((r for r in rows or [] if r.get("exchange") == "NSE"), None) if isinstance(rows, list) else None
+            span = (datetime.fromtimestamp(nse["start_time"] / 1000, timezone.utc), datetime.fromtimestamp(nse["end_time"] / 1000, timezone.utc)) if nse else ()
+        except (UpstoxError, KeyError, TypeError, ValueError) as exc:
+            logger.warning("Upstox market calendar unavailable for %s (%s): assuming regular hours", day, exc)
+            if day.weekday() >= 5:
+                return None
+            span = (datetime(day.year, day.month, day.day, 9, 15, tzinfo=IST), datetime(day.year, day.month, day.day, 15, 30, tzinfo=IST))
+            return span
+        self._timings[day] = span
+        return span or None
+
+    async def today_bar(self, symbol: str) -> Optional[list]:
+        """Today's daily bar so far ([epoch seconds of midnight IST, o, h, l, c, v]), or None (no trade yet, or
+        Upstox does not carry the symbol)."""
+        inst = await self._resolve(symbol.strip())
+        if inst is None:
+            return None
+        slot = (symbol, "1d")
+        hit = self._today.get(slot)
+        if hit and hit[0] == inst.key and time.time() - hit[1] < TODAY_CACHE_SECONDS:
+            rows = hit[2]
+        else:
+            try:
+                rows = bars_from((await self._get(f"/v3/historical-candle/intraday/{quote(inst.key, safe='')}/days/1")).get("candles") or [])
+            except UpstoxError as exc:
+                logger.warning("Upstox today's bar for %s failed: %s", symbol, exc)
+                return None
+            self._today[slot] = (inst.key, time.time(), rows)
+        return rows[max(rows)] if rows else None
+
+    async def info(self, symbol: str) -> dict:
+        return await self.yahoo.info(symbol)
+
+    async def search(self, query: str) -> List[dict]:
+        """Indian indices and futures by name, then Yahoo's search kept to NSE and BSE listings."""
+        local = symbols.local_matches(query)
+        try:
+            found = await self.yahoo.search(query)
+        except MarketDataError:
+            if local:
+                return local
+            raise
+        seen = {m["symbol"] for m in local}
+        return local + [m for m in found if str(m.get("symbol", "")).endswith((".NS", ".BO")) and m["symbol"] not in seen]
+
+
+def allowed(symbol: str) -> bool:
+    """Indian markets only; exchange rates (=X) stay reachable to convert a company's reported figures."""
+    return symbols.is_indian(symbol) or symbol.endswith("=X")
+
+
+def venue(symbol: str) -> str:
+    return "MCX" if symbols.FUTURES[symbol][0] == "MCX_FO" else "NSE currency futures"

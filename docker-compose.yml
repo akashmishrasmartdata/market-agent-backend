@@ -1,0 +1,41 @@
+# The Stock Market Intelligence backend + its own PostgreSQL (separate from the SmartAgentic platform's database).
+#   cp .env.example .env    (set BACKEND_API_KEY, ML_SERVER_URL, ANTHROPIC_API_KEY, POSTGRES_PASSWORD)
+#   docker compose up -d --build
+# The API listens on 127.0.0.1 only (BACKEND_BIND=0.0.0.0 to open it to the network). An ML server running on this
+# machine is reached as http://host.docker.internal:<port>; it must listen on Docker's bridge (e.g. 172.17.0.1).
+services:
+  market-agent-db:
+    image: postgres:16-alpine
+    container_name: market-agent-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: market_agent
+      POSTGRES_USER: market_agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - market-agent-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U market_agent -d market_agent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  market-agent:
+    build: .
+    image: market-agent-backend:0.1.0
+    container_name: market-agent
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://market_agent:${POSTGRES_PASSWORD}@market-agent-db:5432/market_agent
+    ports:
+      - "${BACKEND_BIND:-127.0.0.1}:${BACKEND_PORT:-9400}:9400"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      market-agent-db:
+        condition: service_healthy
+    mem_limit: ${BACKEND_MEMORY:-1g}
+
+volumes:
+  market-agent-db:

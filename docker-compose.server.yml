@@ -1,0 +1,25 @@
+# On a server (e.g. Oracle Cloud): the backend and its database from docker-compose.yml, plus Caddy for HTTPS.
+#   docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --build
+# The backend itself stays on 127.0.0.1:9400 of the server; only Caddy (ports 80 and 443) faces the internet.
+# Needs SITE_ADDRESS in .env (see deploy/ORACLE.md).
+services:
+  caddy:
+    image: caddy:2
+    container_name: market-agent-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS in .env (deploy/ORACLE.md)}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - market-agent
+
+volumes:
+  caddy-data:
+  caddy-config:

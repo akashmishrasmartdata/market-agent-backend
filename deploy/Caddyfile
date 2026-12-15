@@ -1,0 +1,22 @@
+# The backend's front door on a server: HTTPS (a free Let's Encrypt certificate, renewed by Caddy) in front of the
+# backend container. SITE_ADDRESS comes from .env: a domain, or <server-ip-with-dashes>.sslip.io when there is none.
+# Every /v1 call still needs the X-API-Key header; the frontend's server adds it (the key never goes to a browser).
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	# The interactive API docs stay off the internet (the API answers only with the key anyway).
+	@docs path /docs /docs/* /redoc /openapi.json
+	respond @docs 404
+
+	reverse_proxy market-agent:9400 {
+		# Live prices are Server-Sent Events: pass each message on at once.
+		flush_interval -1
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+}

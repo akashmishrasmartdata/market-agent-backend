@@ -1,0 +1,18 @@
+# The Stock Market Intelligence backend (Python 3.11). The models themselves run on the SmartAgentic ML Server.
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+pydantic==2.10.4
+SQLAlchemy==2.0.36
+aiosqlite==0.20.0
+asyncpg==0.30.0
+httpx==0.29.0
+websockets==17.4  # Upstox's live feed (app/market/feed.py)
+croniter==5.0.1
+tzdata==2026.6
+numpy==2.2.6
+pandas==2.3.3
+# Market data (Yahoo Finance; free data, its terms limit commercial use)
+yfinance==1.8.0
+# The agent's LLM: Claude (default), OpenAI or a local Ollama
+anthropic==2.20.0
+openai==3.66.0

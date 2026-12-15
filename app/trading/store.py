@@ -1,0 +1,180 @@
+"""
+The trading agent's database helpers: a key-value cache that survives restarts, the activity log, the learning
+samples and the strategies (the built-in ones are added on first use and keep the user's edits afterwards).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional
+
+from sqlalchemy import delete, func, select
+
+from .. import db
+from . import strategy as strategies
+
+logger = logging.getLogger("trading.store")
+
+
+def clean(x: Any) -> Any:
+    """JSON-safe: NaN and infinities become null, numpy numbers plain ones."""
+    if isinstance(x, dict):
+        return {str(k): clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [clean(v) for v in x]
+    if hasattr(x, "item") and not isinstance(x, (str, bytes)):
+        try:
+            x = x.item()
+        except (AttributeError, ValueError):
+            pass
+    if isinstance(x, float) and not math.isfinite(x):
+        return None
+    return x
+
+
+class Cache:
+    async def get(self, key: str) -> Optional[Any]:
+        async with db.sessions()() as s:
+            row = await s.get(db.TradingCache, key)
+            return None if row is None else row.value
+
+    async def put(self, key: str, value: Any) -> None:
+        async with db.sessions()() as s:
+            row = await s.get(db.TradingCache, key)
+            if row is None:
+                s.add(db.TradingCache(key=key, value=clean(value)))
+            else:
+                row.value = clean(value)
+            await s.commit()
+
+    async def drop_prefix(self, prefix: str, keep: Iterable[str] = ()) -> int:
+        async with db.sessions()() as s:
+            res = await s.execute(delete(db.TradingCache).where(db.TradingCache.key.like(prefix + "%"), db.TradingCache.key.not_in(list(keep) or [""])))
+            await s.commit()
+            return res.rowcount or 0
+
+
+async def event(agent_id: str, mode: str, kind: str, message: str, symbol: Optional[str] = None, data: Optional[dict] = None, at: Optional[float] = None) -> None:
+    when = datetime.fromtimestamp(at, timezone.utc) if at else db.now()
+    try:
+        async with db.sessions()() as s:
+            s.add(db.TradingEvent(agent_id=agent_id, mode=mode, kind=kind, symbol=symbol, message=message[:2000], data=clean(data) if data else None, at=when))
+            await s.commit()
+    except Exception:  # noqa: BLE001 - the log must never stop trading
+        logger.exception("could not record a trading event")
+
+
+# --- strategies ------------------------------------------------------------------------------------------------------------
+
+
+async def ensure_builtins() -> None:
+    async with db.sessions()() as s:
+        have = set((await s.execute(select(db.TradingStrategy.id))).scalars().all())
+        for key, d in strategies.BUILTINS.items():
+            if key not in have:
+                sd = strategies.builtin(key)
+                row = db.TradingStrategy(id=key, name=sd.name, source="builtin", definition=sd.model_dump(mode="json"))
+                s.add(row)
+                await add_version(s, row, "the built-in rules")
+        await s.commit()
+
+
+async def add_version(s, row: db.TradingStrategy, why: str) -> int:
+    """Records the strategy's current rules as its next version (in the caller's session; committed with it)."""
+    last = (await s.execute(select(func.max(db.TradingStrategyVersion.version)).where(db.TradingStrategyVersion.strategy_id == row.id))).scalar()
+    v = int(last or 0) + 1
+    s.add(db.TradingStrategyVersion(strategy_id=row.id, version=v, name=row.name, definition=row.definition, why=why[:500]))
+    row.version = v
+    return v
+
+
+async def versions(sid: str) -> List[db.TradingStrategyVersion]:
+    """Its versions, newest first; a strategy from before versions were kept gets its current rules as version 1."""
+    async with db.sessions()() as s:
+        rows = (await s.execute(select(db.TradingStrategyVersion).where(db.TradingStrategyVersion.strategy_id == sid)
+                                .order_by(db.TradingStrategyVersion.version.desc()))).scalars().all()
+        if rows:
+            return list(rows)
+        row = await s.get(db.TradingStrategy, sid)
+        if row is None:
+            return []
+        await add_version(s, row, "the rules when versions started being kept")
+        await s.commit()
+        if row.backtest:
+            await note_version_backtest(sid, row.definition, row.backtest)
+        return list((await s.execute(select(db.TradingStrategyVersion).where(db.TradingStrategyVersion.strategy_id == sid))).scalars().all())
+
+
+async def note_version_backtest(sid: str, definition: dict, score: dict) -> None:
+    """A backtest of a strategy's saved rules is kept with the version those rules are."""
+    async with db.sessions()() as s:
+        rows = (await s.execute(select(db.TradingStrategyVersion).where(db.TradingStrategyVersion.strategy_id == sid)
+                                .order_by(db.TradingStrategyVersion.version.desc()).limit(1))).scalars().all()
+        if rows and rows[0].definition == definition:
+            rows[0].backtest = clean({k: score.get(k) for k in ("verdict", "why", "trades", "win_rate", "avg_r", "profit_factor", "net_rupees", "max_drawdown_r", "at", "setup")})
+            await s.commit()
+
+
+async def load_strategies(ids: Optional[List[str]] = None) -> Dict[str, db.TradingStrategy]:
+    await ensure_builtins()
+    async with db.sessions()() as s:
+        q = select(db.TradingStrategy)
+        if ids is not None:
+            q = q.where(db.TradingStrategy.id.in_(ids or [""]))
+        return {r.id: r for r in (await s.execute(q)).scalars().all()}
+
+
+def strategy_out(r: db.TradingStrategy, live: Optional[dict] = None) -> dict:
+    sd = None
+    err = None
+    try:
+        sd = strategies.parse(r.definition)
+    except strategies.StrategyError as exc:
+        err = str(exc)
+    bt = r.backtest or {}
+    return {
+        "id": r.id, "name": r.name, "source": r.source, "status": r.status, "status_note": r.status_note, "definition": r.definition,
+        "timeframe": r.definition.get("timeframe"), "instruments": r.definition.get("instruments", "stocks"), "direction": r.definition.get("direction"),
+        "description": r.definition.get("description", ""), "rules": sd.rules_text() if sd else None, "live_only": bool(sd and sd.live_only),
+        "error": err, "backtest": bt or None, "verdict": bt.get("verdict") if bt else ("live only" if sd and sd.live_only else "not tested"),
+        "live": live, "updated_at": r.updated_at.isoformat() if r.updated_at else None, "version": r.version,
+    }
+
+
+# --- learning samples ------------------------------------------------------------------------------------------------------
+
+
+async def samples(limit: int = 20000) -> List[dict]:
+    async with db.sessions()() as s:
+        rows = (await s.execute(select(db.TradingSample).order_by(db.TradingSample.created_at.desc()).limit(limit))).scalars().all()
+    out = []
+    for r in reversed(rows):
+        d = dict(r.data)
+        d.setdefault("source", r.source)
+        d.setdefault("strategy", r.strategy_id)
+        out.append(d)
+    return out
+
+
+async def add_samples(rows: List[dict], source: str, strategy_id: str, agent_id: Optional[str] = None, replace_backtest: bool = False) -> None:
+    async with db.sessions()() as s:
+        if replace_backtest:
+            await s.execute(delete(db.TradingSample).where(db.TradingSample.source == "backtest", db.TradingSample.strategy_id == strategy_id))
+        for d in rows:
+            s.add(db.TradingSample(source=source, agent_id=agent_id, strategy_id=strategy_id, trade_id=d.get("trade_id"), data=clean(d)))
+        await s.commit()
+
+
+def sample_of(t: dict, source: str) -> dict:
+    """The learning sample of a backtest trade (the engine builds live ones from the trade row)."""
+    keep = ("symbol", "side", "regime", "snapshot", "r", "mfe_r", "mae_r", "entry_minute", "minutes", "path", "cost_r", "reason")
+    d = {k: t.get(k) for k in keep}
+    d["exit_reason"] = t.get("reason")
+    d["source"] = source
+    if t.get("entry_time"):
+        d["day"] = datetime.fromtimestamp(int(t["entry_time"]), timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+    if source == "backtest":
+        d.pop("path")  # proposals use live and replay paths only; backtests have their own hindsight
+    return d
