@@ -5,6 +5,7 @@ pydantic==2.10.4
 SQLAlchemy==2.0.36
 aiosqlite==0.20.0
 asyncpg==0.30.0
+pymongo==4.18.3  # MongoDB (e.g. Atlas) when MONGODB_URL is set: app/mongo.py
 httpx==0.29.0
 websockets==17.4  # Upstox's live feed (app/market/feed.py)
 croniter==5.0.1

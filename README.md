@@ -327,6 +327,39 @@ this machine only and is not copied into containers.
 **On a server** (HTTPS in front, e.g. Oracle Cloud's free tier in Mumbai): `docker-compose.server.yml` adds Caddy
 for a free, self-renewing certificate; `deploy/ORACLE.md` walks through it step by step, moving the data included.
 
+**On Render's free plan** a service sleeps after 15 minutes without requests, and the traders, schedules and alerts
+stop with it. The backend therefore calls its own public `/ping` every 10 minutes (`KEEP_AWAKE_MINUTES`), through the
+address Render gives it (`RENDER_EXTERNAL_URL`), so the call counts as a visit; `/health` shows it under `keep_awake`.
+It cannot wake a service that is already asleep (after a Render restart the first request does). Render's 750 free
+hours a month cover one service running all month (744 hours), not two.
+
+**MongoDB (e.g. Atlas)** instead of PostgreSQL: with `MONGODB_URL` set, every table is a MongoDB collection
+(`app/mongo.py` runs the same queries there) and `DATABASE_URL` is not used. `/health` then shows
+`"database_kind": "mongodb"`. The switch, with the data:
+
+1. In Atlas: a cluster (the free M0 holds 512 MB; this backend's data is a few MB), a database user, and under
+   Network Access the addresses that connect (a Render backend has no fixed address: `0.0.0.0/0`, the password then
+   protects it). Copy the connection string from Connect -> Drivers.
+2. Put `MONGODB_URL=<that string>` in `.env` (and `MONGODB_DB` if the string names no database).
+3. Copy the data before any backend starts on the empty database (a backend that finds no agent creates the default
+   one). The copy reads the SQL database, never changes it, and stops if MongoDB already holds data (`--merge` adds
+   to it, same id = replaced; `--check` only counts):
+
+   ```bash
+   docker compose build market-agent
+   docker compose stop market-agent
+   docker compose run --rm --no-deps market-agent python -m app.copy_to_mongo
+   docker compose up -d market-agent
+   ```
+
+   Without Docker: `COPY_FROM=<the SQL database URL> .venv/bin/python -m app.copy_to_mongo`.
+4. Elsewhere (e.g. Render): the same `MONGODB_URL` in its environment.
+
+Only one backend per database may run the background work (schedules, alerts, paper orders, the traders): any
+other backend on the same database gets `SCHEDULER_ENABLED=off`. Schedules are claimed safely by several backends,
+but the traders and the paper portfolios' locks are per process. Times are kept to the millisecond (MongoDB's
+precision).
+
 **Without Docker** (SQLite in `./data`):
 
 ```bash
@@ -357,6 +390,14 @@ SQLite; to run them on PostgreSQL, point `TEST_DATABASE_URL` at an empty test da
 
 ```bash
 TEST_DATABASE_URL=postgresql+asyncpg://user:password@127.0.0.1:5432/market_agent_test .venv/bin/python -m pytest -q
+```
+
+On MongoDB, `TEST_MONGODB_URL` points at a server (each run uses, then drops, a database of its own; the raw-SQL test
+is skipped, and the copy from SQL runs only here):
+
+```bash
+docker run -d --name market-agent-mongo-test -p 127.0.0.1:27018:27017 mongo:8
+TEST_MONGODB_URL=mongodb://127.0.0.1:27018 .venv/bin/python -m pytest -q
 ```
 
 They cover:

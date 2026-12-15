@@ -19,7 +19,7 @@ from app.notify import Notifier, clip
 from app.scheduler import run_schedule
 
 from . import fakes
-from .conftest import KEY, run
+from .conftest import KEY, run, sql_only
 from .test_runtime import make_agent
 
 T0 = datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc)  # Monday 09:30 IST
@@ -315,6 +315,7 @@ def test_a_schedule_with_notify_sends_its_answer():
     assert n.sent[0]["body"] == "Pre-market\n\nNifty looks range-bound today."  # chat apps get plain text
 
 
+@sql_only
 def test_new_columns_are_added_to_an_older_table():
     """A database made before `notify` existed gets the column at start (no migration step)."""
     from sqlalchemy import text

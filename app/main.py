@@ -36,10 +36,11 @@ from typing import Optional
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
 from . import config, db, validation
 from .alerts import AlertEngine
+from .keep_awake import KeepAwake
 from .agent.defaults import DEFAULT_AGENT, DEFAULT_SCHEDULES
 from .agent.runtime import Runtime, Services
 from .market.upstox import UpstoxError
@@ -106,9 +107,15 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             services.events.start()  # Yahoo, Upstox expiries and holidays: now and every morning
         if run_scheduler and config.TRADING_ENABLED:
             await trading.start_all()  # agents that were running before a restart, with their open positions
+        awake = KeepAwake(config.KEEP_AWAKE_URL, config.KEEP_AWAKE_MINUTES * 60) if run_scheduler and config.KEEP_AWAKE and config.KEEP_AWAKE_URL else None
+        if awake:
+            awake.start()  # a free Render service would otherwise sleep after 15 quiet minutes
+        app.state.keep_awake = awake
         try:
             yield
         finally:
+            if awake:
+                await awake.stop()
             await trading.shutdown()
             await services.events.stop()
             for w in (engine, worker):
@@ -128,7 +135,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.state.background = set()  # validation runs
     notifier = services.notifier or Notifier()
     app.state.notifier = notifier
-    app.state.alerts = app.state.paper = None
+    app.state.alerts = app.state.paper = app.state.keep_awake = None
     trading = TradingManager(services)
     app.state.trading = trading
     if config.CORS_ORIGINS:
@@ -146,11 +153,15 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
         logger.exception("unexpected error on %s %s", request.method, request.url.path)
         return JSONResponse(status_code=500, content={"detail": "Something went wrong on the server (the details are in its log). Try again; if it repeats, report it with the time."})
 
+    @app.get("/ping")
+    async def ping() -> dict:
+        """Open and cheap: what the keep-awake call (and any uptime monitor) asks for."""
+        return {"ok": True}
+
     @app.get("/health")
     async def health() -> dict:
         try:
-            async with db.sessions()() as s:
-                await s.execute(text("SELECT 1"))
+            await db.ping()
             database = "ok"
         except Exception as exc:  # noqa: BLE001
             database = f"unreachable ({type(exc).__name__})"
@@ -160,6 +171,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             "ok": database == "ok",
             "version": config.VERSION,
             "database": database,
+            "database_kind": "mongodb" if db.is_mongo() else db.engine().dialect.name,
             "ml_server": ml,
             "llm": llm,
             "market_data": services.market.describe() if hasattr(services.market, "describe") else {"provider": "unknown"},
@@ -169,6 +181,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             "channels": {k: v["ready"] for k, v in notifier.describe().items()},
             "trading_agents": {"running": len(app.state.trading.live), "live_problem": app.state.trading.live_problem()},
             "paper_trading_only": True,
+            "keep_awake": app.state.keep_awake.describe() if app.state.keep_awake else {"on": False},
         }
 
     app.include_router(agents_routes.router)

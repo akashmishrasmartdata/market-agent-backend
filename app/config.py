@@ -54,6 +54,12 @@ def database_url(raw: str) -> str:
 
 DATABASE_URL = database_url(os.getenv("DATABASE_URL", "") or "sqlite+aiosqlite:///./data/market_agent.db")
 
+# MongoDB (e.g. Atlas): when set, every table is kept there instead of DATABASE_URL (app/mongo.py), e.g.
+# mongodb+srv://user:password@cluster0.abcde.mongodb.net/?retryWrites=true&w=majority. The database is the one named
+# in the URL, else MONGODB_DB.
+MONGODB_URL = os.getenv("MONGODB_URL", "").strip()
+MONGODB_DB = os.getenv("MONGODB_DB", "").strip() or "market_agent"
+
 # The SmartAgentic ML Server: its /v1/finance routes (Kronos, FinBERT, LightGBM / XGBoost direction, Chronos-2 on
 # prices). No token while the ML server has no ML_FINANCE_TOKEN; if it sets one, ML_FINANCE_TOKEN here must match.
 ML_SERVER_URL = os.getenv("ML_SERVER_URL", "http://127.0.0.1:9351").rstrip("/")
@@ -79,7 +85,12 @@ RESULT_CHARS = _int("AGENT_RESULT_CHARS", 8000)
 
 # Schedules (e.g. a daily market analysis before the open) and the daily check of past predictions.
 SCHEDULER_ENABLED = _on("SCHEDULER_ENABLED")
+# A free Render service sleeps after 15 minutes without requests (app/keep_awake.py): the backend calls its own public
+# address every KEEP_AWAKE_MINUTES (1-14). Render sets RENDER_EXTERNAL_URL; elsewhere KEEP_AWAKE_URL; neither = off.
+KEEP_AWAKE = _on("KEEP_AWAKE")
+KEEP_AWAKE_URL = (os.getenv("KEEP_AWAKE_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()).rstrip("/")
 SCHEDULER_TICK_SECONDS = _int("SCHEDULER_TICK_SECONDS", 30)
+KEEP_AWAKE_MINUTES = min(max(_int("KEEP_AWAKE_MINUTES", 10), 1), 14)
 
 # Market data: Yahoo Finance (yfinance) daily candles, cached for a few minutes. NSE symbols end in .NS (BSE .BO).
 MARKET_TIMEZONE = os.getenv("MARKET_TIMEZONE", "Asia/Kolkata")

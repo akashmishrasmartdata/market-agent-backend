@@ -1,10 +1,12 @@
 """
-The backend's own database (PostgreSQL in Docker, SQLite for a quick local run and tests): agents, schedules,
+The backend's own database (MongoDB when MONGODB_URL is set, see app/mongo.py; else PostgreSQL in Docker, SQLite for a
+quick local run and tests): agents, schedules,
 conversations, the LLM spend, every prediction made (so it can be checked later against what happened), alerts,
 the paper portfolios and the autonomous trading agents (trading_*). It is separate from the SmartAgentic platform's database on purpose.
 
 Tables are created at start (create_all). A column added to an existing table later is added at start too, when it
-may be empty (add_missing_columns): no migration step to run.
+may be empty (add_missing_columns): no migration step to run. On MongoDB the models below are the schema: collections
+are made on first write, their indexes at start, and a field added later is simply missing (None) in older documents.
 """
 
 from __future__ import annotations
@@ -450,6 +452,21 @@ class MarketEvent(Base):
 
 _engine = None
 _sessions: Optional[async_sessionmaker] = None
+_mongo = None
+
+
+def is_mongo() -> bool:
+    return bool(config.MONGODB_URL)
+
+
+def mongo():
+    """The MongoDB connection (app/mongo.py), made on first use."""
+    global _mongo
+    if _mongo is None:
+        from .mongo import MongoStore
+
+        _mongo = MongoStore(config.MONGODB_URL, config.MONGODB_DB, Base)
+    return _mongo
 
 
 def engine():
@@ -463,7 +480,10 @@ def engine():
     return _engine
 
 
-def sessions() -> async_sessionmaker:
+def sessions():
+    """Opens sessions: `async with db.sessions()() as s`. On MongoDB they run the same statements (app/mongo.py)."""
+    if is_mongo():
+        return mongo().session
     engine()
     return _sessions
 
@@ -487,6 +507,9 @@ def add_missing_columns(conn) -> list:
 
 
 async def init_db() -> None:
+    if is_mongo():
+        await mongo().init()
+        return
     async with engine().begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(add_missing_columns)
@@ -497,8 +520,20 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+async def ping() -> None:
+    """Raises when the database cannot be reached (for /health)."""
+    if is_mongo():
+        await mongo().ping()
+        return
+    async with sessions()() as s:
+        await s.execute(text("SELECT 1"))
+
+
 async def dispose() -> None:
-    global _engine, _sessions
+    global _engine, _sessions, _mongo
     if _engine is not None:
         await _engine.dispose()
     _engine, _sessions = None, None
+    if _mongo is not None:
+        await _mongo.close()
+    _mongo = None

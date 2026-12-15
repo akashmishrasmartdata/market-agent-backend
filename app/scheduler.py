@@ -1,8 +1,8 @@
 """
 Schedules (e.g. the daily pre-market report) and the regular check of past predictions, in the backend's own process.
 
-- Every SCHEDULER_TICK_SECONDS the due schedules are claimed in one transaction (FOR UPDATE SKIP LOCKED on
-  PostgreSQL), so two backends sharing a database never run the same schedule twice.
+- Every SCHEDULER_TICK_SECONDS the due schedules are claimed one by one with a conditional update (it only
+  matches while the schedule is still unclaimed), so two backends sharing a database never run the same schedule twice.
 - Its next time is set when it is claimed: a crash during the run never makes it run twice.
 - A run that was due while the backend was down is run only if it is at most SCHEDULE_GRACE_MINUTES late; older ones
   are marked "missed" (a pre-market report is no use at noon).
@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timedelta
 from typing import List, Optional, Set
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 from . import alerts, config, db, predictions
 from .agent.runtime import Runtime, TurnResult
@@ -126,31 +126,29 @@ class Scheduler:
             await run_schedule(self.runtime, schedule_id, self.notifier)
 
     async def claim_due(self, now: datetime) -> List[str]:
+        """The due schedules, each claimed by one conditional update that only matches while nobody else has claimed
+        or moved it since it was read, so two backends on one database never run a schedule twice (SQL and MongoDB)."""
         grace = timedelta(minutes=config.SCHEDULE_GRACE_MINUTES)
         claimed: List[str] = []
+        free = or_(db.Schedule.claimed_until.is_(None), db.Schedule.claimed_until < now)
         async with db.sessions()() as s:
             rows = (
                 await s.execute(
-                    select(db.Schedule)
-                    .where(
-                        db.Schedule.enabled.is_(True),
-                        db.Schedule.next_run_at.is_not(None),
-                        db.Schedule.next_run_at <= now,
-                        or_(db.Schedule.claimed_until.is_(None), db.Schedule.claimed_until < now),
-                    )
+                    select(db.Schedule.id, db.Schedule.cron, db.Schedule.timezone, db.Schedule.next_run_at)
+                    .where(db.Schedule.enabled.is_(True), db.Schedule.next_run_at.is_not(None), db.Schedule.next_run_at <= now, free)
                     .order_by(db.Schedule.next_run_at)
                     .limit(20)
-                    .with_for_update(skip_locked=True)
                 )
-            ).scalars().all()
-            for r in rows:
-                due_at = db.aware(r.next_run_at)
-                r.next_run_at = next_run(r.cron, r.timezone, now)
-                if now - due_at > grace:
-                    r.last_status = "missed"
-                    continue
-                r.claimed_until = now + timedelta(minutes=config.SCHEDULE_CLAIM_MINUTES)
-                r.last_status, r.last_run_at = "running", now
-                claimed.append(r.id)
+            ).all()
+            for sid, cron, tz, due in rows:
+                values = {"next_run_at": next_run(cron, tz, now)}
+                late = now - db.aware(due) > grace
+                if late:
+                    values["last_status"] = "missed"
+                else:
+                    values.update(claimed_until=now + timedelta(minutes=config.SCHEDULE_CLAIM_MINUTES), last_status="running", last_run_at=now)
+                res = await s.execute(update(db.Schedule).where(db.Schedule.id == sid, db.Schedule.next_run_at == due, free).values(**values))
+                if res.rowcount == 1 and not late:
+                    claimed.append(sid)
             await s.commit()
         return claimed
