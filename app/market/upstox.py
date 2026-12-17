@@ -61,6 +61,8 @@ INTERVALS = {
 }
 BARS_CACHE_SECONDS = 600  # earlier days' bars (they do not change)
 TODAY_CACHE_SECONDS = 15  # today's bars
+TODAY_KEEP_SECONDS = 3600  # today's bars not asked for in an hour are dropped (the trader's shortlist changes all day)
+PRUNE_SECONDS = 600  # how often the bar caches are pruned
 
 TOKEN_HELP = (
     "make a new Analytics Token at account.upstox.com/developer/apps#analytics and put it in Backend/.env as "
@@ -264,6 +266,7 @@ class UpstoxMarketData:
         self._live: Dict[str, Tuple[float, LiveQuote]] = {}
         self._bars: Dict[tuple, tuple] = {}  # (symbol, interval, days) -> ((key, day), fetched at, {t: bar}) for earlier days
         self._today: Dict[tuple, tuple] = {}  # (symbol, interval) -> (key, fetched at, {t: bar}) for today
+        self._pruned_at = 0.0
         self._timings: Dict[date, tuple] = {}  # day -> (open, close) in UTC, or () when closed
         self._locks: Dict[str, asyncio.Lock] = {}
         self._sem: Optional[asyncio.Semaphore] = None
@@ -279,6 +282,20 @@ class UpstoxMarketData:
             "error": self.last_error,
             "yahoo": YAHOO_REFUSALS.note(),
         }
+
+    def _prune(self) -> None:
+        """Drops cached bars that would be fetched again anyway: earlier days' bars of another day or older than
+        BARS_CACHE_SECONDS, and today's bars not asked for in TODAY_KEEP_SECONDS. Without this the caches keep every
+        symbol the trader ever shortlisted (and every expired contract), and memory grows all day, day after day."""
+        now = time.time()
+        if now - self._pruned_at < PRUNE_SECONDS:
+            return
+        self._pruned_at = now
+        today = datetime.now(IST).date()
+        for k in [k for k, v in self._bars.items() if v[0][1] != today or now - v[1] > BARS_CACHE_SECONDS]:
+            del self._bars[k]
+        for k in [k for k, v in self._today.items() if now - v[1] > TODAY_KEEP_SECONDS]:
+            del self._today[k]
 
     def _lock(self, key: str) -> asyncio.Lock:
         if key not in self._locks:
@@ -453,6 +470,7 @@ class UpstoxMarketData:
 
     async def key_bars(self, key: str, interval: str, days: Optional[int] = None, name: str = "", today_ttl: float = TODAY_CACHE_SECONDS) -> List[list]:
         """intraday_bars for an Upstox instrument key (also futures and options that have no symbol here)."""
+        self._prune()
         unit, size, span = INTERVALS[interval]
         span = max(span, min(int(days or 0), 1000))
         qkey = quote(key, safe="")

@@ -111,31 +111,7 @@ class Universe:
             self._stats, self._stats_day = stored, today
             return stored
         members = await self.members()
-        frm, to = today - timedelta(days=45), today - timedelta(days=1)
-        sem = asyncio.Semaphore(4)
-
-        async def one(m: Member):
-            async with sem:
-                try:
-                    d = await self.market._get(f"/v3/historical-candle/{quote(m.key, safe='')}/days/1/{to.isoformat()}/{frm.isoformat()}")
-                except Exception as exc:  # noqa: BLE001 - one stock missing is not a reason to stop
-                    return m.key, {"error": str(exc)[:120]}
-            rows = sorted(d.get("candles") or [], key=lambda r: r[0])[-20:]
-            if len(rows) < 5:
-                return m.key, {"error": "fewer than 5 daily candles"}
-            vols = [float(r[5]) for r in rows]
-            closes = [float(r[4]) for r in rows]
-            trs = []
-            for a, b in zip(rows[:-1], rows[1:]):
-                trs.append(max(float(b[2]) - float(b[3]), abs(float(b[2]) - float(a[4])), abs(float(b[3]) - float(a[4]))))
-            adv = sum(vols) / len(vols)
-            return m.key, {
-                "adv": round(adv), "turnover_cr": round(adv * closes[-1] / 1e7, 2), "last_close": closes[-1],
-                "atr_pct": round(sum(trs[-14:]) / max(1, len(trs[-14:])) / closes[-1] * 100, 3) if trs else None, "days": len(rows),
-            }
-
-        pairs = await asyncio.gather(*(one(m) for m in members))
-        stats = dict(pairs)
+        stats = await daily_candle_stats(self.market, [m.key for m in members], today)
         ok = sum(1 for v in stats.values() if "error" not in v)
         if ok >= len(members) * 0.8:
             await self.cache.put(f"universe:stats:{today.isoformat()}", stats)
@@ -145,6 +121,41 @@ class Universe:
 
     def describe(self) -> dict:
         return {"name": "Nifty 500", "members": len(self._members or []), "source": self.source}
+
+
+def stats_from_daily(rows: list) -> dict:
+    """Average daily volume and turnover (₹ crore) of the last 20 sessions, the last official close (and its day) and the
+    daily ATR %, from Upstox daily candles [time, open, high, low, close, volume, oi] of the days before a session."""
+    rows = sorted(rows, key=lambda r: r[0])[-20:]
+    if len(rows) < 5:
+        return {"error": "fewer than 5 daily candles"}
+    vols = [float(r[5]) for r in rows]
+    closes = [float(r[4]) for r in rows]
+    trs = []
+    for a, b in zip(rows[:-1], rows[1:]):
+        trs.append(max(float(b[2]) - float(b[3]), abs(float(b[2]) - float(a[4])), abs(float(b[3]) - float(a[4]))))
+    adv = sum(vols) / len(vols)
+    return {
+        "adv": round(adv), "turnover_cr": round(adv * closes[-1] / 1e7, 2), "last_close": closes[-1], "last_day": str(rows[-1][0])[:10],
+        "atr_pct": round(sum(trs[-14:]) / max(1, len(trs[-14:])) / closes[-1] * 100, 3) if trs else None, "days": len(rows),
+    }
+
+
+async def daily_candle_stats(market, keys: List[str], before: date) -> Dict[str, dict]:
+    """stats_from_daily for each instrument key, from the daily candles of the 45 calendar days before `before`: what the
+    live trader reads each morning (Universe.daily_stats) and a replay of `before` reads the same way."""
+    frm, to = before - timedelta(days=45), before - timedelta(days=1)
+    sem = asyncio.Semaphore(4)
+
+    async def one(key: str):
+        async with sem:
+            try:
+                d = await market._get(f"/v3/historical-candle/{quote(key, safe='')}/days/1/{to.isoformat()}/{frm.isoformat()}")
+            except Exception as exc:  # noqa: BLE001 - one stock missing is not a reason to stop
+                return key, {"error": str(exc)[:120]}
+        return key, stats_from_daily(d.get("candles") or [])
+
+    return dict(await asyncio.gather(*(one(k) for k in keys)))
 
 
 def member_dict(m: Member) -> dict:

@@ -85,6 +85,12 @@ class FakeML:
         self.forecast_calls: List[dict] = []
         self.evaluate_calls: List[dict] = []
         self.down = False
+        self.direction_calls = 0  # trainings (direction)
+        self.keeps = True  # False: an older ML server that ignores keep (no model_id)
+        self.kept: dict = {}  # model_id -> ahead
+        self.score_calls: List[tuple] = []  # (model_id, candles sent, newest stand-in date)
+        self.scored_prob: Optional[float] = None
+        self.variants: set = set()  # fine-tuned Kronos variants kept here
 
     async def health(self) -> dict:
         return {"reachable": True, "version": "0.4.0", "finance": {"kronos-mini": "ready", "chronos-2": "ready"}}
@@ -94,10 +100,14 @@ class FakeML:
             raise MlServerError("the ML server could not be reached (ConnectError)")
         return {"models": [{"id": "kronos-mini", "status": "ready", "license": "MIT"}, {"id": "fingpt", "status": "not_hosted"}]}
 
-    async def forecast(self, candles: dict, ahead: int, models: List[str], future_dates=None, windows: int = 2) -> dict:
+    async def forecast(self, candles: dict, ahead: int, models: List[str], future_dates=None, windows: int = 2, times=None, future_times=None,
+                       variant=None) -> dict:
         if self.down:
             raise MlServerError("the ML server could not be reached (ConnectError)")
-        self.forecast_calls.append({"ahead": ahead, "models": models, "n": len(candles["close"]), "future_dates": future_dates})
+        if variant and variant not in self.variants:
+            raise MlServerError("ML server 404: that fine-tuned Kronos is not kept here", 404)
+        self.forecast_calls.append({"ahead": ahead, "models": models, "n": len(candles["close"]), "future_dates": future_dates, "times": times,
+                                    "future_times": future_times, "variant": variant})
         last = candles["close"][-1]
         dates = future_dates or [f"2026-12-{11 + i:02d}" for i in range(ahead)]
         likely = last * (1 + self.expected_return)
@@ -116,9 +126,10 @@ class FakeML:
             "warnings": [], "ms": 20,
         }
 
-    async def direction(self, candles: dict, ahead: int, detail: bool = False) -> dict:
+    async def direction(self, candles: dict, ahead: int, detail: bool = False, keep: bool = False) -> dict:
         if self.down:
             raise MlServerError("the ML server could not be reached (ConnectError)")
+        self.direction_calls += 1
         bt = {"tested_days": 200, "accuracy": 0.53 + self.dir_edge, "baseline_accuracy": 0.53, "edge": self.dir_edge, "brier": 0.24}
         models = [{"model": "lightgbm", "prob_up": self.dir_prob, "backtest": bt}, {"model": "xgboost", "prob_up": self.dir_prob, "backtest": bt}]
         if detail:
@@ -128,10 +139,24 @@ class FakeML:
             idx = range(start, len(close) - ahead)
             models[0]["days"] = [{"date": dates[i], "p": 0.8 if close[i + ahead] > close[i] else 0.2, "up": int(close[i + ahead] > close[i])} for i in idx]
             models[1]["days"] = [{"date": dates[i], "p": 0.5, "up": int(close[i + ahead] > close[i])} for i in idx]
+        mid = None
+        if keep and self.keeps:
+            mid = f"kept{self.direction_calls:04d}"
+            self.kept[mid] = ahead
         return {
-            "ahead": ahead, "trained_days": 500, "base_rate_up": 0.53, "models": models,
+            "ahead": ahead, "trained_days": 500, "base_rate_up": 0.53, "models": models, "model_id": mid,
             "ensemble": {"prob_up": self.dir_prob, "edge": self.dir_edge, "beats_baseline": self.dir_edge > 0.02},
         }
+
+    async def direction_score(self, model_id: str, candles: dict) -> dict:
+        if self.down:
+            raise MlServerError("the ML server could not be reached (ConnectError)")
+        self.score_calls.append((model_id, len(candles["close"]), candles["dates"][-1]))
+        if model_id not in self.kept:
+            raise MlServerError("ML server 404: that direction model is not kept here (the server restarted?): train it again", 404)
+        p = self.dir_prob if self.scored_prob is None else self.scored_prob
+        return {"model_id": model_id, "ahead": self.kept[model_id], "models": [{"model": "lightgbm", "prob_up": p}, {"model": "xgboost", "prob_up": p}],
+                "ensemble": {"prob_up": p}}
 
     async def evaluate(self, candles: dict, ahead: int, models: List[str], cuts: List[int], samples: int = 8) -> dict:
         """Each fake model: "kronos-mini" knows the future exactly; "chronos-2" says no change; "bad" fails."""

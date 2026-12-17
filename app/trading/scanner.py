@@ -83,6 +83,34 @@ def quote_from_upstox(key: str, e: dict) -> Optional[Quote]:
     )
 
 
+def quote_from_tick(key: str, t: dict, prev: Optional[Quote] = None) -> Optional[Quote]:
+    """A full-mode message of Upstox's WebSocket feed (app/market/feed.py) -> Quote: the last trade, the 5-level order
+    book, the day's open / high / low, volume and average price. prev: the instrument's last REST quote, for what the
+    feed does not carry (circuit limits) or a message left out."""
+    try:
+        ltp = float(t.get("ltp") or 0)
+    except (TypeError, ValueError):
+        return None
+    if ltp <= 0 or not t.get("full"):
+        return None
+    day = t.get("day") or {}
+
+    def pick(v, old, default):
+        return float(v) if v else (old if old is not None else default)
+
+    bids = [(float(p_), float(q_)) for p_, q_ in t.get("bids") or [] if p_ and q_]
+    asks = [(float(p_), float(q_)) for p_, q_ in t.get("asks") or [] if p_ and q_]
+    return Quote(
+        key=key, ltp=ltp, prev_close=pick(t.get("cp"), prev.prev_close if prev else None, ltp),
+        open=pick(day.get("open"), prev.open if prev else None, ltp),
+        high=max(pick(day.get("high"), prev.high if prev else None, ltp), ltp), low=min(pick(day.get("low"), prev.low if prev else None, ltp), ltp),
+        volume=pick(t.get("vtt"), prev.volume if prev else None, 0.0), vwap=pick(t.get("atp"), prev.vwap if prev else None, None),
+        bid=bids[0][0] if bids else None, ask=asks[0][0] if asks else None, bids=bids, asks=asks, time=float(t.get("ltt") or 0) / 1000,
+        lower_circuit=prev.lower_circuit if prev else None, upper_circuit=prev.upper_circuit if prev else None,
+        oi=pick(t.get("oi"), prev.oi if prev else None, None),
+    )
+
+
 def score(member, q: Optional[Quote], stats: dict, minutes_open: float, now_ts: float, cfg, nifty_change: Optional[float]) -> dict:
     """One member's row: its numbers, a direction bias, the score and, when filtered out, why."""
     row = {"symbol": member.symbol, "name": member.name, "industry": member.industry, "key": member.key, "score": 0, "bias": None, "reject": None}
@@ -140,7 +168,10 @@ def scan(members, quotes: Dict[str, Quote], stats: Dict[str, dict], minutes_open
     sector_change = {k: round(sum(v) / len(v), 3) for k, v in sectors.items()}
     for r in rows:
         r["sector_change_pct"] = sector_change.get(r["industry"])
-    shortlist = [r for r in rows if r["reject"] is None and r["bias"] is not None][: cfg.shortlist]
+    ok = [r for r in rows if r["reject"] is None and r["bias"] is not None]
+    # The best `shortlist`, then (dynamic) any further member scoring strong_score or more, up to `shortlist_max`.
+    most, strong = max(cfg.shortlist, getattr(cfg, "shortlist_max", cfg.shortlist)), getattr(cfg, "strong_score", 101)
+    shortlist = ok[: cfg.shortlist] + [r for r in ok[cfg.shortlist : most] if r["score"] >= strong]
     return {
         "rows": rows, "shortlist": [r["symbol"] for r in shortlist], "breadth": None if breadth is None else round(breadth, 3),
         "sectors": dict(sorted(sector_change.items(), key=lambda kv: -kv[1])), "priced": len(priced), "members": len(members),

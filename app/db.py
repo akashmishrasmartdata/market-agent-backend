@@ -520,6 +520,17 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+def storage_warning() -> Optional[str]:
+    """Why the data is not being kept, when it is not: a SQLite file on a disk that is erased on every deploy."""
+    if is_mongo() or engine().dialect.name != "sqlite" or not config.EPHEMERAL_DISK:
+        return None
+    return (
+        "Your data is not being kept: this backend saves to a file on a disk that is erased on every deploy and "
+        "restart (Render's free plan), so traders, open trades and the trade history are lost each time. Connect a "
+        "lasting database (MONGODB_URL, e.g. MongoDB Atlas) in the backend's environment before trading."
+    )
+
+
 async def ping() -> None:
     """Raises when the database cannot be reached (for /health)."""
     if is_mongo():

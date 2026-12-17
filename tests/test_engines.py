@@ -15,6 +15,7 @@ import httpx
 import numpy as np
 import pytest
 
+from app import config
 from app.routes.market import group_bars
 from app.trading import allocation, backtest as bt, costs, formula, portfolio
 from app.trading import strategy as strategies
@@ -147,7 +148,11 @@ def test_paper_broker_market_and_limit_orders():
     assert asyncio.run(b.place(OrderRequest("e3", "entry", "AAA", "K", "buy", 1), None)).status == "rejected"
 
 
-def test_upstox_broker_on_a_mock_transport():
+def test_upstox_broker_on_a_mock_transport(monkeypatch):
+    with pytest.raises(BrokerError) as off:
+        UpstoxBroker("tok")  # a paper-only server (LIVE_TRADING_ENABLED off) never starts the real broker
+    assert "paper only" in str(off.value)
+    monkeypatch.setattr(config, "LIVE_TRADING_ENABLED", True)
     calls = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -187,7 +192,7 @@ def test_upstox_broker_on_a_mock_transport():
 # --- safety and governance ------------------------------------------------------------------------------------------------------
 
 
-def test_governance_kill_switch_breakers_and_live_gates():
+def test_governance_kill_switch_breakers_and_live_gates(monkeypatch):
     async def go():
         g = Governance()
         await g.load()
@@ -208,6 +213,10 @@ def test_governance_kill_switch_breakers_and_live_gates():
         for _ in range(g.s.breakers.max_order_failures):
             await g.note_order_failure("a1", "rejected", now)
         assert g.block("a1", now) and g.block("other", now) is None
+        with pytest.raises(ValueError) as off:
+            await g.grant_live("a1", LIVE_PHRASE, 10_000)  # paper-only server: refused even with the right phrase
+        assert "paper only" in str(off.value) and "a1" not in g.s.live and g.snapshot()["paper_only"]
+        monkeypatch.setattr(config, "LIVE_TRADING_ENABLED", True)
         with pytest.raises(ValueError):
             await g.grant_live("a1", "yes please", 10_000)
         await g.grant_live("a1", LIVE_PHRASE, 10_000)
@@ -266,6 +275,15 @@ def test_delivery_charges():
     buy = costs.charges("equity_delivery", "buy", 100_000)
     assert buy["total"] > 100  # STT on the buy too
     assert costs.round_trip("equity_delivery", "long", 100_000, 100_000) == round(buy["total"] + c["total"], 2)
+
+
+def test_fo_stt_is_the_rate_since_april_2026():
+    """Budget 2026-27 raised STT on F&O sells from 1 April 2026: futures 0.05% (was 0.02%), options 0.15% of the premium
+    (was 0.1%). A Nifty futures scalp's charges were a fifth too low."""
+    assert costs.charges("futures", "sell", 1_000_000)["stt"] == 500.0
+    assert costs.charges("futures", "buy", 1_000_000)["stt"] == 0.0
+    assert costs.charges("options", "sell", 100_000)["stt"] == 150.0
+    assert costs.charges("equity_intraday", "sell", 1_000_000)["stt"] == 250.0  # cash intraday unchanged
 
 
 # --- backtests ------------------------------------------------------------------------------------------------------------------
@@ -385,7 +403,7 @@ def test_swing_desk_orders_on_a_signal_and_fills_at_the_open():
     from app.trading.risk import RiskConfig as RC
 
     tr = SimpleNamespace(
-        replay=False, killed=False, agent_id="agent-1", mode="live", state={}, regime={"tags": []}, _stats={}, view=View(), learner=None, realized=0.0,
+        replay=False, killed=False, paused=False, agent_id="agent-1", mode="live", state={}, regime={"tags": []}, _stats={}, view=View(), learner=None, realized=0.0,
         cfg=SimpleNamespace(swing=SwingSettings(enabled=True, strategies=["swing-breakout"]), unvalidated="paper_test", risk=RC()),
         gov=Governance(persist=False), event=event, _save=lambda *a, **k: None,
     )

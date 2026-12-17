@@ -23,6 +23,12 @@ def _on(name: str, default: str = "on") -> bool:
     return os.getenv(name, default).strip().lower() not in ("0", "off", "false", "no", "")
 
 
+def _strict_on(name: str) -> bool:
+    """For switches that must never turn on by accident: ON only for exactly 1 / on / true / yes. A typo, a stray
+    value or an empty value keeps it OFF."""
+    return os.getenv(name, "").strip().lower() in ("1", "on", "true", "yes")
+
+
 def api_key() -> str:
     """Every /v1 call carries it in X-API-Key. Read on every call so tests can change it. Empty = /v1 is closed."""
     return os.getenv("BACKEND_API_KEY", "")
@@ -58,6 +64,9 @@ DATABASE_URL = database_url(os.getenv("DATABASE_URL", "") or "sqlite+aiosqlite:/
 # mongodb+srv://user:password@cluster0.abcde.mongodb.net/?retryWrites=true&w=majority. The database is the one named
 # in the URL, else MONGODB_DB.
 MONGODB_URL = os.getenv("MONGODB_URL", "").strip()
+# A disk that is erased on every deploy and restart (Render's free web services; Render sets RENDER=true): a SQLite file
+# there loses every trader, trade and setting each time, so /health and the dashboard warn about it.
+EPHEMERAL_DISK = _on("EPHEMERAL_DISK", "on" if os.getenv("RENDER", "").strip() else "off")
 MONGODB_DB = os.getenv("MONGODB_DB", "").strip() or "market_agent"
 
 # The SmartAgentic ML Server: its /v1/finance routes (Kronos, FinBERT, LightGBM / XGBoost direction, Chronos-2 on
@@ -130,6 +139,9 @@ ALERTS_ENABLED = _on("ALERTS_ENABLED")
 ALERT_POLL_SECONDS = _int("ALERT_POLL_SECONDS", 20)
 # The dashboard's address, for "open in the dashboard" links in messages (e.g. http://localhost:5400). Empty = none.
 DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip().rstrip("/")
+# Where the paper-run watch's alerts go besides the dashboard (a data gap, a stuck trader, a refused Upstox token, a
+# restart in the session): telegram, email, whatsapp, comma-separated. Empty = every channel set up above.
+TRADING_ALERT_CHANNELS = os.getenv("TRADING_ALERT_CHANNELS", "").strip()
 
 # Paper portfolios (app/paper.py): how often pending orders, signal exits and the signals portfolios are worked.
 PAPER_TICK_SECONDS = _int("PAPER_TICK_SECONDS", 15)
@@ -137,11 +149,26 @@ PAPER_TICK_SECONDS = _int("PAPER_TICK_SECONDS", 15)
 # The autonomous intraday paper-trading agents (app/trading): agents that were running are started again after a
 # restart, with their open positions. Off = they stay stopped until started from the dashboard.
 TRADING_ENABLED = _on("TRADING_ENABLED")
-# Real orders through a broker (app/trading/broker.py): OFF unless LIVE_TRADING_ENABLED=1. Even then a trader sends
-# real orders only after it is switched to the broker in its settings AND live trading is allowed for it on the Safety
-# page (typed confirmation). Upstox's Analytics Token is read-only: orders need the daily OAuth access token.
-LIVE_TRADING_ENABLED = _on("LIVE_TRADING_ENABLED", "off")
-UPSTOX_TRADING_TOKEN = os.getenv("UPSTOX_TRADING_TOKEN", "").strip()
+# Real orders through a broker (app/trading/broker.py): OFF unless LIVE_TRADING_ENABLED is exactly 1 / on / true / yes
+# (anything else, a typo included, keeps this a paper-trading-only server). While it is off: no trader can be set to the
+# real broker, live permission cannot be granted, the broker refuses to start, and the order token below is not even
+# read. Even when it is on, a trader sends real orders only after it is switched to the broker in its settings AND live
+# trading is allowed for it on the Safety page (typed confirmation). Upstox's Analytics Token is read-only: orders need
+# the daily OAuth access token.
+LIVE_TRADING_ENABLED = _strict_on("LIVE_TRADING_ENABLED")
+UPSTOX_TRADING_TOKEN = os.getenv("UPSTOX_TRADING_TOKEN", "").strip() if LIVE_TRADING_ENABLED else ""
+PAPER_ONLY_TEXT = ("Real-money trading is switched off on this server: it trades on paper only. "
+                   "To change that, set LIVE_TRADING_ENABLED=1 and UPSTOX_TRADING_TOKEN in Backend/.env and restart the backend.")
+
+# The single strategy (app/trading/atps.py, the owner's decision of 17 Dec 2026): every trader trades the AI Adaptive Trend
+# Pullback Strategy only, within its risk rules, on paper; the models only validate and the optimiser only proposes.
+# On unless set to 0 / off / false / no.
+SINGLE_STRATEGY = _on("SINGLE_STRATEGY")
+# With the single strategy: a trader opens new trades (live, on paper) only with a version of it that passed the strategy
+# research, the shadow paper test and the owner's approval (app/trading/discovery.py). ATPS v1.0 did not (17 Dec 2026),
+# so autonomous trading stays off until a validated version is approved. Replays (and the shadow paper test) still
+# trade. On unless set to 0 / off / false / no.
+REQUIRE_VALIDATED_STRATEGY = _on("REQUIRE_VALIDATED_STRATEGY")
 
 # On first start, with no agent in the database, create the Stock Market Intelligence agent (app/agent/defaults.py).
 SEED_DEFAULT_AGENT = _on("SEED_DEFAULT_AGENT")

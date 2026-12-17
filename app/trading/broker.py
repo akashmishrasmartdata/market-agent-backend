@@ -22,10 +22,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Dict, List, Optional
 
 import httpx
 
+from .. import config
 from ..market.upstox import unreachable
 from .execution import fill as book_fill
 from .scanner import Quote
@@ -82,15 +84,17 @@ class PaperBroker:
     name = "paper"
     live = False
 
-    def __init__(self, slippage_bps: float = 2.0) -> None:
+    def __init__(self, slippage_bps: float = 2.0, half_spread_bps: Optional[float] = None) -> None:
         self.slippage_bps = slippage_bps
+        self.half_spread_bps = half_spread_bps  # None: the typical one when there is no order book (a replay: 0, see engine._slip_bps)
 
     async def place(self, req: OrderRequest, quote: Optional[Quote], must_complete: bool = False) -> OrderResult:
         if quote is None:
             return OrderResult("rejected", note="no live price for the order")
         if req.order_type == "limit":
             return self.try_limit(req, quote) or OrderResult("open", note=f"resting: limit {req.limit_price:,.2f}")
-        f = book_fill(req.side, req.qty, quote, self.slippage_bps, req.lot, must_complete=must_complete)
+        f = book_fill(req.side, req.qty, quote, self.slippage_bps, req.lot, must_complete=must_complete,
+                      **({} if self.half_spread_bps is None else {"half_spread_bps": self.half_spread_bps}))
         if f is None:
             return OrderResult("rejected", note="the order book held less than a fifth of the order")
         return OrderResult("filled" if f.qty >= req.qty else "partial", f.qty, f.price, note=f.note, levels=f.levels)
@@ -108,6 +112,17 @@ class PaperBroker:
                 return OrderResult("filled", req.qty, round(max(px, lim), 4), note="limit reached")
         return None
 
+    @staticmethod
+    def try_limit_in_bar(req: OrderRequest, o: float, h: float, l_: float) -> Optional[OrderResult]:
+        """A replay: the limit checked against a whole minute (as the backtest checks a bar), not only its close.
+        A buy fills once the low reaches the limit, at the limit, or at the open when it opened below it."""
+        lim = float(req.limit_price or 0)
+        if req.side == "buy" and l_ <= lim:
+            return OrderResult("filled", req.qty, round(min(lim, o), 4), note="limit reached in the minute")
+        if req.side == "sell" and h >= lim:
+            return OrderResult("filled", req.qty, round(max(lim, o), 4), note="limit reached in the minute")
+        return None
+
     async def modify(self, broker_order_id: str, **changes) -> OrderResult:
         return OrderResult("open", broker_order_id=broker_order_id, note="modified")
 
@@ -116,6 +131,9 @@ class PaperBroker:
 
     async def positions(self) -> Optional[List[dict]]:
         return None  # paper: the engine's own book is the truth
+
+    async def settle(self, res: OrderResult) -> OrderResult:
+        return res  # paper orders never keep working
 
     def describe(self) -> dict:
         return {"broker": "paper", "live": False, "note": "orders fill against the live order book; nothing reaches a broker"}
@@ -128,6 +146,8 @@ class UpstoxBroker:
     live = True
 
     def __init__(self, token: str, transport: Optional[httpx.AsyncBaseTransport] = None, retries: int = 2) -> None:
+        if not config.LIVE_TRADING_ENABLED:
+            raise BrokerError(config.PAPER_ONLY_TEXT)
         if not token:
             raise BrokerError("no UPSTOX_TRADING_TOKEN in Backend/.env (the OAuth access token; the Analytics Token cannot place orders)")
         self._token = token
@@ -223,8 +243,97 @@ class UpstoxBroker:
 
     async def positions(self) -> Optional[List[dict]]:
         d = await self._call(API, "GET", "/v2/portfolio/short-term-positions")
-        return [{"instrument_key": p.get("instrument_token"), "qty": int(p.get("quantity") or 0), "avg": p.get("average_price"), "pnl": p.get("pnl")}
-                for p in (d.get("data") or [])]
+        return [{"instrument_key": p.get("instrument_token"), "qty": int(p.get("quantity") or 0), "avg": p.get("average_price"), "pnl": p.get("pnl"),
+                 "product": p.get("product")} for p in (d.get("data") or [])]
+
+    async def trades_today(self) -> List[dict]:
+        """Today's executed trades in the account (GET /v2/order/trades/get-trades-for-day): order id, instrument, side,
+        quantity and average price. Used to find what closed a position outside the engine (Upstox's own square-off or a
+        hand-made order) and at what price."""
+        d = await self._call(API, "GET", "/v2/order/trades/get-trades-for-day")
+        return [{"order_id": str(t.get("order_id") or ""), "instrument_token": str(t.get("instrument_token") or ""),
+                 "symbol": str(t.get("trading_symbol") or t.get("tradingsymbol") or ""), "side": str(t.get("transaction_type") or "").lower(),
+                 "qty": int(t.get("quantity") or 0), "price": float(t.get("average_price") or 0)} for t in (d.get("data") or [])]
+
+    async def trade_history(self, day: date, segment: str = "EQ") -> List[dict]:
+        """An earlier day's executed trades (GET /v2/charges/historical-trades, the last 3 financial years). No order
+        ids there, and the instrument key only for equity; price is each trade's price."""
+        out: List[dict] = []
+        for page in range(1, 21):  # at most 20 000 trades of a day
+            d = await self._call(API, "GET", "/v2/charges/historical-trades",
+                                 params={"segment": segment, "start_date": day.isoformat(), "end_date": day.isoformat(), "page_number": page, "page_size": 1000})
+            rows = d.get("data") or []
+            out += [{"instrument_token": str(t.get("instrument_token") or ""), "symbol": str(t.get("symbol") or t.get("scrip_name") or ""),
+                     "side": str(t.get("transaction_type") or "").lower(), "qty": int(t.get("quantity") or 0), "price": float(t.get("price") or 0),
+                     "day": str(t.get("trade_date") or "")} for t in rows]
+            meta = (d.get("meta_data") or d.get("metadata") or {}).get("page") or {}
+            if len(rows) < 1000 or page >= int(meta.get("total_pages") or page):
+                break
+        return out
+
+    async def settle(self, res: OrderResult) -> OrderResult:
+        """A market order still working after wait() (none or part of it filled): the rest is cancelled at Upstox and its
+        final state read, so nothing keeps working there unseen. Its status is "open" only when the cancel failed and the
+        order may still fill (the caller stops new trades and says so)."""
+        if res.status not in ("open", "partial") or not res.broker_order_id:
+            return res
+        cancel_error = ""
+        try:
+            await self.cancel(res.broker_order_id)
+        except BrokerError as exc:
+            cancel_error = str(exc)
+        try:  # the cancel's outcome (a fill may have come first): a couple of seconds for Upstox to settle it
+            final = await (self.status(res.broker_order_id) if cancel_error else self.wait(res.broker_order_id, 2.0))
+        except BrokerError:
+            final = res
+        if final.status in ("open", "partial") and not cancel_error:
+            final.status = "cancelled"  # the cancel went through; the order book's answer is a moment behind
+        if final.status in ("open", "partial"):
+            final.status, final.note = "open", f"the rest could not be cancelled at Upstox ({cancel_error or 'no answer'}): check it there"
+        elif final.filled_qty:
+            final.note = f"{final.filled_qty} filled, the rest cancelled at Upstox"
+        return final
 
     def describe(self) -> dict:
         return {"broker": "upstox", "live": True, "note": "REAL orders through Upstox"}
+
+
+class ShutBroker:
+    """A position or order held at Upstox while this server cannot send real orders (LIVE_TRADING_ENABLED off or no
+    token): every call fails, so nothing held at Upstox is booked as closed or cancelled here while it is still open there."""
+
+    name = "upstox"
+    live = True
+
+    def __init__(self, why: str) -> None:
+        self.why = why
+
+    async def place(self, req: OrderRequest, quote: Optional[Quote] = None, must_complete: bool = False) -> OrderResult:
+        raise BrokerError(self.why)
+
+    async def status(self, order_id: str) -> OrderResult:
+        raise BrokerError(self.why)
+
+    async def wait(self, order_id: str, seconds: float = 5.0) -> OrderResult:
+        raise BrokerError(self.why)
+
+    async def settle(self, res: OrderResult) -> OrderResult:
+        return res
+
+    async def modify(self, broker_order_id: str, **changes) -> OrderResult:
+        raise BrokerError(self.why)
+
+    async def cancel(self, broker_order_id: str) -> OrderResult:
+        raise BrokerError(self.why)
+
+    async def positions(self) -> Optional[List[dict]]:
+        raise BrokerError(self.why)
+
+    async def trades_today(self) -> List[dict]:
+        raise BrokerError(self.why)
+
+    async def trade_history(self, day: date, segment: str = "EQ") -> List[dict]:
+        raise BrokerError(self.why)
+
+    def describe(self) -> dict:
+        return {"broker": "upstox", "live": True, "note": self.why}

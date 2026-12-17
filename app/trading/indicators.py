@@ -125,26 +125,37 @@ def sma(x: Arr, n: int) -> Arr:
     return _s(x).rolling(n, min_periods=n).mean().values
 
 
-def ema(x: Arr, n: int) -> Arr:
+def _seeded(x: Arr, n: int, alpha: float) -> Arr:
+    """An exponential average that starts from the simple average of its first n values and is unknown (NaN) before
+    that, as TA-Lib's EMA and Wilder's (and TradingView's) RMA do. Started from the first value instead, the early
+    values leaned on that one bar: on real 5-minute bars RSI was up to 38 points off and ADX 66 at their first values."""
     s = _s(x)
     first = s.first_valid_index()
     out = np.full(len(x), np.nan)
-    if first is None:
+    if first is None or len(x) - first < n:
         return out
-    e = s.iloc[first:].ewm(span=n, adjust=False, min_periods=n).mean().values
-    out[first:] = e
+    w = s.iloc[first + n - 1:].copy()
+    w.iloc[0] = s.iloc[first:first + n].mean()
+    out[first + n - 1:] = w.ewm(alpha=alpha, adjust=False).mean().values
     return out
+
+
+def ema(x: Arr, n: int) -> Arr:
+    return _seeded(x, n, 2 / (n + 1))
 
 
 def rma(x: Arr, n: int) -> Arr:
     """Wilder's smoothing (RSI, ATR, ADX)."""
-    s = _s(x)
-    first = s.first_valid_index()
-    out = np.full(len(x), np.nan)
-    if first is None:
-        return out
-    out[first:] = s.iloc[first:].ewm(alpha=1 / n, adjust=False, min_periods=n).mean().values
-    return out
+    return _seeded(x, n, 1 / n)
+
+
+def change(x: Arr) -> Arr:
+    """Bar-to-bar change, NaN on the first bar. A change within float rounding is 0, as in TA-Lib: prices sit on a tick
+    grid, so a derived price such as (H+L+C)/3 that did not move can still differ in its last bit, and its sign then
+    sent a whole bar's money flow the wrong way."""
+    d = np.diff(x, prepend=np.nan)
+    with np.errstate(invalid="ignore"):
+        return np.where(np.abs(d) <= 1e-9 * np.abs(x), 0.0, d)
 
 
 def wma(x: Arr, n: int) -> Arr:
@@ -170,6 +181,19 @@ def atr(f: Frame, n: int = 14) -> Arr:
     return rma(true_range(f), n)
 
 
+def linreg_end(x: Arr, n: int) -> Arr:
+    """The least-squares line through the last n values, at the last of them (TradingView's ta.linreg(x, n, 0)); NaN
+    while any of them is."""
+    out = np.full(len(x), np.nan)
+    if n < 1 or len(x) < n:
+        return out
+    w = np.lib.stride_tricks.sliding_window_view(np.asarray(x, dtype=float), n)
+    idx = np.arange(n, dtype=float) - (n - 1) / 2
+    den = float((idx * idx).sum()) or 1.0
+    out[n - 1:] = w.mean(axis=1) + (w @ idx) / den * idx[-1]
+    return out
+
+
 def hh(x: Arr, n: int) -> Arr:
     return _s(x).rolling(n, min_periods=n).max().values
 
@@ -191,14 +215,16 @@ def _per_day(f: Frame, values: Arr, how: str) -> Arr:
 
 
 def _prev_day(f: Frame) -> Dict[str, Arr]:
-    """Each bar's previous day's open, high, low and close (NaN on the frame's first day)."""
+    """Each bar's previous day's open, high, low and close (NaN on the frame's first day). The bars are oldest first,
+    so each day is one run of bars: numpy over the runs (a pandas group-by took several milliseconds a frame)."""
     if not f.n:
         return {k: np.zeros(0) for k in ("open", "high", "low", "close")}
-    df = pd.DataFrame({"d": f.day, "o": f.open, "h": f.high, "l": f.low, "c": f.close})
-    daily = df.groupby("d").agg(o=("o", "first"), h=("h", "max"), l=("l", "min"), c=("c", "last"))
-    prev = daily.shift(1)
-    m = prev.reindex(f.day)
-    return {"open": m["o"].values, "high": m["h"].values, "low": m["l"].values, "close": m["c"].values}
+    new = np.r_[True, f.day[1:] != f.day[:-1]]
+    starts = np.flatnonzero(new)
+    ends = np.r_[starts[1:], f.n] - 1
+    run = np.cumsum(new) - 1
+    daily = {"open": f.open[starts], "high": np.fmax.reduceat(f.high, starts), "low": np.fmin.reduceat(f.low, starts), "close": f.close[ends]}
+    return {k: np.r_[np.nan, v[:-1]][run] for k, v in daily.items()}
 
 
 # --- the registry -------------------------------------------------------------------------------------------------------
@@ -240,6 +266,12 @@ class Indicator:
     signal: bool = False  # outputs are 1/0 (a pattern or a state)
     description: str = ""
     needs_volume: bool = False
+    # Bars it needs before its values settle: `warmup` times its longest length (averages and windows 3x; Wilder's
+    # smoothing 10x: on real 5-minute bars RSI 14 read from 3x its length was up to 6.6 points, ADX up to 32 points,
+    # off the long-history value, and under 0.07 at 10x), and at least `warmup_bars` whatever its lengths (an ATR 14
+    # inside it; the parabolic SAR, which depends on where it starts).
+    warmup: float = 3.0
+    warmup_bars: int = 0
 
     def resolve(self, given: dict) -> dict:
         known = {p.name: p for p in self.params}
@@ -365,90 +397,111 @@ def _kama(f, period, fast, slow):
     if f.n <= period:
         return {"value": out}
     fsc, ssc = 2 / (fast + 1), 2 / (slow + 1)
-    out[period - 1] = c[period - 1]
+    prev = c[period - 1]  # the start (TA-Lib's): not shown, the first value is the next bar's
     for i in range(period, f.n):
-        change = abs(c[i] - c[i - period])
+        moved = abs(c[i] - c[i - period])
         vol = np.sum(np.abs(np.diff(c[i - period : i + 1])))
-        er = change / vol if vol > 0 else 0.0
+        er = moved / vol if vol > 0 else 0.0
         sc = (er * (fsc - ssc) + ssc) ** 2
-        out[i] = out[i - 1] + sc * (c[i] - out[i - 1])
+        prev = prev + sc * (c[i] - prev)
+        out[i] = prev
     return {"value": out}
 
 
 @reg("supertrend", "Supertrend", "trend", [P("period", 10), P("multiplier", 3.0, 0.5, 10)], outputs=(("value", "Line"), ("direction", "Direction")),
-     overlay=True, description="A trailing line from ATR: price above it = uptrend (+1), below = downtrend (-1).")
+     overlay=True, description="A trailing line from ATR: price above it = uptrend (+1), below = downtrend (-1).", warmup=10)
 def _supertrend(f, period, multiplier):
+    # TradingView's ta.supertrend (its direction is -1 for up; here +1 is up): a band only tightens, unless the
+    # previous close was beyond it; it starts in a downtrend.
     a = atr(f, period)
     hl2 = (f.high + f.low) / 2
-    up, dn = hl2 - multiplier * a, hl2 + multiplier * a
+    up, dn = (hl2 - multiplier * a).tolist(), (hl2 + multiplier * a).tolist()
+    cl, ok = f.close.tolist(), np.isfinite(a).tolist()
     line, d = np.full(f.n, np.nan), np.full(f.n, np.nan)
-    fu, fd = np.nan, np.nan
+    fu = fd = prev_d = math.nan
     for i in range(f.n):
-        if not np.isfinite(a[i]):
+        if not ok[i]:
             continue
-        prev_close = f.close[i - 1] if i else f.close[i]
-        fu = up[i] if not np.isfinite(fu) or prev_close <= fu else max(up[i], fu)
-        fd = dn[i] if not np.isfinite(fd) or prev_close >= fd else min(dn[i], fd)
-        prev_d = d[i - 1] if i and np.isfinite(d[i - 1]) else 1.0
-        if prev_d > 0 and f.close[i] < fu:
-            d[i] = -1.0
-        elif prev_d < 0 and f.close[i] > fd:
-            d[i] = 1.0
+        pc = cl[i - 1] if i else cl[i]
+        fu = up[i] if math.isnan(fu) or up[i] > fu or pc < fu else fu
+        fd = dn[i] if math.isnan(fd) or dn[i] < fd or pc > fd else fd
+        if math.isnan(prev_d):
+            prev_d = -1.0
+        elif prev_d < 0:
+            prev_d = 1.0 if cl[i] > fd else -1.0
         else:
-            d[i] = prev_d
-        line[i] = fu if d[i] > 0 else fd
+            prev_d = -1.0 if cl[i] < fu else 1.0
+        d[i], line[i] = prev_d, fu if prev_d > 0 else fd
     return {"value": line, "direction": d}
 
 
-@reg("psar", "Parabolic SAR", "trend", [P("step", 0.02, 0.001, 0.5), P("max_step", 0.2, 0.01, 1)], outputs=(("value", "SAR"), ("direction", "Direction")), overlay=True)
+@reg("psar", "Parabolic SAR", "trend", [P("step", 0.02, 0.001, 0.5), P("max_step", 0.2, 0.01, 1)], outputs=(("value", "SAR"), ("direction", "Direction")), overlay=True, warmup_bars=200)
 def _psar(f, step, max_step):
+    # Wilder's parabolic SAR as TA-Lib computes it: the value at a bar is the stop for that bar; touching it turns the
+    # trend, and the new stop starts at the old trend's extreme but never inside this bar's or the last bar's range.
     out, d = np.full(f.n, np.nan), np.full(f.n, np.nan)
-    if f.n < 3:
+    if f.n < 2:
         return {"value": out, "direction": d}
-    up = f.close[1] >= f.close[0]
-    sar = f.low[0] if up else f.high[0]
-    ep = f.high[1] if up else f.low[1]
+    hi, lo = f.high.tolist(), f.low.tolist()
+    fell, rose = lo[0] - lo[1], hi[1] - hi[0]
+    up = not (fell > 0 and rose < fell)  # the first trend: down if the second bar fell more than it rose (TA-Lib's -DM)
+    ep, sar = (hi[1], lo[0]) if up else (lo[1], hi[0])
     af = step
+    new_h, new_l = hi[1], lo[1]
     for i in range(1, f.n):
-        sar = sar + af * (ep - sar)
+        prev_h, prev_l, new_h, new_l = new_h, new_l, hi[i], lo[i]
         if up:
-            sar = min(sar, f.low[i - 1], f.low[i - 2] if i > 1 else f.low[i - 1])
-            if f.low[i] < sar:
-                up, sar, ep, af = False, ep, f.low[i], step
-            elif f.high[i] > ep:
-                ep, af = f.high[i], min(af + step, max_step)
+            if new_l <= sar:
+                up, sar = False, max(ep, prev_h, new_h)
+                out[i], d[i] = sar, -1.0
+                af, ep = step, new_l
+                sar = max(sar + af * (ep - sar), prev_h, new_h)
+                continue
+            out[i], d[i] = sar, 1.0
+            if new_h > ep:
+                ep, af = new_h, min(af + step, max_step)
+            sar = min(sar + af * (ep - sar), prev_l, new_l)
         else:
-            sar = max(sar, f.high[i - 1], f.high[i - 2] if i > 1 else f.high[i - 1])
-            if f.high[i] > sar:
-                up, sar, ep, af = True, ep, f.high[i], step
-            elif f.low[i] < ep:
-                ep, af = f.low[i], min(af + step, max_step)
-        out[i], d[i] = sar, 1.0 if up else -1.0
+            if new_h >= sar:
+                up, sar = True, min(ep, prev_l, new_l)
+                out[i], d[i] = sar, 1.0
+                af, ep = step, new_h
+                sar = min(sar + af * (ep - sar), prev_l, new_l)
+                continue
+            out[i], d[i] = sar, -1.0
+            if new_l < ep:
+                ep, af = new_l, min(af + step, max_step)
+            sar = max(sar + af * (ep - sar), prev_h, new_h)
     return {"value": out, "direction": d}
 
 
 @reg("ichimoku", "Ichimoku cloud", "trend", [P("tenkan", 9), P("kijun", 26), P("senkou", 52)],
      outputs=(("tenkan", "Conversion line"), ("kijun", "Base line"), ("span_a", "Leading span A"), ("span_b", "Leading span B"), ("cloud_top", "Cloud top"), ("cloud_bottom", "Cloud bottom")),
-     overlay=True, description="The cloud at each bar is the one projected 26 bars earlier, so it uses no later data.")
+     overlay=True, description="The cloud at each bar is the one projected 26 bars ahead, counting this bar as the first (25 bars "
+                               "earlier, as TradingView draws it), so it uses no later data.")
 def _ichimoku(f, tenkan, kijun, senkou):
     t = (hh(f.high, tenkan) + ll(f.low, tenkan)) / 2
     k = (hh(f.high, kijun) + ll(f.low, kijun)) / 2
-    a = shift((t + k) / 2, kijun)
-    b = shift((hh(f.high, senkou) + ll(f.low, senkou)) / 2, kijun)
+    lead = max(0, kijun - 1)  # TradingView: offset = displacement - 1
+    a = shift((t + k) / 2, lead)
+    b = shift((hh(f.high, senkou) + ll(f.low, senkou)) / 2, lead)
     return {"tenkan": t, "kijun": k, "span_a": a, "span_b": b, "cloud_top": np.fmax(a, b), "cloud_bottom": np.fmin(a, b)}
 
 
 @reg("adx", "ADX / DMI", "trend", [P("period", 14)], outputs=(("adx", "ADX"), ("plus_di", "+DI"), ("minus_di", "-DI")),
-     description="Trend strength: ADX above 25 = a strong trend, below 20 = no trend. +DI above -DI = up.")
+     description="Trend strength: ADX above 25 = a strong trend, below 20 = no trend. +DI above -DI = up.", warmup=10)
 def _adx(f, period):
     up, dn = np.diff(f.high, prepend=np.nan), -np.diff(f.low, prepend=np.nan)
     pdm = np.where((up > dn) & (up > 0), up, 0.0)
     mdm = np.where((dn > up) & (dn > 0), dn, 0.0)
     pdm[0] = mdm[0] = np.nan
-    tr = rma(true_range(f), period)
+    tr = true_range(f)
+    tr[0:1] = np.nan  # as the moves: TradingView's DMI starts both at the second bar
+    tr = rma(tr, period)
     pdi = 100 * rma(pdm, period) / tr
     mdi = 100 * rma(mdm, period) / tr
-    dx = 100 * np.abs(pdi - mdi) / (pdi + mdi)
+    both = pdi + mdi
+    dx = 100 * np.abs(pdi - mdi) / np.where(both == 0, 1.0, both)
     return {"adx": rma(dx, period), "plus_di": pdi, "minus_di": mdi}
 
 
@@ -493,7 +546,7 @@ def _vortex(f, period):
 
 
 @reg("ma_dist", "Distance from a moving average", "trend", [P("period", 20), Param("kind", "ema", 0, 0, "Average", ("ema", "sma"))],
-     outputs=(("atr", "In ATRs"), ("pct", "In %")), description="How far the close is from the average: + above, - below.")
+     outputs=(("atr", "In ATRs"), ("pct", "In %")), description="How far the close is from the average: + above, - below.", warmup_bars=140)
 def _ma_dist(f, period, kind):
     m = ema(f.close, period) if kind == "ema" else sma(f.close, period)
     return {"atr": (f.close - m) / atr(f, 14), "pct": (f.close / m - 1) * 100}
@@ -508,7 +561,7 @@ def rsi_of(x: Arr, n: int) -> Arr:
     return 100 - 100 / (1 + g / l_)
 
 
-@reg("rsi", "Relative strength index (RSI)", "momentum", [P("period", 14, 2), SRC()], description="0–100: above 70 overbought, below 30 oversold; 50 splits up and down momentum.")
+@reg("rsi", "Relative strength index (RSI)", "momentum", [P("period", 14, 2), SRC()], description="0–100: above 70 overbought, below 30 oversold; 50 splits up and down momentum.", warmup=10)
 def _rsi(f, period, source):
     r = rsi_of(_src(f, source), period)
     return {"value": np.where(np.isfinite(r), r, np.nan)}
@@ -522,7 +575,7 @@ def _stoch(f, k, d, smooth):
     return {"k": kk, "d": sma(kk, d)}
 
 
-@reg("stochrsi", "Stochastic RSI", "momentum", [P("period", 14, 2), P("k", 3), P("d", 3)], outputs=(("k", "%K"), ("d", "%D")))
+@reg("stochrsi", "Stochastic RSI", "momentum", [P("period", 14, 2), P("k", 3), P("d", 3)], outputs=(("k", "%K"), ("d", "%D")), warmup=10)
 def _stochrsi(f, period, k, d):
     r = rsi_of(f.close, period)
     raw = 100 * (r - ll(r, period)) / (hh(r, period) - ll(r, period))
@@ -582,8 +635,8 @@ def _tsi(f, long, short, signal):
 @reg("uo", "Ultimate oscillator", "momentum", [P("fast", 7), P("mid", 14), P("slow", 28)])
 def _uo(f, fast, mid, slow):
     pc = shift(f.close)
-    bp = f.close - np.fmin(f.low, pc)
-    tr = np.fmax(f.high, pc) - np.fmin(f.low, pc)
+    bp = f.close - np.minimum(f.low, pc)  # unknown on the first bar (no previous close), as in TA-Lib and TradingView
+    tr = np.maximum(f.high, pc) - np.minimum(f.low, pc)
 
     def avg(n):
         return _s(bp).rolling(n, min_periods=n).sum().values / _s(tr).rolling(n, min_periods=n).sum().values
@@ -605,9 +658,12 @@ def _trix(f, period):
 
 @reg("cmo", "Chande momentum oscillator", "momentum", [P("period", 14, 2)])
 def _cmo(f, period):
-    d = np.diff(f.close, prepend=np.nan)
-    up = _s(np.where(d > 0, d, 0.0)).rolling(period, min_periods=period).sum().values
-    dn = _s(np.where(d < 0, -d, 0.0)).rolling(period, min_periods=period).sum().values
+    # Chande's sums of the last N changes, as TradingView's ta.cmo (TA-Lib smooths them the RSI way instead); the
+    # first bar has no change, so the first value is N bars in.
+    d = change(f.close)
+    known = np.where(np.isnan(d), np.nan, 1.0)
+    up = _s(np.where(d > 0, d, 0.0) * known).rolling(period, min_periods=period).sum().values
+    dn = _s(np.where(d < 0, -d, 0.0) * known).rolling(period, min_periods=period).sum().values
     return {"value": 100 * (up - dn) / (up + dn)}
 
 
@@ -634,15 +690,34 @@ def _vema(f, period):
      description="This bar's volume ÷ the average of the N bars before it: 2 = twice the usual.")
 def _rvol(f, period):
     prior = shift(sma(f.volume, period))
-    return {"value": f.volume / prior}
+    return {"value": np.where(prior > 0, f.volume / prior, np.nan)}  # no volume to compare with: unknown, not infinite
 
 
 @reg("rvol_tod", "Relative volume at this time of day", "volume", [P("days", 10, 2, 60)], needs_volume=True,
      description="This bar's volume ÷ the average volume of the same bar (time of day) on the previous N days: fair at the open and the close, when volume is always high.")
 def _rvol_tod(f, days):
-    df = pd.DataFrame({"m": f.minute, "v": f.volume})
-    prior = df.groupby("m")["v"].transform(lambda s: s.shift(1).rolling(days, min_periods=max(2, days // 3)).mean()).values
-    return {"value": f.volume / prior}
+    # The mean of the same bar's volume on its previous `days` occurrences (at least max(2, days // 3) of them), as
+    # groupby(minute).shift(1).rolling(days).mean() but with running sums over the bars sorted by time of day (a pandas
+    # group-by with a function per time of day took about 30 ms a frame).
+    days, n = int(days), f.n
+    if not n:
+        return {"value": np.zeros(0)}
+    order = np.lexsort((np.arange(n), f.minute))
+    vs, m = f.volume[order], f.minute[order]
+    first = np.flatnonzero(np.r_[True, m[1:] != m[:-1]])
+    group_start = first[np.cumsum(np.r_[True, m[1:] != m[:-1]]) - 1]
+    ok = ~np.isnan(vs)
+    total = np.r_[0.0, np.cumsum(np.where(ok, vs, 0.0))]
+    count = np.r_[0, np.cumsum(ok)]
+    i = np.arange(n)
+    lo = np.maximum(group_start, i - days)
+    s, c = total[i] - total[lo], count[i] - count[lo]
+    mean = np.where(c >= max(2, days // 3), s / np.maximum(c, 1), np.nan)
+    prior = np.empty(n)
+    prior[order] = mean
+    # Unknown, not infinite, where those days traded nothing then: in Upstox's past 1-minute bars from about August
+    # to 4 December 2026, 15:15-15:29 held no trades but one closing print (a closing auction).
+    return {"value": np.where(prior > 0, f.volume / prior, np.nan)}
 
 
 @reg("volume_z", "Volume spike (z-score)", "volume", [P("period", 20, 3)], needs_volume=True,
@@ -651,7 +726,7 @@ def _vz(f, period):
     s = _s(f.volume)
     m = s.rolling(period, min_periods=period).mean().shift(1).values
     sd = s.rolling(period, min_periods=period).std().shift(1).values
-    return {"value": (f.volume - m) / sd}
+    return {"value": np.where(sd > 0, (f.volume - m) / sd, np.nan)}
 
 
 @reg("day_volume", "Volume so far today", "volume", outputs=(("value", "Shares today"), ("vs_avg", "vs average day (same time)")), needs_volume=True)
@@ -688,10 +763,11 @@ def _cmf(f, period):
 def _mfi(f, period):
     tp = _src(f, "hlc3")
     rmf = tp * f.volume
-    d = np.diff(tp, prepend=np.nan)
-    pos = _s(np.where(d > 0, rmf, 0.0)).rolling(period, min_periods=period).sum().values
-    neg = _s(np.where(d < 0, rmf, 0.0)).rolling(period, min_periods=period).sum().values
-    return {"value": 100 - 100 / (1 + pos / neg)}
+    d = change(tp)  # an unchanged typical price is neither inflow nor outflow, even when rounding says otherwise
+    known = np.where(np.isnan(d), np.nan, 1.0)
+    pos = _s(np.where(d > 0, rmf, 0.0) * known).rolling(period, min_periods=period).sum().values
+    neg = _s(np.where(d < 0, rmf, 0.0) * known).rolling(period, min_periods=period).sum().values
+    return {"value": 100 * pos / (pos + neg)}
 
 
 @reg("vwap", "VWAP (session) with bands", "volume", [P("mult1", 1.0, 0.1, 5, "Band 1 (σ)"), P("mult2", 2.0, 0.1, 5, "Band 2 (σ)")],
@@ -702,13 +778,14 @@ def _vwap(f, mult1, mult2):
     v = f.volume
     cv = _per_day(f, v, "sum")
     vw = _per_day(f, tp * v, "sum") / cv
-    var = _per_day(f, v * tp * tp, "sum") / cv - vw * vw
+    x = tp - _per_day(f, tp, "first")  # about the day's first price: E[x²] - E[x]² of prices themselves lost digits
+    var = _per_day(f, v * x * x, "sum") / cv - (vw - (tp - x)) ** 2
     sd = np.sqrt(np.clip(var, 0, None))
     return {"vwap": vw, "upper1": vw + mult1 * sd, "lower1": vw - mult1 * sd, "upper2": vw + mult2 * sd, "lower2": vw - mult2 * sd}
 
 
 @reg("vwap_dist", "Distance from VWAP", "volume", outputs=(("atr", "In ATRs"), ("pct", "In %")), needs_volume=True,
-     description="How far the close is from today's VWAP: + above, - below. Far from VWAP = stretched.")
+     description="How far the close is from today's VWAP: + above, - below. Far from VWAP = stretched.", warmup_bars=140)
 def _vwap_dist(f):
     vw = _vwap(f, 1.0, 2.0)["vwap"]
     return {"atr": (f.close - vw) / atr(f, 14), "pct": (f.close / vw - 1) * 100}
@@ -781,12 +858,12 @@ def _vprofile(f, value_area):
 # --- volatility ---------------------------------------------------------------------------------------------------------
 
 
-@reg("atr", "Average true range (ATR)", "volatility", [P("period", 14, 2)], description="The usual size of a bar, in rupees.")
+@reg("atr", "Average true range (ATR)", "volatility", [P("period", 14, 2)], description="The usual size of a bar, in rupees.", warmup=10)
 def _atr(f, period):
     return {"value": atr(f, period)}
 
 
-@reg("natr", "ATR %", "volatility", [P("period", 14, 2)], description="ATR as a % of the price: compares volatility across stocks.")
+@reg("natr", "ATR %", "volatility", [P("period", 14, 2)], description="ATR as a % of the price: compares volatility across stocks.", warmup=10)
 def _natr(f, period):
     return {"value": atr(f, period) / f.close * 100}
 
@@ -801,7 +878,7 @@ def _bb(f, period, mult):
 
 
 @reg("keltner", "Keltner channels", "volatility", [P("period", 20, 2), P("mult", 2.0, 0.5, 5), P("atr_period", 10, 2)],
-     outputs=(("upper", "Upper"), ("middle", "Middle"), ("lower", "Lower")), overlay=True)
+     outputs=(("upper", "Upper"), ("middle", "Middle"), ("lower", "Lower")), overlay=True, warmup=10)
 def _keltner(f, period, mult, atr_period):
     m = ema(f.close, period)
     a = atr(f, atr_period)
@@ -818,12 +895,12 @@ def _donchian(f, period):
 @reg("stdev", "Standard deviation of returns", "volatility", [P("period", 20, 2)], description="Volatility of bar-to-bar returns, in %.")
 def _stdev(f, period):
     r = (f.close / shift(f.close) - 1) * 100
-    return {"value": _s(r).rolling(period, min_periods=period).std().values}
+    return {"value": _s(r).rolling(period, min_periods=period).std(ddof=0).values}  # population, as TA-Lib and TradingView
 
 
 @reg("squeeze", "Squeeze (Bollinger inside Keltner)", "volatility", [P("period", 20, 2), P("bb_mult", 2.0, 0.5, 5), P("kc_mult", 1.5, 0.5, 5)],
      outputs=(("on", "Squeeze on (1/0)"), ("fired", "Squeeze released this bar (1/0)"), ("momentum", "Momentum")), signal=False,
-     description="Bands contract inside the Keltner channel before a big move; 'fired' marks the release.")
+     description="Bands contract inside the Keltner channel before a big move; 'fired' marks the release.", warmup=10)
 def _squeeze(f, period, bb_mult, kc_mult):
     b = _bb(f, period, bb_mult)
     k = _keltner(f, period, kc_mult, period)
@@ -833,7 +910,9 @@ def _squeeze(f, period, bb_mult, kc_mult):
     prev = shift(on_f)
     fired = np.where(np.isfinite(prev) & valid, ((prev == 1) & (on_f == 0)).astype(float), np.nan)
     mid = (hh(f.high, period) + ll(f.low, period)) / 2
-    return {"on": on_f, "fired": fired, "momentum": f.close - (mid + sma(f.close, period)) / 2}
+    # The squeeze's momentum (John Carter's TTM, LazyBear's on TradingView): the close's distance from the middle of
+    # the channel and the average, smoothed by a regression line over the last N bars (its value at this bar).
+    return {"on": on_f, "fired": fired, "momentum": linreg_end(f.close - (mid + sma(f.close, period)) / 2, period)}
 
 
 @reg("chop", "Choppiness index", "volatility", [P("period", 14, 2)], description="Above 61.8 = choppy, sideways; below 38.2 = trending.")
@@ -932,7 +1011,7 @@ def _swings(f: Frame, k: int):
 
 
 @reg("structure", "Market structure (HH/HL, BOS, CHoCH)", "structure", [P("strength", 3, 1, 20, "Swing bars each side")],
-     outputs=(("trend", "Structure (+1 HH/HL, -1 LH/LL, 0 mixed)"), ("bos_up", "Break of structure up"), ("bos_down", "Break of structure down"),
+     outputs=(("trend", "Structure (+1 HH/HL, -1 LH/LL, kept until the other forms; 0 before either)"), ("bos_up", "Break of structure up"), ("bos_down", "Break of structure down"),
               ("choch_up", "Change of character up"), ("choch_down", "Change of character down"), ("last_high", "Last swing high"), ("last_low", "Last swing low")),
      description="Swing structure: higher highs and higher lows (+1) or lower highs and lower lows (-1). A close through the last swing "
                  "in the trend's direction is a break of structure (BOS); against it, a change of character (CHoCH), the first sign of a turn.")
@@ -976,7 +1055,7 @@ def _structure(f, strength):
               ("bear_top", "Open bearish gap top"), ("bear_bottom", "Open bearish gap bottom"), ("in_bull", "Price back in a bullish gap"),
               ("in_bear", "Price back in a bearish gap")), overlay=True,
      description="A three-bar imbalance: a bar's low above the high two bars before (bullish) or its high below that low (bearish). "
-                 "The latest gap stays open until the price trades through it; a return into it is a common retest entry.")
+                 "The latest gap stays open until the price trades through it; a return into it is a common retest entry.", warmup_bars=140)
 def _fvg(f, min_atr):
     n = f.n
     a = f.get("atr", {"period": 14})
@@ -1020,7 +1099,7 @@ def _sweep(f, lookback):
      outputs=(("bull_top", "Bullish block top"), ("bull_bottom", "Bullish block bottom"), ("bear_top", "Bearish block top"), ("bear_bottom", "Bearish block bottom"),
               ("in_bull", "Price back at a bullish block"), ("in_bear", "Price back at a bearish block")), overlay=True,
      description="The last opposite bar before a strong move (a bar of at least N ATR): where large orders likely sat. A block holds "
-                 "until the price closes through it; a return to it is a common entry.")
+                 "until the price closes through it; a return to it is a common entry.", warmup_bars=140)
 def _order_block(f, displacement):
     n = f.n
     a = f.get("atr", {"period": 14})
@@ -1164,7 +1243,7 @@ def _warm(f: Frame, *arrs: Arr) -> None:
      description="Three swing highs, the middle one (the head) above the two about-level shoulders, with a line (the neckline) through the "
                  "two lows between: a top (1). The inverse (-1) is the same upside down, a bottom. It counts from the bar the right shoulder "
                  "was confirmed. The signal is the close through the neckline; the target is the head's height above the neckline, "
-                 "measured from there. It ends on a close beyond the head, at the target, or when it has lasted as long as it took to form.")
+                 "measured from there. It ends on a close beyond the head, at the target, or when it has lasted as long as it took to form.", warmup_bars=140)
 def _head_shoulders(f, strength, tolerance):
     n = f.n
     a = f.get("atr", {"period": 14})
@@ -1306,7 +1385,7 @@ _LINE_OUTS = (("upper", "Upper line"), ("lower", "Lower line"), ("breakout_up", 
      description="Lines through the last few swing highs and swing lows closing in on each other: a flat top over rising lows "
                  "(ascending, 1), a flat bottom under falling highs (descending, 2), or both sloping in (symmetric, 3). A line is flat "
                  "if it moves less than the tolerance across the pattern. It counts from the bar its last swing was confirmed; the "
-                 "signal is the first close outside a line.")
+                 "signal is the first close outside a line.", warmup_bars=140)
 def _triangle(f, strength, touches, tolerance):
     r = _line_pattern(f, strength, touches, tolerance, _triangle_kind)
     r["type"] = r.pop("code")
@@ -1316,7 +1395,7 @@ def _triangle(f, strength, touches, tolerance):
 @reg("wedge", "Rising / falling wedge", "structure", _LINE_PARAMS, outputs=(("type", "Type (1 rising, -1 falling, 0 none)"), *_LINE_OUTS), overlay=True,
      description="Lines through the last few swing highs and swing lows both rising (1) or both falling (-1) and closing in on each "
                  "other: the move is tiring. A rising wedge usually breaks down, a falling one up. It counts from the bar its last "
-                 "swing was confirmed; the signal is the first close outside a line.")
+                 "swing was confirmed; the signal is the first close outside a line.", warmup_bars=140)
 def _wedge(f, strength, touches, tolerance):
     r = _line_pattern(f, strength, touches, tolerance, _wedge_kind)
     r["type"] = r.pop("code")
@@ -1327,7 +1406,7 @@ def _wedge(f, strength, touches, tolerance):
      outputs=(("active", "In a range (1 = yes)"), ("upper", "Top"), ("lower", "Bottom"), *_LINE_OUTS[2:]), overlay=True,
      description="The last few swing highs at about one price and the swing lows at another (both lines flat within the tolerance, "
                  "at least twice the tolerance apart): a sideways range. It counts from the bar its last swing was confirmed; the "
-                 "signal is the first close outside it.")
+                 "signal is the first close outside it.", warmup_bars=140)
 def _rectangle(f, strength, touches, tolerance):
     r = _line_pattern(f, strength, touches, tolerance, _rectangle_kind)
     r["active"] = r.pop("code")
@@ -1377,7 +1456,7 @@ def _flag_side(hi: Arr, lo: Arr, cl: Arr, is_top: Arr, base: Arr, a: Arr, flag_b
               ("breakout_down", "Bear flag breakout"), ("flag_high", "Flag high"), ("flag_low", "Flag low"), ("target", "Measured-move target")), overlay=True,
      description="A sharp move (the pole: at least N ATR within M bars) and then a short pause of 3 bars or more that drifts sideways or "
                  "back against it without giving back more than half (a flag, or a pennant when it narrows). The signal is the close "
-                 "beyond the pause's high (bull) or low (bear); the target is the pole's length again from there.")
+                 "beyond the pause's high (bull) or low (bear); the target is the pole's length again from there.", warmup_bars=140)
 def _flag(f, pole, pole_bars, flag_bars):
     a = f.get("atr", {"period": 14})
     w = pole_bars + 1
@@ -1415,7 +1494,7 @@ def _first(mask: Arr, start: int, n: int) -> int:
                  "(a body of at least K ATR) leaving them. Up from the base = a demand zone (from the base's lowest low to its highest "
                  "body top), where buyers are likely to step in again; down = a supply zone. A zone holds until a close through it. "
                  "Shown: the nearest of each, the distance to it (0 inside), whether price is in it, and whether it is fresh (price had "
-                 "not come back to it before this bar: a zone's first test is the strongest).")
+                 "not come back to it before this bar: a zone's first test is the strongest).", warmup_bars=140)
 def _supply_demand(f, departure, base_bars):
     n = f.n
     a = f.get("atr", {"period": 14})
@@ -1468,7 +1547,7 @@ def _supply_demand(f, departure, base_bars):
      outputs=(("aligned", "Aligned (+1 all rising in order, -1 falling, 0 tangled)"), ("width_atr", "Width, in ATR"), ("compressed", "Compressed (1 = tight)"),
               ("expanding", "Expanding (1 = widening)")),
      description="Several EMAs from fast to slow. Aligned in order = a clean trend; a tight ribbon (compression) often comes before a "
-                 "move, and a widening one shows it under way.")
+                 "move, and a widening one shows it under way.", warmup_bars=140)
 def _ribbon(f, fastest, slowest, count):
     periods = np.unique(np.round(np.geomspace(fastest, max(slowest, fastest + 1), count)).astype(int))
     m = np.vstack([ema(f.close, int(p)) for p in periods])
@@ -1487,7 +1566,7 @@ def _ribbon(f, fastest, slowest, count):
 
 @reg("ema_slope", "EMA slope", "trend", [P("period", 20, 2, 400, "EMA period"), P("bars", 5, 1, 100, "Over bars")],
      outputs=(("pct", "Change %"), ("atr", "Change, in ATR")),
-     description="How steeply an EMA rises or falls over the last N bars: in % and in ATRs (comparable across stocks).")
+     description="How steeply an EMA rises or falls over the last N bars: in % and in ATRs (comparable across stocks).", warmup_bars=140)
 def _ema_slope(f, period, bars):
     e = ema(f.close, period)
     ch = e - shift(e, bars)
@@ -1541,14 +1620,14 @@ def _avwap(f, anchor, strength):
 def _hv(f, period):
     r = np.log(f.close / shift(f.close))
     per_year = math.sqrt(252 * 375 / max(1, f.interval))
-    hv = pd.Series(r).rolling(period, min_periods=period).std().to_numpy() * per_year * 100
+    hv = pd.Series(r).rolling(period, min_periods=period).std(ddof=0).to_numpy() * per_year * 100  # TradingView's
     starts = f.day_starts()
     r2 = np.where(np.arange(f.n) == starts, 0.0, np.nan_to_num(r) ** 2)
     cs = np.cumsum(r2)
     base = np.where(starts > 0, cs[np.maximum(starts - 1, 0)], 0.0)
     cnt = np.arange(f.n) - starts
     today = np.where(cnt > 1, np.sqrt((cs - base) / np.maximum(cnt, 1)) * per_year * 100, np.nan)
-    rank = pd.Series(hv).rolling(100, min_periods=20).rank(pct=True).to_numpy() * 100
+    rank = pd.Series(hv).round(9).rolling(100, min_periods=20).rank(pct=True).to_numpy() * 100  # equal readings tie, whatever the rounding
     return {"annualized": hv, "today": today, "rank": rank}
 
 
@@ -1563,7 +1642,7 @@ def _vroc(f, period):
 @reg("divergence", "Divergence", "momentum", [Param("against", "rsi", 0, 0, "Compared with", ("rsi", "macd", "obv")), P("lookback", 20, 5, 200, "Bars back")],
      outputs=(("bearish", "Bearish divergence"), ("bullish", "Bullish divergence")),
      description="The price makes a new N-bar high but RSI / MACD / OBV does not (bearish), or a new low that the indicator does not "
-                 "confirm (bullish): the move is losing strength.")
+                 "confirm (bullish): the move is losing strength.", warmup_bars=140)
 def _div(f, against, lookback):
     if against == "rsi":
         x = rsi_of(f.close, 14)
@@ -1683,18 +1762,22 @@ def _estar(f, body, rng, upper, lower, bull, bear, avg, down, up):
     return bear & bull2 & (b2 > shift(avg, 2)) & (shift(body) <= 0.3 * b2) & (f.close < mid2)
 
 
-@_pattern("three_white_soldiers", "Three white soldiers", "Three up bars in a row, each closing higher near its high.")
+@_pattern("three_white_soldiers", "Three white soldiers", "Three up bars in a row, each closing higher and near its high (an upper wick at most "
+          "30% of the body), the second and third opening within the bar before's body or at its close.")
 def _tws(f, body, rng, upper, lower, bull, bear, avg, down, up):
     c, o = f.close, f.open
-    ok = bull & b1(bull) & b1(b1(bull)) & (c > shift(c)) & (shift(c) > shift(c, 2))
-    return ok & (o > shift(o)) & (o < shift(c)) & (upper <= 0.3 * body)
+    near = bull & (upper <= 0.3 * body)  # each of the three, not only the last (as its description always said)
+    opens_in = (o > shift(o)) & (o <= shift(c))  # bars run on without gaps in the day: opening at the last close counts
+    return near & b1(near) & b1(b1(near)) & (c > shift(c)) & (shift(c) > shift(c, 2)) & opens_in & b1(opens_in)
 
 
-@_pattern("three_black_crows", "Three black crows", "Three down bars in a row, each closing lower near its low.")
+@_pattern("three_black_crows", "Three black crows", "Three down bars in a row, each closing lower and near its low (a lower wick at most "
+          "30% of the body), the second and third opening within the bar before's body or at its close.")
 def _tbc(f, body, rng, upper, lower, bull, bear, avg, down, up):
     c, o = f.close, f.open
-    ok = bear & b1(bear) & b1(b1(bear)) & (c < shift(c)) & (shift(c) < shift(c, 2))
-    return ok & (o < shift(o)) & (o > shift(c)) & (lower <= 0.3 * body)
+    near = bear & (lower <= 0.3 * body)
+    opens_in = (o < shift(o)) & (o >= shift(c))
+    return near & b1(near) & b1(b1(near)) & (c < shift(c)) & (shift(c) < shift(c, 2)) & opens_in & b1(opens_in)
 
 
 @_pattern("inside_bar", "Inside bar", "High and low inside the previous bar's: a pause before a move.")

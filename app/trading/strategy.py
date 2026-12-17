@@ -24,6 +24,7 @@ Signals are read at the close of a bar, and acted on after it: no rule sees a la
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -38,6 +39,13 @@ TIMEFRAMES = {"1m": 1, "3m": 3, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "1h": 
 OPERAND_TFS = {**TIMEFRAMES, "1d": DAY_MINUTES}
 TF_TEXT = {"1d": "daily"}
 REGIMES = ("bullish", "bearish", "sideways", "volatile", "uncertain")
+# Indicator parameters that are a number of bars (the ones that decide how much history an indicator needs).
+LENGTH_PARAMS = {"period", "slow", "slowest", "fast", "signal", "lookback", "long", "short", "mid", "smooth", "senkou", "kijun", "tenkan",
+                 "k", "d", "strength", "pole_bars", "flag_bars"}
+# Indicators that read the previous session (its high, low or close), and the minutes of an NSE session.
+SESSION_INDICATORS = {"prev_day": 1, "day": 1, "gap": 1, "pivots": 1}
+SESSION_MINUTES = 375
+TICK = 0.05  # NSE's price step for most stocks and the index futures
 PRICE_FIELDS = ("close", "open", "high", "low", "volume", "hl2", "hlc3", "ohlc4")
 CONTEXT = {
     "model_prob_up": "The price and direction models' chance of a rise (0–1)",
@@ -445,12 +453,25 @@ class Trailing(BaseModel):
 
 
 class EntryOrder(BaseModel):
-    """How a signal is entered: at the market at once, or with a limit order a little better than the signal bar's
-    close that waits a few bars (no fill = no trade: it gives up the moves that never pull back)."""
+    """How a signal is entered: at the market at once; with a limit order a little better than the signal bar's
+    close that waits a few bars (no fill = no trade: it gives up the moves that never pull back); or (stop, 17 Dec)
+    once the price crosses the signal bar's high (a buy) or breaks its low (a sell short), waiting a few bars: the
+    signal bar is a completed confirmation candle, and only a move beyond it is entered."""
 
-    type: Literal["market", "limit"] = "market"
-    offset_atr: float = Field(default=0.1, ge=0, le=3, description="limit: this many ATR better than the signal bar's close")
-    expire_bars: int = Field(default=2, ge=1, le=20, description="limit: cancelled when not filled within this many bars")
+    type: Literal["market", "limit", "stop"] = "market"
+    offset_atr: float = Field(default=0.1, ge=0, le=3, description="limit: this many ATR better than the signal bar's close; stop: this many ATR beyond its high / low (at least one tick)")
+    expire_bars: int = Field(default=2, ge=1, le=20, description="limit / stop: cancelled when not filled within this many bars")
+
+
+class QualityGate(BaseModel):
+    """A trade quality score out of 100 before an entry (app/trading/atps.py): trend 20, EMA alignment 15, volume 20,
+    VWAP 10, market structure 10, AI 15, reward to risk 10. Any mandatory condition that fails rejects the trade
+    whatever the score; under `min_score` it is not taken (from `watch_score` up it is put on the watchlist)."""
+
+    min_score: int = Field(default=80, ge=0, le=100, description="Least score to trade (90 and up: high priority)")
+    watch_score: int = Field(default=70, ge=0, le=100, description="From this score up to min_score: watchlist only, no trade")
+    trend_tf: Literal["1m", "3m", "5m", "10m", "15m", "30m", "1h"] = Field(default="1h", description="The chart of the overall trend and the 200 EMA")
+    confirm_tf: Literal["1m", "3m", "5m", "10m", "15m", "30m", "1h"] = Field(default="15m", description="The chart of the trend confirmation: EMA alignment, ADX, market structure")
 
 
 class ScaleOut(BaseModel):
@@ -489,6 +510,7 @@ class StrategyDef(BaseModel):
     models: Literal["off", "confirm"] = Field(default="off", description="confirm = trade only when the models do not point the other way")
     entry: EntryOrder = Field(default_factory=EntryOrder)
     scale_out: ScaleOut = Field(default_factory=ScaleOut)
+    quality: Optional[QualityGate] = Field(default=None, description="A trade quality score before each entry (the single strategy, ATPS)")
 
     @field_validator("session_start", "session_end")
     @classmethod
@@ -530,6 +552,8 @@ class StrategyDef(BaseModel):
             raise ValueError("swing strategies trade stocks (index positions are intraday only)")
         if self.holding == "swing" and self.direction != "long":
             raise ValueError("swing strategies buy only: a stock cannot be sold short overnight in the cash market")
+        if self.holding == "swing" and self.live_only:
+            raise ValueError("swing strategies read daily bars only: live facts (ctx) such as news or the models are for intraday strategies")
         if self.scale_out.enabled and self.target.type == "rr" and self.scale_out.at_r >= self.target.value:
             raise ValueError(f"the scale-out ({self.scale_out.at_r:g}R) must come before the target ({self.target.value:g}R)")
         own = OPERAND_TFS[self.timeframe]
@@ -546,6 +570,15 @@ class StrategyDef(BaseModel):
                                  f"(a {self.timeframe} strategy can read {', '.join(longer)})")
         if self.session_start >= self.session_end:
             raise ValueError("session_start must be before session_end")
+        if self.quality is not None:
+            if self.swing:
+                raise ValueError("the quality score is for intraday strategies")
+            for name, tf in (("trend_tf", self.quality.trend_tf), ("confirm_tf", self.quality.confirm_tf)):
+                m = OPERAND_TFS[tf]
+                if m < own or m % own:
+                    raise ValueError(f"quality.{name}: a {self.timeframe} strategy scores on its own chart or a longer one it divides into")
+            if self.quality.watch_score > self.quality.min_score:
+                raise ValueError("quality.watch_score must not be above quality.min_score")
         return self
 
     # --- reading it --------------------------------------------------------------------------------------------------
@@ -565,6 +598,36 @@ class StrategyDef(BaseModel):
         for lev in (self.stop, self.target, self.trailing):
             out += [o for o in (lev.operand, lev.short_operand) if isinstance(o, dict)]
         return out
+
+    def bars_needed(self) -> int:
+        """Bars of its own chart its indicators need to settle: each indicator's warm-up (three times its longest length
+        for an average, an EMA of 200 needing about 600 bars; ten times for Wilder's smoothing, RSI 14 about 140; at
+        least the bars it needs whatever its lengths), a longer chart's (multi-timeframe, the daily one too) counted in
+        this chart's bars. 0 for a swing strategy: live it reads years of daily bars (settle_bars() says how many it
+        needs, for a backtest's warm-up)."""
+        return 0 if self.swing else self.settle_bars()
+
+    def settle_bars(self) -> int:
+        """bars_needed() for any strategy, a swing one too (in daily bars)."""
+        most = 0
+        for o in self.all_operands():
+            spec = REGISTRY.get(str(o.get("ind") or ""))
+            if spec is None:
+                continue
+            try:
+                p = spec.resolve(o.get("params") or {})
+            except ValueError:
+                continue
+            longest = max([float(v) for k, v in p.items() if k in LENGTH_PARAMS and isinstance(v, (int, float))] or [0.0])
+            scale = max(1, OPERAND_TFS[o["tf"]] // self.minutes) if o.get("tf") in OPERAND_TFS else 1
+            most = max(most, int(max(spec.warmup * longest, spec.warmup_bars) * scale))
+            # Lengths in sessions (Phase 6): RVOL at this time of day reads the last `days` sessions, the pivots and the
+            # day's change the previous one. Counted as 0 before: a backtest's first 3 sessions had no RVOL of the day and
+            # the next ones averaged fewer than 10 days, and a live 5-minute frame (600 bars) held 8 sessions, not 10.
+            sessions = SESSION_INDICATORS.get(str(o.get("ind")), 0) + int(p.get("days") or 0)
+            if sessions:
+                most = max(most, sessions * (1 if self.swing else -(-SESSION_MINUTES // self.minutes)))
+        return most
 
     @property
     def higher_tfs(self) -> List[str]:
@@ -682,12 +745,27 @@ class StrategyDef(BaseModel):
             "exit_short_when": cond_text(self.short_exit) if self.short_exit else None,
             "stop": lev(self.stop, "stop"), "target": lev(self.target, "target"), "trailing": trail,
             "hold": f"up to {self.max_hold_days} trading days (swing)" if self.swing else f"up to {self.max_hold_minutes} minutes, never overnight",
-            "entry": "at the market" if self.entry.type == "market" else f"limit order {self.entry.offset_atr:g} ATR better than the signal close, cancelled after {self.entry.expire_bars} bar(s)",
+            "entry": "at the market" if self.entry.type == "market" else (
+                f"limit order {self.entry.offset_atr:g} ATR better than the signal close, cancelled after {self.entry.expire_bars} bar(s)" if self.entry.type == "limit"
+                else f"once the price crosses the signal candle's high (a buy) or breaks its low (a sell short), cancelled after {self.entry.expire_bars} bar(s)"),
+            "quality": (f"a trade quality score of at least {self.quality.min_score}/100 (trend on the {self.quality.trend_tf} chart, confirmation on the "
+                        f"{self.quality.confirm_tf}); {self.quality.watch_score}–{self.quality.min_score - 1}: watchlist only") if self.quality else None,
             "scale_out": (f"sell {self.scale_out.fraction:.0%} at {self.scale_out.at_r:g}R" + (", then the stop goes to the entry" if self.scale_out.move_stop == "entry" else ""))
             if self.scale_out.enabled else None,
             "tags": ("needs " + ", ".join(self.require_tags) if self.require_tags else "") + ("; " if self.require_tags and self.avoid_tags else "")
             + ("not when " + ", ".join(self.avoid_tags) if self.avoid_tags else "") or None,
         }
+
+    def entry_trigger(self, f: Frame, i: int, side: str) -> Optional[float]:
+        """A stop entry's price: beyond bar i's high (a buy) or low (a sell short) by offset_atr ATR, at least one tick
+        (₹0.05), on the tick grid. None without a bar."""
+        if f.n == 0 or not -f.n <= i < f.n:
+            return None
+        a = f.get("atr", {"period": 14})[i]
+        off = max(TICK, self.entry.offset_atr * float(a) if np.isfinite(a) else TICK)
+        if side == "long":
+            return round(math.ceil((float(f.high[i]) + off) / TICK - 1e-9) * TICK, 2)
+        return round(math.floor((float(f.low[i]) - off) / TICK + 1e-9) * TICK, 2)
 
     def tags_block(self, tags: List[str]) -> Optional[str]:
         """Why the regime's tags rule out a new trade now (None = they allow it)."""
@@ -727,7 +805,106 @@ def ANY(*xs) -> dict:
 
 CTX = lambda name: {"ctx": name}  # noqa: E731
 
+
+def ON(o: dict, tf: str) -> dict:
+    """The operand read on a longer chart (multi-timeframe)."""
+    return {**o, "tf": tf}
+
+
+def F(text: str) -> dict:
+    return {"formula": text}
+
+
+# AI Adaptive Trend Pullback Strategy (ATPS, the owner's spec of 17 Dec 2026): the one strategy the agent trades. Its
+# rules are the spec's BUY / SELL conditions that bars can check; the AI, the quality score and the risk rules are
+# checked after them (app/trading/atps.py). Numbers the spec leaves open are named here.
+ATPS_NAME = "AI Adaptive Trend Pullback Strategy"
+ATPS_PULLBACK_BARS = 6  # the pullback: the last 6 bars of the entry chart, the confirmation candle included
+ATPS_NEAR_EMA21_ATR = 0.25  # "price comes near the 21 EMA": its low (a buy) within 0.25 ATR of it, or through it
+ATPS_MAX_STRETCH_ATR = 1.5  # "price already moved too far": the close more than 1.5 ATR beyond the 21 EMA
+ATPS_STOP_BUFFER_ATR = 0.15  # the stop: the pullback's low less 0.15 ATR (the engine adds 0.1 ATR to any indicator stop: 0.25 ATR in all)
+ATPS_TRAIL_ATR = 1.0  # the trailing stop once 1.5R in profit: 1 ATR behind the best price
+
+
+def _atps(tf: str, confirm: str, trend: str, kind: str, hold: int, start: str, end: str, expire: int, *, fast: int = 9, slow: int = 21,
+          mid: int = 50, long_ema: int = 200, adx: Optional[float] = 25, structure: bool = True, vwap: bool = True, rvol: Optional[float] = 1.5,
+          falling_volume: bool = True, rsi: bool = True, near_atr: float = ATPS_NEAR_EMA21_ATR, stretch_atr: Optional[float] = ATPS_MAX_STRETCH_ATR,
+          stop_atr: Optional[float] = None, rr: float = 2.0, trail: bool = True, models: str = "confirm", quality: Optional[int] = 80) -> dict:
+    """ATPS's rules. The keywords default to version 1.0 (the spec's numbers; tests/data/atps_v1_0.json holds it, unchanged);
+    the strategy research (discovery.py) varies them: the EMAs (fast > slow > mid on the confirmation chart, slow over mid
+    and the price beyond the long EMA on the trend chart, the pullback to the slow EMA held beyond the mid one), each
+    filter on or off (None / False), how near the pullback comes, the stop (None: beyond the pullback's swing; a number:
+    that many ATRs), the target in R, the trailing stop, the models and the quality score (None: off)."""
+    n = ATPS_PULLBACK_BARS
+    pull_vol = F(f"avg(prev(volume, 1), {n - 1}) / avg(prev(volume, {n}), 20)")  # the pullback's bars against the 20 before them
+
+    def conds(sgn: int) -> List[dict]:
+        gt, lt = ("gt", "lt") if sgn > 0 else ("lt", "gt")
+        out = [
+            C(ON(I("ema", period=slow), trend), gt, ON(I("ema", period=mid), trend)),  # overall trend: bullish
+            C(ON(I("price", "close"), trend), gt, ON(I("ema", period=long_ema), trend)),  # the higher chart's price above its 200 EMA
+            C(ON(I("ema", period=fast), confirm), gt, ON(I("ema", period=slow), confirm)),  # EMA 9 > 21 > 50
+            C(ON(I("ema", period=slow), confirm), gt, ON(I("ema", period=mid), confirm)),
+        ]
+        if adx is not None:
+            out.append(C(ON(I("adx", "adx"), confirm), "gt", adx))  # trend strength
+        if structure:
+            out.append(C(ON(I("structure", "trend"), confirm), "is") if sgn > 0 else C(ON(I("structure", "trend"), confirm), "lt", 0))  # higher highs and higher lows
+        if vwap:
+            out.append(C("close", gt, I("vwap", "vwap")))
+        if sgn > 0:
+            out += [C(F(f"(lowest(low, {n}) - ema({slow})) / atr(14)"), "lte", near_atr),  # the pullback came to the 21 EMA...
+                    C(F(f"lowest(close, {n}) - ema({mid})"), "gt", 0)]  # ...and held above the 50 EMA
+        else:
+            out += [C(F(f"(ema({slow}) - highest(high, {n})) / atr(14)"), "lte", near_atr),
+                    C(F(f"ema({mid}) - highest(close, {n})"), "gt", 0)]
+        if falling_volume:
+            out.append(C(pull_vol, "lt", 1))  # on falling volume
+        if sgn > 0:
+            out += [C("close", "gt", "open"), C(F("(close - low) / (high - low)"), "gte", 0.5)]  # a completed bullish confirmation candle
+        else:
+            out += [C("close", "lt", "open"), C(F("(high - close) / (high - low)"), "gte", 0.5)]
+        if rvol is not None:
+            out.append(C(I("rvol", period=20), "gte", rvol))  # on 1.5 times the usual volume
+        if rsi:
+            out.append(C(I("rsi", period=14), "between", low=50, high=70) if sgn > 0 else C(I("rsi", period=14), "between", low=30, high=50))
+        if stretch_atr is not None:
+            out.append(C(F(f"(close - ema({slow})) / atr(14)" if sgn > 0 else f"(ema({slow}) - close) / atr(14)"), "lte", stretch_atr))  # not already stretched
+        return out
+
+    what = "stocks of the Nifty 500" if kind == "stocks" else "NIFTY and BANKNIFTY (on their futures: volume and VWAP)"
+    stop = ({"type": "indicator", "operand": F(f"lowest(low, {n}) - {ATPS_STOP_BUFFER_ATR} * atr(14)"),
+             "short_operand": F(f"highest(high, {n}) + {ATPS_STOP_BUFFER_ATR} * atr(14)")} if stop_atr is None else {"type": "atr", "value": float(stop_atr)})
+    out = dict(
+        name=ATPS_NAME + (" (stocks)" if kind == "stocks" else " (NIFTY / BANKNIFTY)"), timeframe=tf, instruments=kind, direction="both",
+        regimes=["bullish", "bearish", "volatile", "uncertain"], avoid_tags=["event", "anomaly", "turbulent"],
+        description=(f"The single strategy, on {what}: the {trend} chart's trend (21 EMA over the 50, price beyond the 200 EMA), the {confirm} chart's "
+                     f"EMA 9 > 21 > 50 with ADX over 25 and higher highs and lows, the price beyond VWAP; a pullback to the 21 EMA on falling volume, "
+                     f"then a completed {tf} confirmation candle on 1.5 times the usual volume with RSI 50–70 (30–50 for a sale); entered when the "
+                     f"price crosses that candle's high (breaks its low). Stop beyond the pullback's swing, target 2R, trailing after 1.5R. The AI "
+                     f"validates and a quality score of 80/100 is needed."),
+        long_entry=ALL(*conds(1)), short_entry=ALL(*conds(-1)),
+        stop=stop, target={"type": "rr", "value": rr if rr != int(rr) else int(rr)}, min_rr=rr if rr != int(rr) else int(rr),
+        trailing={"type": "atr", "value": ATPS_TRAIL_ATR, "after_r": 1.5} if trail else None,
+        max_hold_minutes=hold, session_start=start, session_end=end, models=models,
+        entry={"type": "stop", "offset_atr": 0.0, "expire_bars": expire},
+        quality={"min_score": quality, "watch_score": min(70, quality), "trend_tf": trend, "confirm_tf": confirm} if quality is not None else None,
+    )
+    if not trail:
+        out.pop("trailing")
+    if quality is None:
+        out.pop("quality")
+    return out
+
+
+ATPS_STOCKS = "atps-stocks"
+ATPS_INDEX = "atps-index"
+ATPS_IDS = (ATPS_STOCKS, ATPS_INDEX)
+
 BUILTINS: Dict[str, dict] = {
+    # The single strategy (ATPS): stocks on 1h / 15m / 5m, held the day at most; the indices on 15m / 5m / 1m, 30 minutes.
+    ATPS_STOCKS: _atps("5m", "15m", "1h", "stocks", 375, "09:30", "14:45", 2),
+    ATPS_INDEX: _atps("1m", "5m", "15m", "index", 30, "09:30", "15:00", 3),
     "ema-crossover": dict(
         name="EMA crossover", timeframe="5m", direction="both",
         description="The 9 EMA crosses the 21 EMA, on the VWAP's side, with above-normal volume.",
@@ -745,19 +922,19 @@ BUILTINS: Dict[str, dict] = {
     ),
     "breakout": dict(
         name="Breakout", timeframe="5m", direction="long", regimes=["bullish", "volatile", "sideways"],
-        description="The close breaks above the highest high of the last 20 bars on heavy volume.",
+        description="The close breaks above the highest high of the last 20 bars on heavy volume (1.8× usual), with a trend forming (ADX over 18).",
         long_entry=ALL(C("close", "cross_above", I("donchian", "upper", period=20)), C(I("rvol"), "gt", 1.8), C(I("adx", "adx"), "gt", 18)),
         stop={"type": "atr", "value": 1.5}, target={"type": "rr", "value": 2}, trailing={"type": "atr", "value": 2, "after_r": 1}, max_hold_minutes=90,
     ),
     "breakdown": dict(
         name="Breakdown", timeframe="5m", direction="short", regimes=["bearish", "volatile", "sideways"],
-        description="The close breaks below the lowest low of the last 20 bars on heavy volume.",
+        description="The close breaks below the lowest low of the last 20 bars on heavy volume (1.8× usual), with a trend forming (ADX over 18).",
         short_entry=ALL(C("close", "cross_below", I("donchian", "lower", period=20)), C(I("rvol"), "gt", 1.8), C(I("adx", "adx"), "gt", 18)),
         stop={"type": "atr", "value": 1.5}, target={"type": "rr", "value": 2}, trailing={"type": "atr", "value": 2, "after_r": 1}, max_hold_minutes=90,
     ),
     "trend-pullback": dict(
         name="Trend following (pullback)", timeframe="15m", direction="both", regimes=["bullish", "bearish"],
-        description="In an uptrend (EMA 20 over EMA 50, Supertrend up) the price dips to the 20 EMA and closes back above it; the mirror for downtrends.",
+        description="In an uptrend (EMA 20 over EMA 50, Supertrend up) the price dips to the 20 EMA and closes back above it, RSI between 40 and 65 (not overbought); the mirror for downtrends (RSI between 35 and 60).",
         long_entry=ALL(C(I("ema", period=20), "gt", I("ema", period=50)), C(I("supertrend", "direction"), "is"), C("low", "lte", I("ema", period=20)), C("close", "gt", I("ema", period=20)), C(I("rsi"), "between", low=40, high=65)),
         short_entry=ALL(C(I("ema", period=20), "lt", I("ema", period=50)), C(I("supertrend", "direction"), "lt", 0), C("high", "gte", I("ema", period=20)), C("close", "lt", I("ema", period=20)), C(I("rsi"), "between", low=35, high=60)),
         stop={"type": "swing", "value": 3}, target={"type": "rr", "value": 2}, trailing={"type": "indicator", "operand": I("supertrend", "value"), "after_r": 1}, max_hold_minutes=120,
@@ -793,7 +970,7 @@ BUILTINS: Dict[str, dict] = {
     ),
     "support-resistance": dict(
         name="Support and resistance bounce", timeframe="5m", direction="both", counter_trend=True, regimes=["sideways", "bullish", "bearish"],
-        description="The price tests the S1 pivot and closes back above it with a reversal candle (hammer or bullish engulfing); the mirror at R1.",
+        description="The price tests the S1 pivot and closes back above it with a reversal candle (hammer, bullish engulfing or tweezer bottom); the mirror at R1 (shooting star, bearish engulfing or tweezer top). Out at the central pivot.",
         long_entry=ALL(C("low", "lte", I("pivots", "s1")), C("close", "gt", I("pivots", "s1")), ANY(C(I("hammer"), "is"), C(I("bullish_engulfing"), "is"), C(I("tweezer_bottom"), "is"))),
         short_entry=ALL(C("high", "gte", I("pivots", "r1")), C("close", "lt", I("pivots", "r1")), ANY(C(I("shooting_star"), "is"), C(I("bearish_engulfing"), "is"), C(I("tweezer_top"), "is"))),
         stop={"type": "swing", "value": 3}, target={"type": "indicator", "operand": I("pivots", "p")}, max_hold_minutes=90, min_rr=1.5,
@@ -807,7 +984,7 @@ BUILTINS: Dict[str, dict] = {
     ),
     "squeeze-breakout": dict(
         name="Squeeze breakout", timeframe="15m", direction="both",
-        description="Volatility contracts (Bollinger inside Keltner) and is released, in the direction of the momentum.",
+        description="Volatility contracts (Bollinger inside Keltner) and is released, in the direction of the momentum, on the same side of the 20 EMA.",
         long_entry=ALL(C(I("squeeze", "fired"), "is"), C(I("squeeze", "momentum"), "gt", 0), C("close", "gt", I("ema", period=20))),
         short_entry=ALL(C(I("squeeze", "fired"), "is"), C(I("squeeze", "momentum"), "lt", 0), C("close", "lt", I("ema", period=20))),
         stop={"type": "atr", "value": 1.5}, target={"type": "rr", "value": 2}, trailing={"type": "atr", "value": 1.5, "after_r": 1}, max_hold_minutes=120,

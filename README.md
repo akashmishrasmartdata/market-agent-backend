@@ -26,6 +26,193 @@ to polling `/quotes` every 15 s whenever the stream is down. The feed reconnects
 the last dashboard leaves; `/health` shows it (`market_stream`). Charts, analysis, predictions and backtests use
 finished trading days only, so a half-finished day never enters a model.
 
+**The live trader on the feed.** The live traders use the same connection. Each trader tells the feed its own
+instruments after every step (`Trader.sync_feed`): its open positions and resting limit orders ("hot"), and in the
+session also the last scan's shortlist and the index futures. These are subscribed in "full" mode (the last trade, the
+5-level order book, the day's open/high/low, volume, average price, open interest; up to 1500 instruments), and
+switched back to "ltpc" or unsubscribed when no trader wants them. The trader reads their quotes from the feed
+(`LiveView.quotes`; over REST when a quote is older than 10 s, for everything else, and whenever the feed is down). A
+trade on a hot instrument wakes the trader at once (at most twice a second, `MIN_STEP_SECONDS`) instead of every
+`monitor_seconds`, and the highest and lowest trade since its last look reach the stop, target, scale-out and resting
+limit checks: a stop or target touched between two looks fills at its level when the price is back on the entry's side,
+as a resting order would. The scan still asks REST for all ~500 members once a minute. The trader's screen shows "Live
+prices" or "Prices every N s"; `GET /v1/trading/agents/{id}` gives `live.price_feed`.
+
+**Fast scans and bars (16 Dec).** A full-mode message also carries the last finished minute ("I1"), about a second
+after the minute ends; Upstox's intraday candles have it only 20-25 s later (measured: 19.6 s on RELIANCE, 25.1 s on
+the NIFTY future). The feed keeps each trader instrument's minutes from its first message on (`UpstoxFeed.trade_minutes`;
+cleared on a reconnect), and `LiveView.bars` puts them after REST's bars. REST is asked again only when the feed does
+not cover the gap after REST's newest minute, or every 10 minutes, and each time the feed's minutes are checked against
+it (`minutes_checked`, `minutes_differed`, `feed_missed`). A bar counts as finished once its last minute is in the
+data, or at the latest 45 s after its end (`LIVE_LAG`; before, a fixed 20 s could take a bar without its last minute).
+A live scan starts right after a minute ends: with the feed once every instrument it reads has sent that minute (0.5 s
+at the earliest, 5 s at the latest), without it 30 s after (`scan_seconds` rounds up to whole minutes live), and the
+trader's loop wakes for it (`Trader.next_wake`). The direction models train once a day per instrument and bar size and
+are kept on the ML server (`keep: true`); every later bar is scored with them (`POST /v1/finance/direction/score`,
+milliseconds instead of about 2 s), and a signal whose strategy reads the models waits up to 3 s for its own bar's
+answer (`MODEL_WAIT`). An ML server without the score route keeps nothing, and every bar trains as before. Time-of-day
+volume and the previous day's levels are computed with numpy, and each instrument's bars become one array per fetch:
+the rules of a scan on a new bar take about 0.7 s instead of 1.6 s. Past the `shortlist` (15), members scoring 70 or
+more join up to `shortlist_max` (25). `live.speed` gives each scan's parts, bar end to decision (median and p95),
+the models scored or trained and where the bars came from; the Auto trader's Scan tab shows them.
+
+**Replays and backtests read the past as live read it (16 Dec, Phase 4).** A backtest takes the market from the
+Nifty 50's 5-minute bars whatever the strategy's own bar size, at each moment from the last bar finished by then
+(`backtest.Tape`; before, the strategy's own bars matched by exact timestamp), India VIX up 8% or more on its previous
+close makes it volatile, and day changes start from the official previous close (daily candles): the 15:29 one-minute
+close is off it by 17.5 bps at the median, up to 42.6 bps (measured on 32 stocks). Sharpe and Sortino count every
+session of the test, a day without a trade as 0; every exit order pays its own brokerage (backtest and live paper); a
+bar that moves the target on is checked against the new stop and target; a look-ahead found means not validated, and
+the check covers index futures too. Only a backtest at least as big as the standard one (the default days and ten
+stocks) replaces a strategy's saved verdict; a smaller one is shown with `saved: false` and why. Backtests of 1m, 3m,
+10m and 30m strategies no longer fail (`intraday.bar_minutes`). A replay takes that morning's daily candles (volume,
+turnover, ATR, the official previous close) and India VIX, as live does; each replayed minute lets the live traders go
+first (at most 3 s), and a day replayed again replaces that agent's earlier replay samples of the day (trades and
+shadows) so it teaches the learner once. `GET /v1/trading/live-vs-backtest` compares each strategy's paper and replayed
+trades of its current rules with its backtest (worse / in line / better, 10 trades needed), and
+`GET /v1/trading/agents/{id}/replays/{run}/vs-live` matches a replayed day with the live trades of that day, trade by
+trade. Still not known for the past: market breadth, expired futures and options (Upstox Plus), and the index members
+of that time (today's Nifty 500 list is used).
+
+**Indicators checked against reference calculations (16 Dec, Phase 5).** Each of the 104 indicators is compared with
+TA-Lib where it has the indicator, TradingView's formulas (Supertrend, Ichimoku, DMI, VWAP and its bands, Squeeze, MFI,
+...) and, for the rest, its own description written again bar by bar (`tests/indicator_refs.py`, sharing no code with
+`app/trading/indicators.py`). Where TradingView and TA-Lib differ, TradingView's convention is kept (CMO from Chande's
+sums, ATR's and DMI's first bars, MACD's fast average); after their warm-up the two agree to 1e-13. Fixed on the way:
+EMA and Wilder averages start from the simple average of their first N values (RSI's first values were up to 38
+points off TA-Lib's); the parabolic SAR turns from beyond the turning bar's extreme; Supertrend's bands and first
+direction, Ichimoku's 25-bar shift, the squeeze's momentum (a regression line) and the DMI's true range as
+TradingView's; UO, CMO, MFI and KAMA start on TA-Lib's bar; MFI and CMO no longer read float rounding as a move;
+standard deviation and historical volatility are the population's; VWAP bands keep their digits at high prices; RVOL,
+time-of-day RVOL and the volume z-score are unknown, not infinite, when the past traded nothing; three white soldiers
+and three black crows check every bar's wick. Each indicator says how many bars it needs to settle (`warmup`, 3x its
+length for averages, 10x for Wilder's smoothing; RSI 14 read after 42 bars was up to 6.6 points off, ADX 32), a
+strategy fetches that many (`bars_needed`), and a backtest fetches `warm_up_days` more before its own days and trades
+only from its first day. The research analysis (`app/analysis/indicators.py`, the chat and the Technical tab) gives
+the trading engine's RSI, MACD, ATR and Bollinger values; MACD is left out under 34 days of history. Run on 13 real
+NSE instruments (3 months of 5-minute and a week of 1-minute Upstox bars): no difference left, and the longer charts
+built from 1-minute bars equal Upstox's own 5-, 15-, 30- and 60-minute candles (9,594 candles). Found and left for the
+strategies' validation: the candlestick patterns follow their descriptions but are much looser than TA-Lib's (of
+hammers, shooting stars, piercing lines, stars, soldiers and crows, TA-Lib also sees 3-20%); and Upstox's past
+1-minute bars from about August to 4 December 2026 hold no trading from 15:15 to 15:29 but one print at the close.
+
+**The built-in strategies checked (16 Dec, Phase 6).** Every built-in's rules are its description: each condition,
+computed again from the reference calculations (`tests/indicator_refs.py`), equals the strategy's own bar by bar, the
+signal is those conditions inside its session window, a both-ways strategy sells short on the mirror of what it buys
+on, and each backtests without look-ahead with its stop and target on the right sides (73 tests in
+`tests/test_builtin_strategies.py`; on real Upstox bars as well: 996 checks, no difference). Five descriptions left out
+conditions their rules have (ADX over 18 on the breakouts, the tweezer candles, the pullback's RSI band, the squeeze's
+EMA side); they are complete now, and at start-up a stored built-in whose rules are still the code's takes the new
+description. Run through the app's own backtest on real bars (50 Nifty 50 stocks, a year of 5-minute bars; Nifty and
+Bank Nifty futures, 100 days of 1-minute bars; six years of daily bars), with as many random entries alongside: none
+is validated (20 losing, 2 unproven, 1 with too few trades). Before charges and slippage every one makes about 0R a
+trade (-0.08R to +0.10R), most within 0.06R of random entries; the charges (about 0.25R a trade on 5-minute bars, 0.14R
+on 15-minute, 0.5R on index futures) and 3 bps of slippage a side make them lose.
+Fixed on the way: the swing backtest warms up too (its EMA 200 started on the test's first day; live reads five years
+of daily bars); F&O STT is the rate since 1 April 2026 (futures 0.05%, options 0.15% of the premium; a Nifty futures
+round trip was charged ₹442, not ₹893); the backtest refuses a trade whose charges take over `max_cost_share` of the
+reward, as the live risk check does (an index scalp's 1-minute stop of 6 points had 1R of charges a trade); "validated"
+also needs three of the four walk-forward periods and the average without the best 5% of trades to make money; and
+lengths counted in sessions (RVOL at this time of day over 10 days, the previous day's pivots) are part of the warm-up
+and of the bars a live frame keeps (a 5-minute frame held 8 of the 10 sessions).
+
+**A retraining pipeline for each model (16 Dec, Phase 7).** The learner only decides how much each model's call counts
+(model selection); the models themselves are now retrained and checked by their own pipelines
+(`app/trading/pipelines.py`). Each runs after the close (from 16:00 IST, never in the session) at its own interval,
+trains or refits its model on fresh data, scores the new fit on data it never saw next to the model in use (the
+champion) and a plain baseline, and only then lets the trader use it; a champion that stops passing is retired and the
+trader goes back to what it did before. Every run is kept with its data, scores and decision (Learning page, "Model
+pipelines"; `GET /v1/trading/pipelines`).
+- Direction (LightGBM + XGBoost, daily): one pooled model per bar size (5m, 15m) from the default instruments' last
+  ~120 sessions, with the minute of the session and the weekday as features and labels inside the session; tested
+  session by session on the latest 10 against the base rate, the per-instrument models the trader trains each morning
+  and the champion. On 50 Nifty 50 stocks over 30 sessions (100,450 calls) the per-instrument models were right 50.3%
+  of the time (always calling the commoner way: 50.6%) with a Brier score of 0.28 against the base rate's 0.25
+  (overconfident), the pooled one 52.2% (base 51.5%) but with probabilities no better than the base rate (Brier 0.2499
+  vs 0.2498), so it is not promoted.
+- Kronos-mini (weekly): fine-tuned on 5-minute bars with their clock times (the predictor only), judged on held-out
+  windows by the cross-entropy of the bars' tokens and by sampled forecasts, next to the pre-trained weights. The trader
+  now sends Kronos each bar's clock time; before, intraday bars went under stand-in daily dates (minute and hour 0, the
+  next bars days ahead). On 20 Nifty 50 stocks (1,200 windows, 6 bars ahead) the clock times made no difference
+  (direction right 50.6% vs 50.4%, both a coin); fine-tuned on 60 sessions it lowered the held-out cross-entropy by
+  1.1% and called 58.1% of 160 held-out forecasts' direction right against the pre-trained weights' 50.6% (about 1.9
+  standard errors: a hint, not proof), so it would be promoted.
+- HMM, GARCH, Isolation Forest (daily): refitted on the Nifty futures' last ~62 sessions of 5-minute bars with the
+  latest 5 held out (HMM must beat one Gaussian there, GARCH must beat EWMA, the forest must flag within 3x of its set
+  share), and better than the champion on the same bars; the trader's market check then scores the kept model every 5
+  minutes instead of fitting one on each call. Over 12 evenings of real bars the HMM always passed, the forest always
+  passed, and GARCH beat EWMA until 10 December and was then retired.
+- FinBERT (weekly): never retrained (non-commercial licence); evaluated on headlines labelled by people (Learning page,
+  `POST /v1/trading/pipelines/finbert/labels`) and by the market (the stock's move over the next session net of the
+  Nifty's, beyond ±1%).
+- Trade-outcome model: the challenger learns from all but the newest 20% of trades and must beat the base rate on them;
+  the champion is scored on the trades saved after it was trained.
+- Strategy allocation (bandit): checked walk-forward, day by day, against flat sizes.
+
+The trader uses champions in live trading only (never in replays), each can be switched off, and when the ML server no
+longer has one (a restart without `FINANCE_MODEL_DIR`, or before its update is deployed) it falls back for the day.
+The trader's model calls are scored at their own horizon after each close (live drift): a pooled champion whose live
+hit rate falls two standard errors below its tested accuracy is retrained the next evening and retired if nothing
+passes.
+
+**Extended live paper trading (16 Dec, Phase 8).** The first live paper run (15 and 16 Dec, on the laptop) showed what
+tests cannot: on 15 Dec Upstox could not be reached from 09:32 to 15:29 with four positions open, nothing said so
+outside the activity log, and at 15:20 they were squared off at the last prices seen (09:31's). The day's report said
+-₹102 for them; walked through Upstox's 1-minute bars like a backtest, all four hit their stops between 09:33 and 10:07,
+-₹1,985, and the learning learnt from the made-up results. Now:
+- No price nobody saw is booked (`app/trading/gaps.py`). When a position's price comes back after 90 s or more, the
+  1-minute bars of the gap are walked as the backtest walks them (the stop first when one minute reaches both, a minute
+  that opens past a level fills at its open, the planned holding time, the square-off), and an exit found there is
+  booked at that level and minute. An exit with no price (the square-off, the kill switch, a restart's position from an
+  earlier day) is read from the bars too; when they cannot be read either, the trade is "price pending": booked at the
+  last price seen for now, kept out of the learning, and priced again from the bars (the day's report with it) when
+  Upstox answers.
+- A paper run per trader with its length and pass marks set before the results (`app/trading/paperrun.py`;
+  `POST /v1/trading/agents/{id}/run`: sessions, minimum trades, minimum share of minutes with prices). Its settings,
+  strategy versions and models are noted at the start and any later change is listed with its day.
+- The health of every session, minute by minute (watched with prices, no quotes, the trader stuck, not watched), and
+  alerts for a data gap, a stuck trader, a refused token and a backend restart in the session, and their end: to the
+  dashboard's alerts and the channels in `TRADING_ALERT_CHANNELS` (empty: every channel set up). `/health` ->
+  `paper_run_watch`; `GET /v1/trading/agents/{id}/health`.
+- Each session replayed outside the busy hours of a later day and matched trade by trade with live, so it shows how far
+  replays (and backtests) can be trusted for this trader.
+- The scorecard (`GET /v1/trading/agents/{id}/run`; AutoTrader -> "Paper run"): each session, the results after
+  charges in R with their 90% range, the clean trades apart from those held through a data gap or still waiting for a
+  price, drawdown, per strategy and market regime, how many trades it takes to show a 0.1R edge (about 270 when a
+  trade's spread is 1R), and the verdict against the run's own pass marks.
+On Render the backend is on SQLite until `MONGODB_URL` is set, so a long run there loses its data at each restart.
+
+**AI-enhanced against traditional (16 Dec, Phase 9).** `app/trading/versus.py` (`POST /v1/trading/versus`, outside the
+busy hours; Learning -> "AI-enhanced against traditional") backtests every intraday strategy on the same bars as plain
+rules (their own stop, target and time) and with the trade plan, then walks the learner and bandit, and the trade-outcome
+model (re-trained every 10 sessions), over the plan's trades day by day, each using only the days before. The direction
+models' arm takes a function with their answer per signal bar (an experiment: the live models are trained every
+morning). Each layer is judged against the arm before it by the change in a day's result after charges (90% range,
+days resampled); one that only skips or shrinks trades also against random skips of as many trades each day, and one
+that changes the trades (the plan, the models) by whether its trades average better: a gain from trading less is
+"fewer_trades", not "helps". The live record (`GET /v1/trading/versus` -> `live`) follows every signal each check
+refused to its outcome against the trades taken. On a year of Upstox bars (20 strategies, 50 Nifty stocks, 234
+sessions, after charges): every arm loses. Traditional -0.42R a trade (-₹1.13 crore on ₹10 lakh a strategy), the plan
+-0.45R (fewer trades, not better ones), the learner and bandit -0.28R (it helps: the trades it skipped averaged -0.57R,
+those it kept -0.29R, better than every random skip of as many), the trade-outcome model useful in 4 of 23 trainings
+and no better than random skips; the direction models (30 sessions) -0.48R against the plan's -0.46R. The comparison
+also found the trade-outcome check failing on every record over 2,500 trades (its holdout went over the 500 trades the
+ML server scores at once): fixed.
+
+**Continuous optimisation from measured performance (16 Dec, Phase 10).** `app/trading/optimize.py` (Learning ->
+"Optimizer"; `GET /v1/trading/optimizer`, `PUT /v1/trading/optimizer/settings`, `POST /v1/trading/optimizer/{sid}/run`,
+`.../apply`, `.../undo`) works through the strategies the running traders use, one each evening after 16:00 IST (or at
+the weekend) when no model pipeline or comparison is running, each at most every 7 days. It backtests the rules in use
+and a small fixed menu of changes the strategy language carries (no new entries after 14:00 or 13:00, none before 09:30,
+only on VWAP's, the 50 EMA's or Supertrend's side, the stop 0.75x or 1.5x, the target at 1.5R or 3R, half the holding
+time) on the same bars (120 days by default). The older two thirds of the sessions choose the change with the best
+day-by-day gain after charges whose trades also average better (both 90% ranges clear of zero, at least 20 trades); the
+newest third, which chose nothing, checks that one change by the same test. A change that passes becomes the strategy's
+next version (its standard backtest saved) when auto-apply is on (the default), the server is paper-only and no paper
+run of a trader using the strategy is going on; otherwise it is proposed and applied by hand. One change a run, so
+changes add up one tested step at a time. Each applied change is followed on its live and replayed trades and the rules
+before come back as the next version when, after 30 trades, it does reliably worse than they did. On a year of Upstox bars (20 intraday strategies, 50 Nifty stocks, 248 sessions; chosen on the older 165, checked on the newest 83): 10 changes passed, 4 had better days but not clearly better trades on the newest sessions, and 6 strategies had nothing better. "No new entries after 13:00" was chosen 9 times (Phase 9's learner skipped those hours most). With the passed changes the 20 strategies lost ₹28.7 lakh instead of ₹37.6 lakh on the checking sessions, but none of them makes money: the optimizer makes the losses smaller, it does not create an edge.
+
 **Where prices come from.** With `UPSTOX_ACCESS_TOKEN` set (an Upstox Analytics Token: read-only, valid one year,
 free; made at account.upstox.com/developer/apps#analytics), NSE, BSE and MCX come from Upstox
 (`app/market/upstox.py`): daily candles (`/v3/historical-candle`), live prices (`/v2/market-quote/quotes`, 500 a
@@ -88,7 +275,7 @@ backend uses them. `GET /v1/models` here lists them with their status and licenc
 |---|---|---|
 | Kronos-mini / small / base | Price paths from open, high, low, close and volume | MIT |
 | Chronos-2 | Price range from closes | Apache-2.0 |
-| LightGBM, XGBoost | Chance of a higher close, trained per request on the instrument's own history | MIT / Apache-2.0 |
+| LightGBM, XGBoost | Chance of a higher close, trained per request on the instrument's own history; intraday also one pooled model from many instruments (Phase 7 pipeline) | MIT / Apache-2.0 |
 | FinBERT | Headline sentiment | **CC BY-NC-SA 4.0: non-commercial.** Switch it off on the ML server (`FINBERT_ENABLED=off`) for commercial use; the LLM then scores headlines. |
 | FinGPT | — | Not hosted. It needs a GPU or a server with 16 GB+ of memory. |
 
@@ -194,6 +381,8 @@ Every `/v1` call needs `X-API-Key: <BACKEND_API_KEY>`. Interactive docs are at `
 | `GET/PUT /v1/trading/governance`, `POST /v1/trading/governance/kill-all`, `POST /v1/trading/governance/release-all`, `DELETE /v1/trading/governance/breakers/{name}` | Limits, breakers, the global kill switch and releasing it. |
 | `POST/DELETE /v1/trading/agents/{id}/live` | Give (`{phrase, max_order_value}`) or take back a trader's permission for real orders. |
 | `GET /v1/trading/audit` | Every control action and change. |
+| `GET /v1/trading/research`, `GET /v1/trading/research/runs/{id}`, `POST /v1/trading/research/run` (`{kind, trials, days}`, 202) | Strategy research: each ATPS version validated or not, the candidates' stages, the runs, the audit; one run's report; start a run (after the close). |
+| `POST /v1/trading/research/{strategy}/approve`, `.../reject`, `.../rollback` (`{by, note}`) | Your decision on a candidate that passed the research and the shadow paper test, or rolling an approved version back. |
 | `GET /v1/trading/agents/{id}/orders`, `POST .../trades/{tid}/exit` (`{fraction}`), `POST .../trades/{tid}/modify` (`{stop, target}`), `POST .../orders/{oid}/cancel`, `POST .../orders/{oid}/modify` (`{limit}`), `DELETE .../swing/orders/{symbol}` | Orders and manual actions on positions. |
 | `GET /v1/events`, `POST /v1/events`, `PUT/DELETE /v1/events/{id}`, `POST /v1/events/refresh`, `GET /v1/events/restriction` | The events calendar and what blocks new trades. |
 | `GET /v1/fundamentals/{symbol}`, `GET /v1/news/sentiment?symbol=` | Fundamental health; news sentiment and shocks. |
@@ -229,6 +418,133 @@ for Start. A position
 from an earlier day still open after a restart (the backend was down at the square-off) is closed at the latest
 price and marked "closed late".
 
+**The single strategy (ATPS, since 17 Dec).** With `SINGLE_STRATEGY` on (the default) every agent trades one
+strategy only, the AI Adaptive Trend Pullback Strategy (`app/trading/atps.py`, rules in `strategy.py` as the built-ins
+`atps-stocks` and `atps-index`): the strategy finds the setup, the AI validates it, a quality score ranks it, the risk
+engine approves it and the paper broker enters it.
+- **Charts.** Stocks (Nifty 500): trend on 1h, confirmation on 15m, entry on 5m, out the same day. NIFTY / BANKNIFTY
+  (on their futures, for volume and VWAP): 15m / 5m / 1m, held 30 minutes at most.
+- **A buy, on completed candles.** The trend chart's 21 EMA over its 50 and its price over its 200 EMA; EMA 9 > 21 > 50,
+  ADX over 25 and higher highs and lows on the confirmation chart; price above VWAP; a pullback to the 21 EMA (held
+  above the 50) on falling volume; a bullish confirmation candle on 1.5x the usual volume with RSI 50–70, not more than
+  1.5 ATR from the 21 EMA. A sale is the mirror. Entry is a stop entry: in at the market once the price crosses the
+  candle's high (breaks its low), within 2 bars (index: 3); nothing waits at the broker. Stop beyond the pullback's swing
+  (0.15 ATR buffer), target 2R from the real fill, a 1 ATR trailing stop after 1.5R.
+- **The AI validates, the score ranks.** The direction models' chance (over 50%), the price forecast not contradicting
+  them and the stock's news (FinBERT) not against it are mandatory. The quality score (trend 20, EMA alignment 15,
+  volume 20, VWAP 10, structure 10, AI 15, reward to risk 10): 90+ goes first, 80+ is traded, 70–79 is watchlist only,
+  under 70 is rejected, and any failed mandatory condition (no pullback, no candle, RSI, stretched, stale or incomplete
+  data, R:R under 2) rejects whatever the score. Zero trades on a day is a valid outcome.
+- **Held to it.** Whatever a trader's settings say: only these two rows, at most 0.5% risk a trade, a 1.5% daily loss,
+  5 trades a day, 3 open, 3 losses in a row, at least 1:2, paper broker only, no swing, no adaptive plan, the stop
+  never moved further away by hand, no LLM note on every trade, and no new trade at all until a version has passed
+  the strategy research, a shadow paper test and your approval (`REQUIRE_VALIDATED_STRATEGY`, below). A stricter
+  value you set stays. Learning only proposes: a losing streak no longer pauses it by itself and the optimizer never
+  applies a change (paper-test a proposal, then apply it by hand). `GET /v1/trading/atps` returns the configuration,
+  the score's parts and the locks.
+- With `SINGLE_STRATEGY=0` the agents trade the strategies chosen in their settings, as before. The paper-only lock is
+  `LIVE_TRADING_ENABLED`, not this switch: with it off (the default) no trader can send a real order either way.
+- **On real bars it loses (17 Dec).** Backtested on the Upstox bars of 50 Nifty 50 stocks (5-minute, 231 sessions to
+  15 Dec 2026) and the NIFTY / BANKNIFTY futures (1-minute, Oct to Dec), as the app runs it (no model answers for the
+  past, charges, 3 bps slippage a side): stocks 341 trades, 36% won, -0.37R a trade after charges (-0.16R before),
+  profit factor 0.50, all four walk-forward periods losing, a drawdown of 130R; the index 11 trades at -0.32R.
+  Random entries with the same plan and charges lose -0.40R to -0.42R, so the rules add almost nothing; a higher
+  quality score (85, 90, 95) is no better than 80, and the models' walk-forward answers (the last 30 sessions) halved
+  the trades without improving them. The stop is 0.40% of the price on the median stock trade, so charges alone take
+  0.22R. Kept on paper and frozen (no rule changed) until the owner decides.
+- **The backtest and the trader agree.** Replayed minute by minute on the same real NIFTY / BANKNIFTY futures bars (42
+  sessions, 15 Oct to 15 Dec, paper, no model answers on either side), the trader took the same 11 trades as the
+  backtest: the same signal minute, the same stop, the same exit reason, none more. Two differences found on the way
+  were fixed: the backtest checked a stop entry's charges on its fill with slippage instead of on its trigger as the
+  trader does, and a replay never looked at an entry order's last minute. Two smaller differences were fixed with
+  the research (P2): a replay now prices every fill with the backtest's 3 bps (the trader's 2 bps plus
+  `REPLAY_HALF_SPREAD_BPS` 1 bp of half spread; live keeps its order book), and a stop entry reached within a minute
+  is timed from that minute's start, so its time exit comes when the backtest's does. Stocks were not compared (the
+  cached stock bars are 5-minute; a replay needs 1-minute, which needs the Upstox token).
+
+**Strategy research: ATPS v1.1 (17 Dec, P2).** `app/trading/discovery.py` looks for a better version of ATPS in the
+data and proves it before it may trade. Many versions can be researched; one trades, and nothing switches by itself.
+- **v1.0 stays the baseline.** Its rules are kept unchanged (`tests/data/atps_v1_0.json` holds them; a test fails if
+  the built-ins drift), and every report shows v1.0 beside the candidate.
+- **Time-ordered sessions.** Training is the first 50% of the sessions, validation the next 20%, and the last 30% are
+  out of sample. The search only ever holds bars that end where validation starts (`Data.upto`). The out-of-sample
+  sessions are read once, for the one chosen candidate, and never to choose it. v1.0's own baseline reads them too,
+  since nothing is chosen there.
+- **Every trade goes through the trader's portfolio.** Risk 0.5% a trade, a 1.5% daily loss, 5 trades a day, 3 open,
+  3 losses in a row, 10% of the capital in a position and 25% in a sector, 30 minutes of cooling off after a loss,
+  cash without leverage; the day a 5% drawdown would have suspended trading is reported. Signals in the same minute
+  go best quality first. All charges by segment and 3 bps slippage
+  a side apply. The numbers are in % of a ₹10 lakh capital, with the Sharpe over every session (days without trades
+  count).
+- **The steps.**
+  1. v1.0's baseline, with random entries for comparison.
+  2. Indicator contribution: tests 1–8, from EMA only to the full rules. Each filter is also taken out of the full
+     rules with the quality score off, because a score of 80 re-checks the same conditions.
+  3. Each AI model on its own, plus their consensus. This step needs past answers made offline; the server keeps none.
+  4. A seeded Optuna TPE search of the owner's parameter list on the training sessions. The objective is the training
+     Sharpe, with at least 40 trades. Without Optuna a seeded random search runs. The same seed and the same number of
+     workers give the same trials.
+  5. The best five are tried on the validation sessions.
+  6. Three walk-forward folds, each with a search of its own.
+  7. If a candidate held up on validation, it gets one out-of-sample run, then random entries, stress tests (2x and
+     3x slippage, 1.5x charges), parameter stability (one step each way), the deflated Sharpe for the trials tried
+     and a look-ahead check.
+- **The gates, all of them.**
+  - Out of sample: at least 30 trades, a positive expectancy after costs whose 90% range is above zero, a profit
+    factor over 1.5, a Sharpe over 1, and above the random entries' 95th percentile.
+  - A drawdown under 10%, and 2 of 3 walk-forward folds positive.
+  - At least 70% of the neighbouring parameter sets hold up.
+  - Still positive at double slippage.
+  - A deflated Sharpe of at least 0.95.
+  - No look-ahead, and no risk-limit breach.
+
+  The report says which gates failed and by how much. A target under 1:2 is only reported, never a candidate. A part
+  measured on fewer than 20 trades a side is "too few to tell", neither kept nor offered for removal.
+- **From candidate to trading.** A candidate that passes every gate enters shadow paper: after each session, that
+  day is replayed with the active rules and with the candidate's, on paper, learning off, and the rows are deleted.
+  After at least 15 sessions and 30 trades it is judged. If it is positive, it waits for your approval on the Strategy
+  research page. Approving it adds a strategy version (ATPS v1.1, then 1.2 and so on), audited, with rollback to the
+  version before. `REQUIRE_VALIDATED_STRATEGY` (on unless 0) makes the trader refuse new ATPS trades at a "validation"
+  stage until such a version is approved. Replays and the shadow test still trade. Editing the ATPS rules by hand
+  (`PUT /v1/trading/strategies/{id}`) or through the optimizer's apply is refused (409) on a single-strategy server;
+  rules change only through this pipeline.
+- **Running it.** On the server, from the Strategy research page or `POST /v1/trading/research/run` (after 15:45 or
+  before 08:45 IST, or at the weekend). It uses the Nifty 50 stocks or the NIFTY / BANKNIFTY futures, bars from
+  Upstox. From a shell:
+  `python -m app.trading.discovery run stocks [--universe nifty50|nifty500|A,B] [--trials 120] [--workers 4]
+  [--ai tables.json] [--save]`, and `python -m app.trading.discovery import report.json` puts an offline run on the
+  page. `optuna` is in `requirements.txt`.
+- **Result (17 Dec, cached real Upstox bars): NO VALID STRATEGY, for stocks and for the index.** Autonomous trading
+  stays off.
+  - Stocks: the Nifty 50, 5-minute bars, 165 sessions from 20 Apr to 15 Dec 2026, split 82 / 33 / 50.
+  - v1.0 through the portfolio: 204 trades before out of sample, -0.40R after costs (-0.17R before), profit factor
+    0.45, Sharpe -6.8, a drawdown of 3.3% of capital. Out of sample: 93 trades, -0.35R, profit factor 0.64,
+    Sharpe -3.8, a drawdown of 1.2%. The earlier 130R drawdown was in R; with 0.5% risk and the 10% position cap it
+    is about 3% of capital. Random entries over the same out-of-sample sessions: median -0.35R, 95th percentile
+    -0.24R, so v1.0 is no better than random.
+  - Indicator contribution: no filter has a measurable effect. EMA only gives 550 trades at -0.42R; taking out
+    relative volume gives 521 trades at -0.50R. Every regime, side, hour, month and weekday loses.
+  - Search: 120 trials, of which 5 (4%) were positive on training. The best was +0.004R on 45 trades (10-minute
+    chart, 09:30–11:30, 2.5 ATR stop, 1:3). The best five all lost on validation (-0.31R to -0.43R), so no candidate
+    was chosen and the out-of-sample sessions were never used for one. Walk-forward: 0 of 3 folds positive.
+  - AI models, on v1.0's 227 trades before out of sample. The past answers were made offline with the ML server's
+    code: LightGBM / XGBoost trained on each stock's bars before each day, plus pre-trained Kronos-mini and
+    Chronos-2. Direction right 49–52% of the time. Trades a model would keep lose less than the ones it would drop
+    (for example XGBoost -0.31R against -0.51R), but no difference is measurable and the kept trades still lose. No
+    model was right more than half the time on the training sessions, so the weighted consensus has no weights. With
+    equal weights it keeps 38 of 83 validation trades, at -0.30R. FinBERT cannot be measured on the past: there is no
+    dated news archive.
+  - Index: the NIFTY / BANKNIFTY futures, 1-minute bars, only 41 sessions (16 Oct to 15 Dec; Upstox gives the current
+    contract only). v1.0 made 9 trades before out of sample and 2 in it, too few to say anything. The best training
+    trial lost on validation; walk-forward was 0 of 3.
+  - Limits:
+    - The stock list is today's (survivorship).
+    - A refused signal would free its stock sooner in live trading.
+    - The daily loss counts closed trades only.
+    - The index assumes leverage.
+    - Only the Nifty 50, not ATPS's Nifty 500 watchlist: 500 stocks' 1-minute history is for a bigger machine
+      (`--universe nifty500`).
+
 - **What it trades.** A two-stage scan prices the whole Nifty 500 every minute (one batched Upstox quote call),
   filters out what cannot be traded well (price, turnover, spread, circuit limits), scores the rest and gives a
   shortlist to the strategies. Nifty and Bank Nifty are signalled on their front futures and traded as an ATM option
@@ -249,7 +565,53 @@ price and marked "closed late".
 - **Risk rules** (all in the agent's settings): risk per trade, daily loss limit, drawdown, open positions, sector and
   position caps, least reward-to-risk, charges vs reward, spread, stale prices, no averaging, no revenge trade, losses
   in a row, trading hours (no new trade after 15:10, square-off by 15:20), holding limits (stocks 120 min, index
-  30 min), and a kill switch. Nothing can make a trade bigger than these allow.
+  30 min), and a kill switch. Nothing can make a trade bigger than these allow. Resume clears a suspension for good:
+  a limit still past its line counts again from that moment. A new capital on a running trader moves the day's start
+  and the peak with it, so it is not counted as a loss.
+- **The trade plan** (`app/trading/plan.py`, settings `plan.*`). Each trade picks its own target, from 1:1 up to
+  1:4 (`plan.max_target_r`), and its own holding time. Both come from a setup grade, which adds up trend strength
+  (ADX), whether the trade runs with the market, volume, relative strength against the Nifty, the models and the
+  strategy's own record. The target is then capped at what the stock can travel in the time left, and the holding
+  time is about three times the time a typical move needs to reach the target.
+  - A target nearer than `risk.min_rr` is allowed only when a win chance supports it: the record or the models (the
+    two are averaged when both are known). The expected gain after charges must also be at least `risk.min_edge_r`,
+    and the target is never nearer than `risk.rr_floor`. With no win chance, the target stays at the fixed least
+    reward to risk.
+  - The record is a maximum-likelihood fit over closed trades with different targets. Trades count with weights:
+    live 1, replays 0.7, signals not taken but followed to their outcome 0.5, backtests 0.3. A win chance starts at 6
+    weighted trades. While a strategy's own record is short, its fit is pulled toward all trades in the same
+    direction (the pull weighs as much as 10 of its own trades), so a new strategy gets a win chance early.
+  - Open trades are checked every minute against their plan, and the trade is closed before its stop when:
+    - the strategy signals the other way;
+    - the price loses the VWAP and the EMAs;
+    - a large candle on heavy volume goes against the trade;
+    - the market turns against the trade;
+    - the trade has not moved by half its planned time;
+    - the trade gives back most of a gain.
+  - The stop moves to break-even at +1R, and it locks profit as the trade gains. A trade losing steam gets less
+    time.
+  - At its target, a trade still in a strong trend has its target moved one R further. This happens at most twice,
+    and each time the stop locks profit. At the end of its time, a working trade gets more time.
+  - A stock in its own clear trend that has moved at least 0.75% more than the Nifty can be traded against the
+    market's direction (for example, shorting a weak stock in a rising market), at 0.6× size.
+  - Every change to a trade is logged as a `manage` event, and the trade report shows it under "The plan".
+  - Intraday strategy backtests follow the same plan: each trade's own target and time, the bar-by-bar checks, early
+    exits, target extensions and counter-market trades. The past has no model answers, so a backtest target never goes
+    under the least reward to risk. Backtests use the running agent's plan settings (the defaults when none runs).
+    Each backtest trade keeps its first target and whether it reached that target before its stop, so saved
+    backtests feed the record at weight 0.3. Swing backtests keep their fixed levels.
+- **The best signals get the free slots** (settings `plan.select_best`, `plan.patience`, `plan.wait_minutes`). Each
+  scan first runs every check on every signal, with the position and trade-count limits left out. Then it ranks the
+  signals that passed by expected gain in R after charges: the win chance at the planned target (or a setup-quality
+  estimate without one), less charges. The free slots go to the best, not to whichever came first. The real risk
+  check runs again on each chosen trade against the current book.
+  - A signal without a slot waits in line (`waiting` in the live snapshot, "Next in line" on the screen) for up to
+    `plan.wait_minutes` and never longer than two of its bars. It takes the next free slot if it is still the best.
+    It is dropped when the price runs more than 0.4R past its entry or 0.6R toward its stop; otherwise its entry,
+    stop and target follow the price.
+  - With only one or two slots left, an ordinary signal (expected under 0.3R and not grade A) waits one scan for
+    something better.
+  - Signals ruled out here show under the `selection` stage in Decisions, with their rank.
 - **Claude only advises:** a morning outlook (a cautious one halves sizes), an evening review and, optionally, a note
   on each trade, under a daily call cap. It never places or blocks a trade.
 - **Learning.** Every closed trade is reviewed (what was right, what went wrong, lessons) and its decision judged apart
@@ -274,7 +636,7 @@ proven edge yet: backtest them before trusting any, and expect most to fail.
 
 | # | Engine | Where it is | What it does |
 |---|---|---|---|
-| 1 | Market data | `app/market/`, `trading/scanner.py` | Upstox quotes, the WebSocket tick feed (SSE), bars 1m–1h, daily, weekly (`1w`, Monday) and monthly (`1mo`); option chains |
+| 1 | Market data | `app/market/`, `trading/scanner.py` | Upstox quotes, the WebSocket tick feed (SSE for dashboards, full mode with the order book for the live traders), bars 1m–1h, daily, weekly (`1w`, Monday) and monthly (`1mo`); option chains |
 | 2 | Technical analysis | `trading/indicators.py` | 100+ indicators, incl. chart patterns: triangles (type 1 ascending, 2 descending, 3 symmetric), flags (1 bull, −1 bear), head and shoulders (1 top, −1 inverse), double tops/bottoms, candles |
 | 3 | Fundamental analysis | `app/analysis/fundamentals.py`, `GET /v1/fundamentals/{symbol}` | 0–100 health score (profitability, growth, balance sheet, valuation, cash) from Yahoo's reported figures; readable by rules as `fundamental_score` |
 | 4 | News, sentiment and events | `app/market/sentiment.py`, `app/market/events.py`, `/v1/news/sentiment`, `/v1/events` | FinBERT-scored headlines, news shocks; a calendar (results, ex-dates, expiries, RBI policy, CPI, GDP, Budget, your own) whose windows stop new trades |
@@ -285,7 +647,7 @@ proven edge yet: backtest them before trusting any, and expect most to fail.
 | 9 | AI decision | `trading/engine.py` | Each signal gets a scorecard (strategy, models, regime, learning, risk) and is taken, skipped or sent as a limit order; no LLM in this path |
 | 10 | Risk | `trading/risk.py` | Per-trade risk, daily loss, drawdown, sector/position caps, total exposure, correlation (a new trade too correlated with open ones is refused), events |
 | 11 | Trade execution | `trading/broker.py`, `trading/execution.py` | Paper broker (default; fills against the order book) or Upstox orders (see "Real orders" below) |
-| 12 | Position monitoring | `trading/engine.py`, `trading/swing.py` | Stops, targets, trailing, time exits, square-off; manual exit (all or half), move stop/target, cancel or move a limit order |
+| 12 | Position monitoring | `trading/engine.py`, `trading/swing.py`, `trading/manager.py` | Stops, targets, trailing, time exits, square-off, checked on every trade the live feed pushes; manual exit (all or half), move stop/target, cancel or move a limit order |
 | 13 | Self-learning | `trading/learning.py`, `trading/meta.py`, `trading/allocation.py` | Trade reviews, shadow trades, the outcome model (champion/challenger, rolled back if it does worse live) and a Thompson-sampling bandit that sizes strategies by regime |
 | 14 | Backtesting | `trading/backtest.py`, `trading/lab.py` | Costs, slippage, Sharpe, Sortino, expectancy, walk-forward folds, stress tests (costs doubled, more slippage, best trades removed, Monte Carlo drawdown) and a look-ahead check |
 | 15 | Paper trading | `trading/engine.py`, `trading/swing.py`, replays | Intraday trader plus a swing desk (holds days, delivery charges, enters at the next open) |
@@ -297,16 +659,48 @@ proven edge yet: backtest them before trusting any, and expect most to fail.
 swing positions (trailing stop, exit rule, time) and queues orders for the next open; they fill two minutes after the
 open, unless the price gapped past the stop or the target. Stops and targets are watched every minute during the
 session. Charges are those of a delivery trade. Its budget is a share of the trader's capital (`swing.capital_pct`).
+The kill switch and Stop sell swing holdings too; a paused or suspended trader makes no new swing buy; swing holdings
+count toward the trader's exposure, sector and correlation limits (not toward its open-positions limit).
 
 **Backtests are stricter.** "Validated" now needs, besides enough trades and a positive average after charges, a
 positive average with charges doubled. Walk-forward splits the trades into 4 folds by date and says whether most were
 positive; the look-ahead check recomputes signals on cut-off data and reports any that change.
 
-**Real orders.** Off by default. All five must hold: `LIVE_TRADING_ENABLED=1` in `.env`, `UPSTOX_TRADING_TOKEN` (the
+**Real orders.** Off by default: with `LIVE_TRADING_ENABLED` unset the server trades on paper only. Then no trader can
+be saved with the Upstox broker, live permission cannot be given, the Upstox broker refuses to start, the order token
+is not even read, and `/health` says `"real_orders_enabled": false`. Only exactly `1`, `on`, `true` or `yes` turns the
+switch on (a typo keeps it off). All five must hold: `LIVE_TRADING_ENABLED=1` in `.env`, `UPSTOX_TRADING_TOKEN` (the
 OAuth access token; the Analytics token cannot place orders), the trader's broker set to Upstox, a permission given
 on the Control room's Safety tab with the typed phrase `I ACCEPT REAL MONEY RISK`, and no kill switch or breaker on.
 Upstox also needs orders to come from the account's registered static IP. The Upstox broker was written from Upstox's
 documentation and has **not** been run against a real account; start with the smallest quantity.
+
+Those gates decide where a **new** entry goes. Since 17 Dec a position (and a resting order) remembers the broker it was
+sent to, and its exit, part exits, stop and cancel go there whatever the gates say later: the global kill switch, a
+revoked permission or a paper setting close a real position at Upstox, never on paper. For that the engine needs only
+`LIVE_TRADING_ENABLED` and the token. With real orders switched off, a position held at Upstox is not booked as closed:
+it stays open with the reason shown. "Closed in Upstox" (`closed_in_upstox_at` on the exit route) marks it closed at
+the price you give once you have closed it there.
+
+A real exit that Upstox did not fill is reported as still open (502), with what filled booked as a part exit. It is
+tried again after 15 s, with its stop placed again. A protective stop that already filled at Upstox is the exit, and no
+second order is sent. A market order left working after 5 s is cancelled for the rest. Part fills of resting limits
+become the position, or are sold again at once when trading stopped. `modify_order` changes Upstox first.
+
+A restart leaves today's protective stops resting and sells again a limit that filled while the backend was down.
+Kill and Stop answer with what is still open at Upstox; Stop keeps the trader on, with its kill switch, until it is
+closed.
+
+An exit (or part exit) first reads Upstox's positions and never sends more than the account still holds of it, so a
+position closed outside the engine (Upstox's own square-off, or by hand) is not turned into the opposite one. The
+missing part is booked at Upstox's price when today's trades there show it (trades of that instrument the engine did
+not send, adding up to exactly the missing quantity); otherwise nothing is sent for it and the position waits for
+"Closed in Upstox". When the positions cannot be read the exit goes as before. The account is shared, so the reconcile
+compares its intraday quantity with every live trader's real positions together, and a difference counts only when it
+is still there at the next reconcile (60 s later). An earlier day's real position (the backend was down at 15:20) is
+booked at Upstox's own square-off price from its trade history when those trades match (equity only; F&O stays the
+1-minute-bar estimate). Keep your own intraday trades in the same shares out of the engine's account: it cannot tell
+them apart. All of this is tested only against a made-up Upstox.
 
 ## Run it
 
@@ -416,12 +810,95 @@ They cover:
   rules without look-ahead, strategy versions, and learning that avoids only what is reliably worse;
 - the engines: formulas, correlation and exposure limits, the paper and Upstox brokers (with a fake Upstox), governance,
   allocation, delivery charges, swing backtests and the swing desk, limit entries and booking part early, the look-ahead
-  check, walk-forward, weekly and monthly bars, chart patterns, events, fundamentals and sentiment.
+  check, walk-forward, weekly and monthly bars, chart patterns, events, fundamentals and sentiment;
+- the paper-trading fixes of 16 Dec (`tests/test_paper_fixes.py`): swing rows and the reconcile, Resume and capital
+  changes, model answers per bar size, futures looked up again, the portfolio's daily loss ending at midnight, removed
+  strategies after a restart, live facts in exit rules, the first bar after an entry, auto-pause by version, the move
+  after a target, the bootstrap chance of ending down, and the replay's market, contracts and limit fills;
+- the fixes after the outside review of 16 Dec (`tests/test_review_fixes.py`): a paper-only server (the strict
+  real-money switch, no real broker, no live permission), the portfolio limits checked again right before every entry
+  order (resting, in-flight and swing entries counted), the bar caches pruned, and earlier bars fetched when a
+  strategy's indicators or the models need more history than 21 days of 1-minute bars give;
+- the live feed in the trader (`tests/test_live_feed.py`): full-mode messages decoded, the traders' instruments
+  subscribed, switched and dropped on the dashboards' connection, quotes from the feed with REST for the rest, a wake on
+  each trade of a position (at most twice a second), and stops and resting limits touched between two looks filled at
+  their level;
+- fast scans (`tests/test_speed.py`): a bar finished once its last minute is in, the feed's finished minutes kept,
+  merged after REST's and checked against them, the scan right after a minute ends and the loop waking for it, kept
+  direction models scored (and trained again after a restart, a new day, or on an older ML server), the wait for this
+  bar's model answer, the faster indicators giving the same values, the dynamic shortlist and the speed figures.
+- replay and backtest accuracy (`tests/test_replay_accuracy.py`): the market tape as of each moment, India VIX, official
+  closes, every session in Sharpe and Sortino, a leak blocking "validated", each exit order's brokerage, the new stop in
+  the bar that moves the target, the standard-size rule for saved verdicts, replays taking daily candles and VIX, live
+  first, a day teaching once, and the live-vs-backtest and replay-vs-live comparisons.
+- indicators against reference calculations (`tests/test_indicator_reference.py`): 43 TA-Lib series recorded at
+  1,810 checkpoints (`tests/data/talib_reference.json`; TA-Lib itself is not needed), TradingView's formulas and the
+  indicators' definitions on 5- and 1-minute bars, every one of the 104 indicators checked against something, every
+  output free of look-ahead and infinities and within its range, the 21 candlestick patterns on textbook bars and near
+  misses, the longer charts against a plain regrouping, the warm-up rules, and the research analysis = the engine.
+- the built-in strategies (`tests/test_builtin_strategies.py`): each rule against its description, the short side as the
+  long side's mirror, no look-ahead and sound levels in a backtest, the verdict's thresholds (walk-forward and the best
+  5% included) and the description refresh; with the swing warm-up, the session lengths, the F&O STT and the backtest's
+  charges check in the indicator, engine and replay-accuracy tests.
+- the retraining pipelines (`tests/test_pipelines.py`): promote, keep and retire on held-out data for the pooled
+  direction model and the Nifty models, waiting for the ML server's update, heavy runs kept out of market hours, the
+  schedule, switching a model off, FinBERT on labelled headlines, the bandit's walk-forward check, live calls scored at
+  their own horizon and drift, the live trader using each champion and falling back (never in a replay), Kronos' clock
+  times and fine-tuned weights, the trade-outcome challenger judged on the newest trades (at most the 500 the ML server
+  scores at once), and the routes.
+- extended live paper trading (`tests/test_paper_run.py`): the walk through a gap's 1-minute bars, a stop hit while
+  blind, the square-off with no price, a pending price put right later (the day's report and a restart with it), a
+  position left open by a restart, the watch's minutes and its alerts (a data gap, a refused token, a stuck loop, a
+  restart), the session summary, the verdict, the scorecard keeping gap and pending trades apart, the replay checks
+  and the routes.
+- AI-enhanced against traditional (`tests/test_versus.py`): the arms' settings, the learner and the trade-outcome
+  model deciding each day from earlier days only, scores weighted by size, a selective filter beating its placebo and
+  a blind one not, a layer that changes the trades helping only when they are better, the verdict saying when the AI
+  arm still loses, the models' hook in the backtest, the arms end to end, the live record and the routes.
+- continuous optimisation (`tests/test_optimize.py`): a change chosen on the older sessions and checked on the newest,
+  fewer trades not counted as better trades (random drops of a losing strategy's trades improve its days, not its
+  trades), too few sessions or trades deciding nothing, the menu only offering changes the strategy language carries,
+  a run backtesting every change on the same bars, a passed change becoming the next version and rolled back when its
+  live trades do worse, a change only proposed during a paper run or on a real-orders server and then applied or undone
+  by hand, the evening schedule, and the routes.
+- real orders (`tests/test_real_orders.py`, a made-up Upstox in memory): the global kill switch and a revoked
+  permission closing a real position at Upstox, a paper position never sent there, a paper-only server never booking a
+  real position on paper, "closed in Upstox", a restart keeping today's stop (or taking its fill as the exit) and
+  selling a limit that filled meanwhile, part fills of limit and market orders, a limit filled past its stop closed
+  again, `modify_order` and a failed stop move, manual exits that did not (all) go through, a stop that filled before
+  the exit, `settle`, the reconcile of real positions only, earlier-day orders and the wait after a failed scale-out;
+  exits never larger than what Upstox holds (an outside close booked at its trade price, or nothing sent), a part exit
+  refused, another trader's shares in the same account, the account-wide reconcile that counts a difference seen twice,
+  an earlier day's price from Upstox's trade history (or the estimate when it does not match, and for F&O), and reading
+  Upstox's trade answers.
+- the single strategy (`tests/test_atps.py`, and its two rows in `tests/test_builtin_strategies.py`): every rule
+  against reference calculations bar by bar and the sale as the buy's mirror; the settings held to it (a stricter one
+  kept, nothing changed with the switch off); the quality score with the AI behind it, against it, silent or not asked,
+  a reward under 2:1, stale and missing candles; the backtest's stop entry and fixed plan; stop entries in a replay
+  and on live paper (crossed, crossed between two looks, run out, cancelled, never moved); another strategy's signal
+  refused, a stop never moved further away, a losing streak only proposed, the optimizer never applying; the route;
+  a replayed day end to end; the 3rd loss in a row cancelling a waiting stop entry at once (not at the next scan) and
+  the next day trading again; entries waiting to fill counted toward the day's trades; real orders shut with
+  `SINGLE_STRATEGY` on and off; the backtest deciding a stop entry at its trigger as the trader does; and a replayed
+  stop entry watched through its last minute (as the backtest checks all its bars).
+- the strategy research (`tests/test_discovery.py`): v1.0's rules unchanged; candidates' parameters made consistent
+  (charts that divide evenly, no target under 1:2); the portfolio's risk limits (best quality first, open positions,
+  losses in a row, trades a day, cooling off, cash, sector) and breaches; numbers in % of the capital over every
+  session; a seeded search and its random fallback; the Nifty 50 by default; no candidate when validation fails, with
+  the out-of-sample sessions touched only by v1.0's baseline; a candidate only when every gate passes (random entries
+  doing better fail it, and the report says which gate); too few sessions; the deflated Sharpe; random entries; each
+  AI model judged before the out-of-sample sessions, the consensus weighted on training only, and too few trades not
+  judged; leave-one-out with the quality score off; shadow paper, approval, rollback and the next version's label;
+  a failed shadow test; the rules locked against edits; a trader trading only a validated version, and the gate's
+  switches; a replay priced as the backtest.
 
 ## Not built yet
 
 These are marked `cannot` or `partial` in the default agent's requirements:
-- An intraday edge: intraday forecasts and their validation exist, but no model has passed it yet.
+- An intraday edge: intraday forecasts and their validation exist, but no model has passed it yet; nor has any of the
+  built-in strategies on a year of real bars (Phase 6: before charges and slippage they make about what random entries
+  make, so the charges decide), nor the pooled intraday direction model (Phase 7: right slightly more often than the
+  base rate, but its probabilities are no better than it). With the AI layers (Phase 9), or after the optimizer's changes (Phase 10), they lose less, not nothing.
 - Continuous futures history across contracts (Upstox gives only the current contract's history), so no full
   prediction for MCX or currency futures.
 - Exchange data shown to clients or the public needs an exchange licence (an authorised vendor such as TrueData):
@@ -431,6 +908,10 @@ These are marked `cannot` or `partial` in the default agent's requirements:
 - Cumulative volume delta and order-flow footprints (need tick data with the aggressor side).
 - Fine-tuning Kronos or Chronos on trades (needs a GPU); the trader tracks how often each model was right instead.
 - Real orders tested on a real account (the Upstox broker exists but has not placed one); swing trading is paper only.
+- A single strategy that makes money: ATPS loses on real bars, and the research (above) found no version that
+  passes its gates, so no agent trades it by itself (`REQUIRE_VALIDATED_STRATEGY`). Its trend chart's 200 EMA starts on the 4,000 bars a chart keeps (about 330 hourly bars for stocks, 265
+  15-minute bars for the index), not on years of history. A replay with the models off rejects every ATPS signal (the
+  AI validation is mandatory); the backtest leaves the AI part out instead.
 - Inflation and RBI figures themselves: the calendar has their dates (to stop trades around them), not the numbers.
   The Budget 2027 date is not in it yet (add it on the Events page once announced).
 - Reading financial reports: fundamentals come from Yahoo's reported figures, not the filings.

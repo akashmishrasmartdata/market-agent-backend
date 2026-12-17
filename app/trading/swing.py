@@ -97,7 +97,7 @@ class SwingDesk:
             self.positions[t.id] = {
                 "id": t.id, "strategy_id": t.strategy_id, "strategy_name": t.strategy_name, "symbol": t.symbol, "key": t.trade_key, "sector": t.sector,
                 "qty": t.qty, "entry": t.entry_price, "stop": t.stop, "target": t.target, "cur_stop": t.cur_stop, "risk_rupees": t.risk_rupees,
-                "entry_charges": t.entry_charges, "entry_ts": t.entry_time.timestamp(), "track": dict(t.track or {}), "decision": dict(t.decision or {}),
+                "entry_charges": t.entry_charges, "entry_ts": db.aware(t.entry_time).timestamp(), "track": dict(t.track or {}), "decision": dict(t.decision or {}),
             }
 
     def _persist(self) -> None:
@@ -233,7 +233,7 @@ class SwingDesk:
         # New signals on today's bar.
         signals = []
         blocked = tr.gov.block(tr.agent_id, now)
-        if strats and not tr.killed and not blocked:
+        if strats and not tr.killed and not tr.paused and not blocked:
             for sid, (r, sd) in strats.items():
                 if r.status != "active":
                     continue
@@ -335,8 +335,10 @@ class SwingDesk:
         if (target - price) < min_rr * risk * 0.9:
             await tr.event("info", f"Swing buy of {o['symbol']} skipped: the open (₹{price:,.2f}) left too little reward for the risk.", o["symbol"])
             return
-        if tr.killed or tr.gov.block(tr.agent_id, now):
-            await tr.event("info", f"Swing buy of {o['symbol']} skipped: trading is stopped.", o["symbol"])
+        stopped = ("the kill switch is on" if tr.killed else "the trader is paused" if tr.paused
+                   else (tr.state.get("suspended") or {}).get("reason") or tr.gov.block(tr.agent_id, now))
+        if stopped:
+            await tr.event("info", f"Swing buy of {o['symbol']} skipped: new trades are stopped ({stopped}).", o["symbol"])
             return
         cap = tr.capital()
         budget = cap * self.cfg.capital_pct / 100 - self.notional()
@@ -346,28 +348,45 @@ class SwingDesk:
         if qty < 1:
             await tr.event("info", f"Swing buy of {o['symbol']} skipped: no room in the swing budget ({self.cfg.capital_pct:g}% of capital).", o["symbol"])
             return
-        entry_fees = costs.charges("equity_delivery", "buy", price * qty)["total"]
-        decision = {"holding": "swing", "rules": o.get("rules"), "snapshot": o.get("snapshot"), "tags": o.get("tags"), "signal_day": o["day"], "signal_close": o["close"],
-                    "validated": o.get("validated"), "size_factor": size, "regime": tr.regime.get("regime")}
-        row = db.TradingTrade(
-            agent_id=tr.agent_id, mode=tr.mode, idem_key=f"swing:{o['strategy_id']}:{o['symbol']}:{o['day']}", status="open", strategy_id=o["strategy_id"],
-            strategy_name=o["strategy_name"], timeframe="1d", symbol=o["symbol"], underlying=o["symbol"], sector=o.get("sector") or "", instrument="equity",
-            trade_key=o["key"], watch_key=o["key"], side="long", qty=qty, lot=1, entry_price=round(price, 4), watch_entry=round(price, 4), stop=stop, target=target,
-            cur_stop=stop, margin=round(price * qty, 2), risk_rupees=round(risk * qty, 2), entry_charges=round(entry_fees, 2),
-            entry_time=datetime.fromtimestamp(now, timezone.utc), track={"best": price, "last": price}, decision=decision,
-        )
-        async with db.sessions()() as s:
-            s.add(row)
+        # The portfolio limits across all traders, on the books as they are now; the buy holds its room until it is on the book.
+        idem = f"swing:{o['strategy_id']}:{o['symbol']}:{o['day']}"
+        if getattr(tr, "portfolio", None) is not None:
             try:
-                await s.commit()
-            except Exception:  # noqa: BLE001 - the same signal was already taken (a restart)
-                await s.rollback()
+                full = tr.gov.portfolio_room(tr.portfolio(), extra=price * qty)
+            except Exception:  # noqa: BLE001 - the portfolio view failing must not stop the swing desk's own checks
+                full = None
+            if full:
+                await tr.event("info", f"Swing buy of {o['symbol']} skipped: no room in the portfolio limits ({full}).", o["symbol"])
                 return
-            tid = row.id
-        self.positions[tid] = {"id": tid, "strategy_id": o["strategy_id"], "strategy_name": o["strategy_name"], "symbol": o["symbol"], "key": o["key"], "sector": o.get("sector") or "",
-                               "qty": qty, "entry": price, "stop": stop, "target": target, "cur_stop": stop, "risk_rupees": risk * qty, "entry_charges": entry_fees,
-                               "entry_ts": now, "track": {"best": price, "last": price}, "decision": decision}
-        await tr.event("trade", f"Swing buy: {qty} {o['symbol']} at ₹{price:,.2f} (stop ₹{stop:,.2f}, target ₹{target:,.2f}; {o['strategy_name']}).", o["symbol"])
+        entering = getattr(tr, "entering", None)
+        if entering is not None:
+            entering[idem] = price * qty
+        try:
+            entry_fees = costs.charges("equity_delivery", "buy", price * qty)["total"]
+            decision = {"holding": "swing", "rules": o.get("rules"), "snapshot": o.get("snapshot"), "tags": o.get("tags"), "signal_day": o["day"], "signal_close": o["close"],
+                        "validated": o.get("validated"), "size_factor": size, "regime": tr.regime.get("regime")}
+            row = db.TradingTrade(
+                agent_id=tr.agent_id, mode=tr.mode, idem_key=idem, status="open", strategy_id=o["strategy_id"],
+                strategy_name=o["strategy_name"], timeframe="1d", symbol=o["symbol"], underlying=o["symbol"], sector=o.get("sector") or "", instrument="equity",
+                trade_key=o["key"], watch_key=o["key"], side="long", qty=qty, lot=1, entry_price=round(price, 4), watch_entry=round(price, 4), stop=stop, target=target,
+                cur_stop=stop, margin=round(price * qty, 2), risk_rupees=round(risk * qty, 2), entry_charges=round(entry_fees, 2),
+                entry_time=datetime.fromtimestamp(now, timezone.utc), track={"best": price, "last": price}, decision=decision,
+            )
+            async with db.sessions()() as s:
+                s.add(row)
+                try:
+                    await s.commit()
+                except Exception:  # noqa: BLE001 - the same signal was already taken (a restart)
+                    await s.rollback()
+                    return
+                tid = row.id
+            self.positions[tid] = {"id": tid, "strategy_id": o["strategy_id"], "strategy_name": o["strategy_name"], "symbol": o["symbol"], "key": o["key"], "sector": o.get("sector") or "",
+                                   "qty": qty, "entry": price, "stop": stop, "target": target, "cur_stop": stop, "risk_rupees": risk * qty, "entry_charges": entry_fees,
+                                   "entry_ts": now, "track": {"best": price, "last": price}, "decision": decision}
+            await tr.event("trade", f"Swing buy: {qty} {o['symbol']} at ₹{price:,.2f} (stop ₹{stop:,.2f}, target ₹{target:,.2f}; {o['strategy_name']}).", o["symbol"])
+        finally:
+            if entering is not None:
+                entering.pop(idem, None)
 
     # --- watching and closing ---------------------------------------------------------------------------------------
 
@@ -428,6 +447,24 @@ class SwingDesk:
         tr.realized += net
         await store.add_samples([sample], "live", p["strategy_id"], tr.agent_id)
         await tr.event("trade", f"Swing sell: {qty} {p['symbol']} at ₹{price:,.2f} ({reason}, {days} day{'s' if days != 1 else ''}): ₹{net:,.2f} after charges ({r:+.2f}R).", p["symbol"])
+
+    async def close_all(self, reason: str, now: float) -> int:
+        """The kill switch and Stop: every swing holding sold now (at the latest price; the last one seen when there
+        is none) and every waiting swing order dropped."""
+        self.orders = []
+        n = len(self.positions)
+        if self.positions:
+            try:
+                quotes = await self.tr.view.quotes([p["key"] for p in self.positions.values()])
+            except Exception:  # noqa: BLE001 - sold at the last prices seen
+                quotes = {}
+            slip = self.tr.cfg.risk.slippage_bps / 10000
+            for p in list(self.positions.values()):
+                q = quotes.get(p["key"])
+                px = float(q.ltp) if q is not None and q.ltp else float(p["track"].get("last") or p["entry"])
+                await self.close(p, reason, now, px * (1 - slip))
+        self._persist()
+        return n
 
     async def exit_now(self, trade_id: str) -> dict:
         """A manual exit at the live price (in session)."""

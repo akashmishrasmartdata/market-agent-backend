@@ -20,6 +20,8 @@ class RiskConfig(BaseModel):
     max_position_pct: float = Field(default=10.0, gt=0, le=100, description="Most capital in one position, %")
     max_sector_pct: float = Field(default=25.0, gt=0, le=100, description="Most capital in one sector, %")
     min_rr: float = Field(default=2.0, ge=0.5, le=10, description="Least reward-to-risk at the target, before charges")
+    rr_floor: float = Field(default=1.0, ge=0.5, le=10, description="A nearer target than min_rr (down to this) is allowed only when the trade's win chance makes it pay after charges")
+    min_edge_r: float = Field(default=0.1, ge=0, le=2, description="Least expected gain after charges, in R, for a target nearer than min_rr")
     max_cost_share: float = Field(default=0.25, gt=0, le=1, description="Charges may take at most this share of the reward at the target")
     max_consecutive_losses: int = Field(default=3, ge=1, le=50, description="After this many losses in a row, no new trades today")
     max_drawdown_pct: float = Field(default=5.0, gt=0, le=50, description="Trading is suspended when equity falls this far below its peak, %")
@@ -54,6 +56,10 @@ class Book:
     last_loss_at: Dict[str, float]  # underlying -> epoch seconds of its last losing exit
     killed: bool = False
     suspended: Optional[str] = None
+    loss_from: Optional[float] = None  # set when the owner resumed after the daily loss limit: today's loss is counted again from here
+
+    def day_loss_base(self) -> float:
+        return self.day_start_equity if self.loss_from is None else self.loss_from
 
 
 @dataclass
@@ -78,6 +84,8 @@ class Candidate:
     correlations: Dict[str, float] = field(default_factory=dict)  # open position's underlying -> correlation of returns with this one
     restriction: Optional[str] = None  # a market event or a circuit breaker that blocks new trades here now
     direction: Optional[str] = None  # the signal's direction (an option is always bought: side = long, direction = short for a put)
+    win_prob: Optional[float] = None  # the chance of reaching the target before the stop (the trade plan: its record or the models)
+    win_source: Optional[str] = None
 
 
 def _hm(s: str) -> int:
@@ -97,16 +105,19 @@ def check(cfg: RiskConfig, book: Book, c: Candidate, minute_ist: int, now_ts: fl
     add("Trading suspended", book.suspended is None, book.suspended or "no")
     add("Trading hours", _hm(cfg.start_trading) <= minute_ist < _hm(cfg.no_new_after), f"new trades {cfg.start_trading}–{cfg.no_new_after}")
     add("Short selling", c.side == "long" or cfg.allow_short, "allowed" if cfg.allow_short else "switched off")
-    add("Trades today", book.trades_today < cfg.max_trades_per_day, f"{book.trades_today} of {cfg.max_trades_per_day}")
-    add("Open positions", len(book.open) < cfg.max_open_positions, f"{len(book.open)} of {cfg.max_open_positions}")
+    waiting = sum(1 for p in book.open if p.get("pending"))  # entries placed and not filled yet: each becomes a trade when it fills
+    add("Trades today", book.trades_today + waiting < cfg.max_trades_per_day,
+        f"{book.trades_today} of {cfg.max_trades_per_day}" + (f" (+{waiting} waiting to fill)" if waiting else ""))
+    n_open = sum(1 for p in book.open if not p.get("swing"))  # swing holdings have their own limit
+    add("Open positions", n_open < cfg.max_open_positions, f"{n_open} of {cfg.max_open_positions}")
     held = any(p["underlying"] == c.underlying for p in book.open)
     add("No averaging", not held, "already holding it" if held else "not held")
     last = book.last_loss_at.get(c.underlying)
     cool = last is not None and now_ts - last < cfg.revenge_cooldown_minutes * 60
     add("No revenge trade", not cool, f"lost on it {int((now_ts - last) // 60)} min ago (cool-down {cfg.revenge_cooldown_minutes} min)" if cool else "no recent loss on it")
-    day_pnl = book.equity - book.day_start_equity
+    day_pnl = book.equity - book.day_loss_base()
     limit = -cfg.max_daily_loss_pct / 100 * book.day_start_equity
-    add("Daily loss", day_pnl > limit, f"today {day_pnl:+,.0f} ₹ (limit {limit:,.0f})")
+    add("Daily loss", day_pnl > limit, f"today {day_pnl:+,.0f} ₹ (limit {limit:,.0f})" + (" since you resumed" if book.loss_from is not None else ""))
     dd = book.equity / book.peak_equity - 1 if book.peak_equity else 0
     add("Drawdown", dd > -cfg.max_drawdown_pct / 100, f"{dd:.2%} from the peak (limit -{cfg.max_drawdown_pct:g}%)")
     add("Losses in a row", book.consecutive_losses < cfg.max_consecutive_losses, f"{book.consecutive_losses} (limit {cfg.max_consecutive_losses})")
@@ -114,7 +125,19 @@ def check(cfg: RiskConfig, book: Book, c: Candidate, minute_ist: int, now_ts: fl
     stop_ok = c.risk_per_unit > 0 and sgn * (c.entry - c.stop) > 0
     add("Stop-loss set", stop_ok, f"stop {c.stop:,.2f} vs entry {c.entry:,.2f}")
     rr = c.reward_per_unit / c.risk_per_unit if c.risk_per_unit > 0 else 0
-    add("Reward to risk", rr >= cfg.min_rr * 0.98, f"1:{rr:.2f} (least 1:{cfg.min_rr:g})")
+    rr_ok, rr_text = rr >= cfg.min_rr * 0.98, f"1:{rr:.2f} (least 1:{cfg.min_rr:g})"
+    if not rr_ok and c.win_prob is not None and c.risk_per_unit > 0:
+        p = max(0.0, min(1.0, c.win_prob))
+        ev = p * rr - (1 - p) - c.charges_per_unit / c.risk_per_unit
+        if rr < cfg.rr_floor * 0.98:
+            rr_text += f"; never under 1:{cfg.rr_floor:g}"
+        elif ev >= cfg.min_edge_r:
+            rr_ok = True
+            rr_text = (f"1:{rr:.2f}, nearer than 1:{cfg.min_rr:g} because a {p:.0%} win chance" + (f" ({c.win_source})" if c.win_source else "")
+                       + f" gives {ev:+.2f}R expected after charges (least {cfg.min_edge_r:+.2f}R)")
+        else:
+            rr_text += f"; a {p:.0%} win chance gives only {ev:+.2f}R expected after charges (least {cfg.min_edge_r:+.2f}R)"
+    add("Reward to risk", rr_ok, rr_text)
     cost_share = c.charges_per_unit / c.reward_per_unit if c.reward_per_unit > 0 else 1
     add("Charges vs reward", cost_share <= cfg.max_cost_share, f"charges take {cost_share:.0%} of the reward (most {cfg.max_cost_share:.0%})")
     add("Spread", c.spread_bps is None or c.spread_bps <= cfg.max_spread_bps, "unknown" if c.spread_bps is None else f"{c.spread_bps:.1f} bps (most {cfg.max_spread_bps:g})")
@@ -164,7 +187,7 @@ def suspension(cfg: RiskConfig, book: Book) -> Optional[str]:
     """Whether new trades must stop now, and why (the engine records it and keeps monitoring open positions)."""
     if book.killed:
         return "kill switch"
-    if book.equity - book.day_start_equity <= -cfg.max_daily_loss_pct / 100 * book.day_start_equity:
+    if book.equity - book.day_loss_base() <= -cfg.max_daily_loss_pct / 100 * book.day_start_equity:
         return f"daily loss limit ({cfg.max_daily_loss_pct:g}%) reached: no new trades today"
     if book.peak_equity and book.equity / book.peak_equity - 1 <= -cfg.max_drawdown_pct / 100:
         return f"drawdown limit ({cfg.max_drawdown_pct:g}% below the peak) reached: trading suspended until you resume it"

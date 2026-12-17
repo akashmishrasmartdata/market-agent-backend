@@ -13,6 +13,10 @@ from typing import List, Optional, Tuple
 from .scanner import Quote
 
 TYPICAL_HALF_SPREAD_BPS = 3.0
+# A replay has no order book: its fills take the risk settings' slippage plus this half spread, the backtest's 3 bps a
+# side in all (backtest.BtConfig.slippage_bps: "includes half the spread"), so a replayed day and the backtest of it
+# price every fill alike (they were 2 bps at a level and 5 at the market before).
+REPLAY_HALF_SPREAD_BPS = 1.0
 
 
 @dataclass
@@ -42,14 +46,16 @@ def _walk(book: List[Tuple[float, float]], qty: int, lot: int) -> Tuple[int, flo
     return got, (cost / got if got else 0.0), used
 
 
-def fill(action: str, qty: int, q: Quote, slippage_bps: float, lot: int = 1, must_complete: bool = False) -> Optional[Fill]:
-    """Simulated market order. action = buy or sell. None when an entry finds too little in the book."""
+def fill(action: str, qty: int, q: Quote, slippage_bps: float, lot: int = 1, must_complete: bool = False,
+         half_spread_bps: float = TYPICAL_HALF_SPREAD_BPS) -> Optional[Fill]:
+    """Simulated market order. action = buy or sell. None when an entry finds too little in the book. half_spread_bps:
+    added when there is no order book (a replay passes 0: its slippage already holds the backtest's half spread)."""
     sgn = 1 if action == "buy" else -1
     slip = slippage_bps / 10000
     book = q.asks if action == "buy" else q.bids
     if not book:
-        px = q.ltp * (1 + sgn * (TYPICAL_HALF_SPREAD_BPS / 10000 + slip))
-        return Fill(qty, round(px, 4), 0, "no order book: the last price plus a typical half spread")
+        px = q.ltp * (1 + sgn * (half_spread_bps / 10000 + slip))
+        return Fill(qty, round(px, 4), 0, "no order book: the last price plus a typical half spread" if half_spread_bps else "no order book: the last price plus slippage")
     got, avg, used = _walk(book, qty, lot)
     if got >= qty:
         return Fill(qty, round(avg * (1 + sgn * slip), 4), used)

@@ -23,6 +23,8 @@ os.environ.update(
         "SEED_DEFAULT_AGENT": "on",
         "ML_FINANCE_TOKEN": "finance-test-token",
         "LLM_PROVIDER": "anthropic",
+        "SINGLE_STRATEGY": "off",  # the tests of the other strategies; tests/test_atps.py switches it on
+        "REQUIRE_VALIDATED_STRATEGY": "off",  # the validated-version gate: tests/test_discovery.py switches it on
     }
 )
 

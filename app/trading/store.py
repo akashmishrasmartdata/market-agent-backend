@@ -49,6 +49,12 @@ class Cache:
                 row.value = clean(value)
             await s.commit()
 
+    async def prefix(self, prefix: str) -> Dict[str, Any]:
+        """Every entry whose key starts with `prefix`."""
+        async with db.sessions()() as s:
+            rows = (await s.execute(select(db.TradingCache).where(db.TradingCache.key.like(prefix + "%")))).scalars().all()
+            return {r.key: r.value for r in rows}
+
     async def drop_prefix(self, prefix: str, keep: Iterable[str] = ()) -> int:
         async with db.sessions()() as s:
             res = await s.execute(delete(db.TradingCache).where(db.TradingCache.key.like(prefix + "%"), db.TradingCache.key.not_in(list(keep) or [""])))
@@ -56,8 +62,14 @@ class Cache:
             return res.rowcount or 0
 
 
+# Live entries, exits and risk stops also go to the server log, so the host's log keeps a copy if the database is lost.
+LOGGED_KINDS = ("entry", "exit", "risk", "manage")
+
+
 async def event(agent_id: str, mode: str, kind: str, message: str, symbol: Optional[str] = None, data: Optional[dict] = None, at: Optional[float] = None) -> None:
     when = datetime.fromtimestamp(at, timezone.utc) if at else db.now()
+    if mode == "live" and kind in LOGGED_KINDS:
+        logger.info("trade %s [%s] %s", kind, agent_id[:8], message)
     try:
         async with db.sessions()() as s:
             s.add(db.TradingEvent(agent_id=agent_id, mode=mode, kind=kind, symbol=symbol, message=message[:2000], data=clean(data) if data else None, at=when))
@@ -70,6 +82,8 @@ async def event(agent_id: str, mode: str, kind: str, message: str, symbol: Optio
 
 
 async def ensure_builtins() -> None:
+    """Adds the built-ins a database lacks, and brings a stored built-in's description up to the code's when its rules
+    are the code's (a description once left out conditions its rules have); rules someone changed stay as they are."""
     async with db.sessions()() as s:
         have = set((await s.execute(select(db.TradingStrategy.id))).scalars().all())
         for key, d in strategies.BUILTINS.items():
@@ -78,7 +92,25 @@ async def ensure_builtins() -> None:
                 row = db.TradingStrategy(id=key, name=sd.name, source="builtin", definition=sd.model_dump(mode="json"))
                 s.add(row)
                 await add_version(s, row, "the built-in rules")
+        for row in (await s.execute(select(db.TradingStrategy).where(db.TradingStrategy.source == "builtin"))).scalars().all():
+            if row.id in strategies.BUILTINS and row.id in have:
+                text = stale_description(row.id, row.definition)
+                if text is not None:
+                    row.definition = {**row.definition, "description": text}
         await s.commit()
+
+
+def stale_description(key: str, stored) -> Optional[str]:
+    """The code's description of built-in `key` when the stored definition has its rules but another description."""
+    code = strategies.builtin(key).model_dump(mode="json")
+    try:
+        mine = strategies.parse(dict(stored or {})).model_dump(mode="json")
+    except strategies.StrategyError:
+        return None
+    if mine.get("description") == code.get("description"):
+        return None
+    same = {k: v for k, v in mine.items() if k != "description"} == {k: v for k, v in code.items() if k != "description"}
+    return code.get("description") if same else None
 
 
 async def add_version(s, row: db.TradingStrategy, why: str) -> int:
@@ -154,6 +186,7 @@ async def samples(limit: int = 20000) -> List[dict]:
         d = dict(r.data)
         d.setdefault("source", r.source)
         d.setdefault("strategy", r.strategy_id)
+        d.setdefault("saved_at", db.aware(r.created_at).timestamp() if r.created_at else None)
         out.append(d)
     return out
 
@@ -169,7 +202,7 @@ async def add_samples(rows: List[dict], source: str, strategy_id: str, agent_id:
 
 def sample_of(t: dict, source: str) -> dict:
     """The learning sample of a backtest trade (the engine builds live ones from the trade row)."""
-    keep = ("symbol", "side", "regime", "snapshot", "r", "mfe_r", "mae_r", "entry_minute", "minutes", "path", "cost_r", "reason")
+    keep = ("symbol", "side", "regime", "snapshot", "r", "mfe_r", "mae_r", "entry_minute", "minutes", "path", "cost_r", "reason", "rr", "label_target_first")
     d = {k: t.get(k) for k in keep}
     d["exit_reason"] = t.get("reason")
     d["source"] = source

@@ -32,6 +32,9 @@ logger = logging.getLogger("trading.meta")
 MIN_TRADES = 60
 MAX_ROWS = 5000
 CHECK_EVERY = 10  # new closed trades between re-checks (also once a day after the close)
+HOLDOUT_SHARE = 0.2  # the newest trades the challenger does not learn from: it and the champion are judged on them
+MIN_HOLDOUT = 20
+MAX_SCORE = 500  # the ML server scores at most this many trades in one call (a bigger holdout was refused with 422)
 
 
 def features(t: dict) -> Dict[str, Optional[float]]:
@@ -75,7 +78,7 @@ class MetaModel:
 
     @staticmethod
     def _rows(samples: List[dict]):
-        rows, won, w = [], [], []
+        rows, won, w, at = [], [], [], []
         for t in samples[-MAX_ROWS:]:
             if t.get("r") is None:
                 continue
@@ -83,23 +86,38 @@ class MetaModel:
             rows.append(features(t))
             won.append(int(label) if label in (0, 1) else (1 if t["r"] > 0 else 0))
             w.append(learning.WEIGHT.get(t.get("source", "live"), 1.0))
-        return rows, won, w
+            at.append(float(t.get("saved_at") or 0.0))
+        return rows, won, w, at
 
     async def check(self, samples: List[dict]) -> dict:
         """Re-trains and re-validates on the record (after the close, and every CHECK_EVERY new trades)."""
         await self.load()
-        rows, won, w = self._rows(samples)
+        rows, won, w, at = self._rows(samples)
         live = sum(1 for t in samples if t.get("source") in ("live", "replay"))
         if len(rows) < MIN_TRADES or len(set(won)) < 2:
             self.status = {"state": "learning", "useful": False, "trades": len(rows), "live_trades": live,
                            "note": f"{len(rows)} trades so far; it starts learning at {MIN_TRADES}", "at": time.time()}
         else:
             try:
-                res = await self.ml.outcome(rows, won, w, [], True, True)
+                h = min(MAX_SCORE, max(MIN_HOLDOUT, int(len(rows) * HOLDOUT_SHARE))) if len(rows) >= MIN_TRADES + MIN_HOLDOUT else 0
+                if h and len(set(won[:-h])) < 2:
+                    h = 0
+                if h:
+                    # The challenger learns from all but the newest h trades; both it and the champion are scored on those.
+                    res = await self.ml.outcome(rows[:-h], won[:-h], w[:-h], rows[-h:], True, True)
+                    res["holdout"] = await self._holdout(res, rows[-h:], won[-h:], w[-h:], at[-h:], won[:-h], w[:-h])
+                else:
+                    res = await self.ml.outcome(rows, won, w, [], True, True)
                 res = self._champion(res, samples)
+                if h and res.get("decision", "").startswith("the new model took over"):
+                    # Validated without the newest trades; the model in use then learns from all of them.
+                    final = await self.ml.outcome(rows, won, w, [], False, True)
+                    if final.get("model_id"):
+                        res["model_id"] = final["model_id"]
+                        res["champion"] = {**res["champion"], "model_id": final["model_id"]}
                 self.status = {"state": "useful" if res.get("useful") else "no edge", "useful": bool(res.get("useful")), "trades": len(rows),
                                "model_id": res.get("model_id"), "champion": res.get("champion"), "previous": res.get("previous"),
-                               "decision": res.get("decision"), "live_check": res.get("live_check"),
+                               "decision": res.get("decision"), "live_check": res.get("live_check"), "holdout": res.get("holdout"),
                                "history": (self.status.get("history") or [])[-29:] + [
                                    {"at": time.time(), "trades": len(rows), "useful": bool(res.get("useful")),
                                     "models": [{k: m.get(k) for k in ("model", "auc", "brier", "base_brier", "useful")} for m in res.get("models", [])]}],
@@ -114,11 +132,50 @@ class MetaModel:
         await self.cache.put("meta:status", self.status)
         return self.status
 
+    async def _holdout(self, res: dict, rows: List[dict], won: List[int], w: List[float], at: List[float], train_won: List[int],
+                       train_w: List[float]) -> dict:
+        """Brier scores (weighted like the samples) on the newest trades, which the challenger did not learn from: the
+        challenger's and the base rate's (the older trades' win rate) on all of them; the champion's next to the
+        challenger's on those saved after the champion was trained (never seen by either)."""
+        y = np.array(won, float)
+        ww = np.array(w, float)
+        base_rate = float(np.average(np.array(train_won, float), weights=np.array(train_w, float)))
+
+        def brier(p, k=None) -> Optional[float]:
+            if p is None or len(p) != len(y):
+                return None
+            k = np.ones(len(y), bool) if k is None else k
+            return round(float(np.average((np.array(p, float)[k] - y[k]) ** 2, weights=ww[k])), 4) if k.any() else None
+
+        champ = self.status.get("champion") or {}
+        unseen = np.array(at, float) > float(champ.get("at") or 0)
+        champ_p, note = None, None
+        if champ.get("model_id") and unseen.sum() >= MIN_HOLDOUT // 2:
+            try:
+                champ_p = (await self.ml.outcome_score(champ["model_id"], rows)).get("probs")
+            except MlServerError as exc:
+                note = "the champion is no longer kept on the ML server" if exc.status == 404 else f"the champion could not be scored: {exc}"
+        elif champ.get("model_id"):
+            note = f"only {int(unseen.sum())} of the newest trades came after the champion: too few to compare on"
+        base_p = np.full(len(y), base_rate)
+        out = {"trades": len(y), "challenger_brier": brier(res.get("probs")), "base_brier": brier(base_p),
+               "champion_rows": int(unseen.sum()) if champ_p is not None else 0,
+               "champion_brier": brier(champ_p, unseen), "challenger_brier_same_rows": brier(res.get("probs"), unseen) if champ_p is not None else None,
+               "base_brier_same_rows": brier(base_p, unseen) if champ_p is not None else None, "note": note}
+        out["challenger_beats_base"] = out["challenger_brier"] is not None and out["challenger_brier"] < out["base_brier"]
+        out["champion_beats_base"] = None if out["champion_brier"] is None else out["champion_brier"] < out["base_brier_same_rows"]
+        return out
+
     def _champion(self, res: dict, samples: List[dict]) -> dict:
         """Champion / challenger: the newly trained model (the challenger) replaces the one in use (the champion) only
-        when it is useful out of sample and not clearly weaker than the champion was; and the model in use is rolled
-        back (no longer used) when its own live predictions turn out worse than simply using the base rate."""
+        when it is useful out of sample (its walk-forward check, and the newest trades it did not learn from, where it
+        must beat the base rate) and not weaker than the champion on those same newest trades (with no such score: not
+        clearly weaker than the champion's AUC was); and the model in use is rolled back (no longer used) when its own
+        live predictions turn out worse than simply using the base rate."""
         champ = self.status.get("champion")
+        hold = res.get("holdout") or None
+        if hold is not None and not hold.get("challenger_beats_base"):
+            res = {**res, "useful": False}
         good = [m for m in res.get("models") or [] if m.get("useful") and m.get("auc") is not None]
         auc = max((m["auc"] for m in good), default=None)
         live = [(float(t["meta_p"]), int(t.get("label_target_first") if t.get("label_target_first") in (0, 1) else (t.get("r") or 0) > 0))
@@ -134,17 +191,32 @@ class MetaModel:
             live_check = {"trades": len(live), "brier": round(brier, 4), "base_brier": round(base, 4), "worse_than_base": degraded}
         out = dict(res)
         out["live_check"] = live_check
-        if not res.get("useful"):
+        same_rows = hold is not None and hold.get("champion_brier") is not None and champ and champ.get("model_id")
+        if not res.get("useful") and same_rows and hold.get("champion_beats_base"):
+            out["useful"], out["model_id"] = True, champ["model_id"]
+            out["champion"], out["previous"] = champ, self.status.get("previous")
+            out["decision"] = (f"kept the champion: on the {hold['champion_rows']} trades since it was trained it still beats the base rate (Brier "
+                               f"{hold['champion_brier']:.3f} vs {hold['base_brier_same_rows']:.3f}) and the new model does not ({hold['challenger_brier']})")
+        elif not res.get("useful"):
             out["decision"] = "no model beats the base rate out of sample: none is used"
             out["champion"], out["previous"] = None, champ
-        elif champ and champ.get("auc") is not None and auc is not None and auc < champ["auc"] - 0.02 and champ.get("model_id"):
+        elif same_rows and hold["challenger_brier_same_rows"] > hold["champion_brier"]:
+            out["model_id"] = champ["model_id"]
+            out["champion"], out["previous"] = champ, self.status.get("previous")
+            out["decision"] = (f"kept the champion: on the {hold['champion_rows']} trades since it was trained its Brier {hold['champion_brier']:.3f} beat the new "
+                               f"model's {hold['challenger_brier_same_rows']:.3f}")
+        elif not same_rows and champ and champ.get("auc") is not None and auc is not None and auc < champ["auc"] - 0.02 and champ.get("model_id"):
             out["model_id"] = champ["model_id"]
             out["champion"], out["previous"] = champ, (self.status.get("previous"))
             out["decision"] = f"kept the champion (AUC {champ['auc']:.3f}): the new model was weaker out of sample (AUC {auc:.3f})"
         else:
             out["champion"] = {"model_id": res.get("model_id"), "auc": auc, "at": time.time(), "trades": len(samples)}
             out["previous"] = champ
-            out["decision"] = "the new model took over" + (f" (AUC {auc:.3f} vs {champ['auc']:.3f})" if champ and champ.get("auc") is not None and auc is not None else "")
+            out["decision"] = "the new model took over" + (
+                f" (on the {hold['champion_rows']} trades since the champion was trained: Brier {hold['challenger_brier_same_rows']:.3f} vs its "
+                f"{hold['champion_brier']:.3f}, base {hold['base_brier_same_rows']:.3f})"
+                if same_rows else f" (on the newest {hold['trades']} trades: Brier {hold['challenger_brier']:.3f} vs base {hold['base_brier']:.3f})" if hold
+                else f" (AUC {auc:.3f} vs {champ['auc']:.3f})" if champ and champ.get("auc") is not None and auc is not None else "")
         if degraded and out.get("useful"):
             out["useful"] = False
             out["decision"] = (f"rolled back: on the last {live_check['trades']} live trades its predictions (Brier {live_check['brier']:.3f}) were worse "

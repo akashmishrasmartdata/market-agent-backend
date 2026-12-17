@@ -127,6 +127,11 @@ def explain_exit(t) -> str:
     track = t.track or {}
     if t.status != "closed":
         return f"Still open: the stop is at {_px(t.cur_stop)} and the target at {_px(t.target)} on {who}."
+    if reason.startswith("early exit"):
+        last = next((x for x in reversed(track.get("manage") or []) if x.get("do") == "exit"), None)
+        why = (last or {}).get("why") or reason[len("early exit: "):]
+        return (f"The trade was checked against its plan every minute and closed early, before the stop at {_px(t.cur_stop)}: {why}. "
+                f"Waiting for the stop would have risked the full {_rs(t.risk_rupees, 0)}.")
     if reason == "stop":
         how = f" ({rules['stop']})" if rules.get("stop") else ""
         return (
@@ -147,7 +152,11 @@ def explain_exit(t) -> str:
             f"{_px(t.stop)} to {_px(t.cur_stop)}. {_first_up(who)} then came back to the moved stop and the trade was closed."
         )
     if reason == "target":
-        how = f" ({rules['target']})" if rules.get("target") else ""
+        ext = int((track.get("plan") or {}).get("ext") or 0)
+        if ext:
+            return (f"{_first_up(who)} reached its first target and the trend was still strong, so the target was moved further "
+                    f"{ext} time{'s' if ext > 1 else ''} (the stop locking profit each time); it then reached the final target at {_px(t.target)}.")
+        how = f" ({rules['target']})" if rules.get("target") and not d.get("plan") else f" (1:{d['rr']:g}, chosen by the trade plan)" if d.get("plan") and isinstance(d.get("rr"), (int, float)) else ""
         return f"{_first_up(who)} reached the target at {_px(t.target)}{how}, so the profit was taken."
     if reason == "target (gap)":
         return f"{_first_up(who)} jumped past the target at {_px(t.target)}, so the trade was closed at {_px(t.exit_price)}, a little better than the target."
@@ -155,9 +164,12 @@ def explain_exit(t) -> str:
         rule = rules.get("exit_long_when" if t.side == "long" else "exit_short_when")
         return f"The strategy's own exit rule fired{': ' + rule if rule else ''}. The trade was closed before the stop or the target was reached."
     if reason == "time":
-        hold = d.get("max_hold")
-        within = f" within the strategy's longest holding time ({hold:g} minutes)" if isinstance(hold, (int, float)) else " in the time the strategy allows"
+        hold = (track.get("plan") or {}).get("hold") or d.get("max_hold")
+        within = f" within the planned holding time ({hold:g} minutes)" if isinstance(hold, (int, float)) else " in the time the strategy allows"
         return f"Neither the stop nor the target was reached{within}, so the trade was closed at the market price."
+    if "backend was down" in reason:
+        return ("The backend was not running at the 15:20 square-off, so the trade was closed at the square-off's price from Upstox's "
+                "1-minute bars of that day (a stop or target the bars show before it would have come first).")
     if reason.startswith("square-off"):
         return "Intraday trades are all closed before the market closes (the 15:20 square-off), and this one was still open then."
     if reason == "kill switch":
@@ -243,6 +255,16 @@ def explain_entry(t) -> List[str]:
     if isinstance(d.get("rr"), (int, float)):
         size += f" (reward to risk 1:{d['rr']:.2f})"
     out.append(size + ".")
+    st = d.get("stock_trend") or {}
+    if st.get("own"):
+        out.append(f"The market was moving the other way, but {t.underlying or t.symbol} was in its own {st['own']} trend"
+                   + (f" ({abs(st['rs']):.1f}% {'weaker' if t.side == 'short' else 'stronger'} than the Nifty)" if isinstance(st.get("rs"), (int, float)) else "")
+                   + ", so it was traded on that at smaller size.")
+    pl = d.get("plan") or {}
+    if pl.get("target_r"):
+        why = "; ".join(pl.get("reasons") or []) or "nothing stood out either way"
+        out.append(f"The trade plan set a 1:{pl['target_r']:g} target and up to {pl.get('hold')} minutes (setup grade {pl.get('grade')}: {why})."
+                   + (f" Win chance at that target: {pl['p_win']:.0%} from {pl['p_source']}." if isinstance(pl.get("p_win"), (int, float)) else ""))
     checks = d.get("checks") or []
     if checks:
         failed = [c for c in checks if not c.get("ok")]
@@ -292,8 +314,48 @@ def money(t) -> dict:
     }
 
 
+def plan_story(t) -> Optional[dict]:
+    """The trade plan set at entry and every change made to it while the trade was open."""
+    d, track = t.decision or {}, t.track or {}
+    p, now = d.get("plan") or {}, track.get("plan") or {}
+    changes = []
+    for x in track.get("manage") or []:
+        try:
+            at = datetime.fromtimestamp(float(x.get("at")), timezone.utc).isoformat()
+        except (TypeError, ValueError, OSError):
+            at = None
+        changes.append({"at": at, "do": x.get("do"), "why": x.get("why"), "r": x.get("r"), "stop": x.get("stop"), "target": x.get("target"), "hold": x.get("hold")})
+    if not p and not changes:
+        return None
+    keys = ("target_r", "base_r", "hold", "base_hold", "grade", "score", "reasons", "notes", "p_win", "p_source", "ev_r", "reach_r")
+    return {**{k: p.get(k) for k in keys}, "final": {"target_r": now.get("target_r"), "hold": now.get("hold"), "extended": now.get("ext"), "hold_extended": now.get("hold_ext"),
+            "cut": now.get("cut")}, "changes": changes, "stock_trend": d.get("stock_trend")}
+
+
+def data_gap_story(t) -> Optional[str]:
+    """What a data gap (no price while it was open, app/trading/gaps.py) did to the trade, if one came."""
+    track = t.track or {}
+    spans = track.get("gaps") or []
+    if not spans and not track.get("price_pending") and not track.get("repriced"):
+        return None
+    mins = sum(float(g.get("minutes") or 0) for g in spans)
+    parts = []
+    if spans:
+        when = ", ".join(f"{_clock(g.get('from'))}–{_clock(g.get('to'))}" for g in spans[:3])
+        parts.append(f"No price could be read for {mins:g} minutes while it was open ({when}): its plan, trailing stop and exit rules did not "
+                     "run then, so its result is kept apart from the clean trades in the paper-run results.")
+    if track.get("price_pending"):
+        parts.append(f"Its exit price is pending: booked for now at {_px(t.exit_price)}, the last price seen, and priced again from Upstox's "
+                     "1-minute bars when they can be read. It does not teach the learning until then.")
+    elif track.get("repriced"):
+        rp = track["repriced"]
+        parts.append(f"Its exit was priced from Upstox's 1-minute bars after the gap: {_px(rp.get('price'))} ({rp.get('reason')}) instead of "
+                     f"{_px(rp.get('provisional'))}, the last price seen.")
+    return " ".join(parts)
+
+
 def story(t) -> dict:
-    return {"taken": explain_entry(t), "exit": explain_exit(t), "result": explain_result(t)}
+    return {"taken": explain_entry(t), "exit": explain_exit(t), "result": explain_result(t), "plan": plan_story(t), "data_gap": data_gap_story(t)}
 
 
 def window(t, pad_minutes: int = 5) -> tuple:

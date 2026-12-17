@@ -181,6 +181,8 @@ def test_a_signal_trades_once():
         tg = {"kind": "stock", "symbol": "AAA", "underlying": "AAA", "sector": STOCK.industry, "row": None, "member": STOCK}
         from app.trading.views import ist_minute
         res = await tr2.decide(row, sd, STOCK.key, tg, f, "long", None, d0["signal_bar"], now=d0["at"], minute=ist_minute(d0["at"]))
+        if isinstance(res, dict):  # checked; with best-signal selection on it is placed by the selection step
+            res = await tr2._execute(res, d0["at"], recheck=True)
         return first, await _trades(), res, f_t, tr2
 
     first, after, res, f_t, tr2 = run(go())

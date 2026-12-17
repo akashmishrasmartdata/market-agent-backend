@@ -87,6 +87,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await db.init_db()
+        if db.storage_warning():
+            logger.error(db.storage_warning())
         await validation.mark_interrupted()
         if config.SEED_DEFAULT_AGENT:
             await seed_default_agent()
@@ -107,6 +109,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             services.events.start()  # Yahoo, Upstox expiries and holidays: now and every morning
         if run_scheduler and config.TRADING_ENABLED:
             await trading.start_all()  # agents that were running before a restart, with their open positions
+            trading.start_pipelines()  # each model's retraining pipeline, after the close (app/trading/pipelines.py)
+            trading.start_watch()  # each session's health, alerts and the paper runs' replay checks (app/trading/paperrun.py)
         awake = KeepAwake(config.KEEP_AWAKE_URL, config.KEEP_AWAKE_MINUTES * 60) if run_scheduler and config.KEEP_AWAKE and config.KEEP_AWAKE_URL else None
         if awake:
             awake.start()  # a free Render service would otherwise sleep after 15 quiet minutes
@@ -172,6 +176,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             "version": config.VERSION,
             "database": database,
             "database_kind": "mongodb" if db.is_mongo() else db.engine().dialect.name,
+            "database_warning": db.storage_warning(),
             "ml_server": ml,
             "llm": llm,
             "market_data": services.market.describe() if hasattr(services.market, "describe") else {"provider": "unknown"},
@@ -180,8 +185,10 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             "alerts": app.state.alerts.describe() if app.state.alerts else {"running": False},
             "channels": {k: v["ready"] for k, v in notifier.describe().items()},
             "trading_agents": {"running": len(app.state.trading.live), "live_problem": app.state.trading.live_problem()},
-            "paper_trading_only": True,
+            "paper_trading_only": not app.state.trading.real_order_traders(),  # false once any running trader sends real orders
+            "real_orders_enabled": config.LIVE_TRADING_ENABLED,  # false = a paper-only server: no trader can ever send a real order
             "keep_awake": app.state.keep_awake.describe() if app.state.keep_awake else {"on": False},
+            "paper_run_watch": app.state.trading.runs.describe(),
         }
 
     app.include_router(agents_routes.router)

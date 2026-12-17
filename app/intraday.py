@@ -89,10 +89,18 @@ def stand_in_dates(n: int, start: date = date(2001, 1, 1)) -> List[str]:
     return out
 
 
+def bar_minutes(interval: str) -> int:
+    """Minutes in a bar of any size the strategies use (1m ... 30m, 1h, 1d = a session), not only the research ones."""
+    if interval in BAR_MINUTES:
+        return BAR_MINUTES[interval]
+    n, unit = int(interval[:-1]), interval[-1]
+    return n * 60 if unit == "h" else n * 375 if unit == "d" else n
+
+
 def finished(bars: List[list], interval: str, now: Optional[float] = None) -> List[list]:
     """Without the newest bar while it is still forming."""
     now = now or time.time()
-    if bars and bars[-1][0] + BAR_MINUTES[interval] * 60 > now:
+    if bars and bars[-1][0] + bar_minutes(interval) * 60 > now:
         return bars[:-1]
     return bars
 

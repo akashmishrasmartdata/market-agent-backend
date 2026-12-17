@@ -106,7 +106,7 @@ async def status(mgr) -> dict:
            "ok", [f"{n_orders} orders in 24 h ({n_failed} failed or rejected)", f"real orders: {'possible' if config.LIVE_TRADING_ENABLED and config.UPSTOX_TRADING_TOKEN else 'off'}"], "/control?tab=safety"),
         _e("monitoring", "Position monitoring", "Every few seconds: stop, target, trailing stop, scale-out, exit rule, holding limit, 15:20 square-off; swing positions each minute",
            "ok" if tr else "off", [f"{positions} intraday positions, {pending} resting orders, {swing_pos} swing positions"], "/autotrader"),
-        _e("learning", "Self-learning", "Each closed trade is reviewed and filed; the learner, the strategy allocation (bandit), the trade-outcome model (champion / challenger with rollback) and proposals learn from them",
+        _e("learning", "Self-learning", "Each closed trade is reviewed and filed; the learner, the strategy allocation (bandit), the trade-outcome model (champion / challenger with rollback) and proposals learn from them; the optimizer tries a small menu of rule changes each evening, chosen on older sessions and checked on the newest, and undoes one its live trades do worse with",
            "ok" if n_samples else "warn", [f"{n_samples} samples (" + ", ".join(f"{k} {v}" for k, v in sorted(by_source.items())) + ")",
                                          f"outcome model: {meta.get('state')}" + (f", champion AUC {meta['champion']['auc']:.3f}" if (meta.get("champion") or {}).get("auc") is not None else "")], "/learning"),
         _e("backtesting", "Backtesting", "Past bars with real charges and slippage: Sharpe, Sortino, drawdown, walk-forward, stress tests, a look-ahead check",

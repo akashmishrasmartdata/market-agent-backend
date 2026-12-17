@@ -17,16 +17,22 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, desc, func, select
 
-from .. import db
+from .. import config, db
 from ..llm import LlmError
 from ..llm.pricing import cost_usd
 from ..security import require_api_key
-from ..trading import allocation, engines as engines_mod, history, lab, learning, portfolio as portfolio_mod, store
+from ..trading import allocation, atps, compare, engines as engines_mod, history, lab, learning, portfolio as portfolio_mod, store
 from ..trading import strategy as strategies
 from ..trading.engine import TraderConfig
 from ..trading.governance import Breakers, Governance, Limits
 from ..trading.indicators import catalog
 from ..trading.manager import ReplayParams, TradingError, TradingManager
+from ..trading.paperrun import RunError, RunSettings
+from ..trading.pipelines import PipelineError
+from ..trading.optimize import OptimizeError
+from ..trading import discovery
+from ..trading.discovery import DiscoveryError
+from ..trading.versus import VersusError
 
 router = APIRouter(prefix="/v1/trading", dependencies=[Depends(require_api_key)], tags=["trading"])
 
@@ -37,6 +43,12 @@ def _mgr(request: Request) -> TradingManager:
 
 def _market(request: Request):
     return request.app.state.runtime.s.market
+
+
+def _plan(request: Request) -> Optional[dict]:
+    """The running agent's trade plan settings, for backtests (none running: the defaults)."""
+    tr = next(iter(getattr(_mgr(request), "live", {}).values()), None)
+    return lab.plan_of(tr.cfg) if tr is not None else None
 
 
 def _fail(exc: Exception, status: int = 400):
@@ -68,7 +80,14 @@ def agent_out(a: db.TradingAgent, snap: Optional[dict] = None) -> dict:
     except Exception:  # noqa: BLE001 - settings saved by an older build that no longer validate are shown as stored
         settings = a.settings
     return {"id": a.id, "name": a.name, "status": a.status, "settings": settings, "created_at": _iso(a.created_at), "updated_at": _iso(a.updated_at),
-            "running": snap is not None, "live": snap, "state": {k: st.get(k) for k in ("day", "suspended", "outlook", "llm", "killed", "day_start_equity", "peak_equity")}}
+            "running": snap is not None, "live": snap, "state": {k: st.get(k) for k in ("day", "suspended", "outlook", "llm", "killed", "day_start_equity", "peak_equity")},
+            "real_orders_enabled": config.LIVE_TRADING_ENABLED, "single_strategy": config.SINGLE_STRATEGY}
+
+
+def _paper_only(cfg: Optional[TraderConfig]) -> None:
+    """A paper-only server (LIVE_TRADING_ENABLED off) never saves a trader set to the real broker."""
+    if cfg is not None and cfg.execution.broker != "paper" and not config.LIVE_TRADING_ENABLED:
+        raise HTTPException(400, "Choose Paper as the broker. " + config.PAPER_ONLY_TEXT)
 
 
 @router.get("/agents")
@@ -89,6 +108,7 @@ async def agents(request: Request) -> dict:
 
 @router.post("/agents", status_code=201)
 async def create_agent(body: AgentIn) -> dict:
+    _paper_only(body.settings)
     await store.ensure_builtins()
     async with db.sessions()() as s:
         a = db.TradingAgent(name=body.name.strip(), settings=body.settings.model_dump(mode="json"), state={})
@@ -115,6 +135,7 @@ async def agent(agent_id: str, request: Request) -> dict:
 
 @router.put("/agents/{agent_id}")
 async def update_agent(agent_id: str, body: AgentUpdate, request: Request) -> dict:
+    _paper_only(body.settings)
     async with db.sessions()() as s:
         a = await s.get(db.TradingAgent, agent_id)
         if a is None:
@@ -153,6 +174,9 @@ def trade_out(t: db.TradingTrade, full: bool = False) -> dict:
         "gross": t.gross, "charges": t.charges, "net": t.net, "r": t.r, "risk_rupees": t.risk_rupees, "margin": t.margin,
         "mfe_r": (t.track or {}).get("mfe_r"), "mae_r": (t.track or {}).get("mae_r"),
         "outcome": (t.review or {}).get("outcome"), "quality": (t.review or {}).get("quality"),
+        # A data gap (app/trading/gaps.py): minutes held without a price, and an exit price still waiting for the bars.
+        "gap_minutes": sum(float(g.get("minutes") or 0) for g in (t.track or {}).get("gaps") or []) or None,
+        "price_pending": bool((t.track or {}).get("price_pending")), "repriced": bool((t.track or {}).get("repriced")),
     }
     if full:
         d.update({"decision": t.decision, "review": t.review, "path": (t.track or {}).get("path")})
@@ -298,6 +322,205 @@ async def replays(agent_id: str, request: Request) -> dict:
     return {"runs": await _mgr(request).replay_runs(agent_id)}
 
 
+@router.get("/agents/{agent_id}/replays/{run_id}/vs-live")
+async def replay_vs_live(agent_id: str, run_id: str, request: Request) -> dict:
+    """A replayed day against the agent's live paper trades of that day, trade by trade."""
+    run = next((r for r in await _mgr(request).replay_runs(agent_id) if r.get("id") == run_id), None)
+    if run is None:
+        raise HTTPException(404, "That replay does not exist (cleared?).")
+    if run.get("status") != "done":
+        raise HTTPException(409, "That replay has not finished yet: compare it with live once it is done.")
+    return await compare.replay_vs_live(agent_id, run)
+
+
+# --- extended paper runs (app/trading/paperrun.py) -------------------------------------------------------------------------
+
+
+@router.get("/agents/{agent_id}/run")
+async def paper_run(agent_id: str, request: Request) -> dict:
+    """The trader's paper run and its scorecard so far: sessions (watched %, gaps, trades, result, replay check), the
+    results after charges with their 90% range, drawdown, per strategy and market regime, the verdict; and earlier runs."""
+    try:
+        await _mgr(request)._agent(agent_id)
+    except TradingError as exc:
+        _fail(exc)
+    return await _mgr(request).runs.scorecard(agent_id)
+
+
+@router.post("/agents/{agent_id}/run", status_code=201)
+async def start_paper_run(agent_id: str, body: RunSettings, request: Request) -> dict:
+    """Starts a paper run: its length, the trades it needs and its pass marks are fixed now, before any result."""
+    try:
+        run = await _mgr(request).runs.start_run(agent_id, body)
+    except (RunError, TradingError) as exc:
+        _fail(exc)
+    return await _mgr(request).runs.scorecard(run["agent_id"])
+
+
+@router.post("/agents/{agent_id}/run/end")
+async def end_paper_run(agent_id: str, request: Request) -> dict:
+    try:
+        await _mgr(request).runs.end_run(agent_id)
+    except RunError as exc:
+        _fail(exc)
+    return await _mgr(request).runs.scorecard(agent_id)
+
+
+@router.get("/agents/{agent_id}/health")
+async def session_health(agent_id: str, request: Request, day: Optional[date] = None) -> dict:
+    """A session's health minute by minute (o watched with prices, d no quotes, s the trader stuck, - not watched)."""
+    from ..trading.views import IST
+
+    d = day or datetime.now(IST).date()
+    return {"health": await _mgr(request).runs.health_of(agent_id, d)}
+
+
+# --- AI-enhanced vs traditional (app/trading/versus.py) ------------------------------------------------------------------
+
+
+class VersusIn(BaseModel):
+    strategies: List[str] = Field(default_factory=list, max_length=40, description="Empty: the running agent's strategies (none running: the built-ins)")
+    symbols: List[str] = Field(default_factory=list, max_length=60, description="Empty: the backtests' default stocks")
+    days: Optional[int] = Field(default=None, ge=10, le=400, description="Calendar days of bars (default 120)")
+    trade_outcome: bool = Field(default=True, description="Also walk the trade-outcome model (on the ML server)")
+
+
+@router.get("/versus")
+async def versus_view(request: Request) -> dict:
+    """The last comparison of the AI layers against the traditional rules (arms, each layer's verdict, per strategy), the one
+    running, earlier ones, and the live record: the signals each check refused, followed to their outcome."""
+    return await _mgr(request).versus.view()
+
+
+@router.post("/versus", status_code=202)
+async def versus_start(body: VersusIn, request: Request) -> dict:
+    m = _mgr(request)
+    tr = next(iter(getattr(m, "live", {}).values()), None)
+    try:
+        return await m.versus.start(body.strategies or None, body.symbols or None, body.days, body.trade_outcome, _plan(request),
+                                    default_ids=list(tr.cfg.strategies) if tr is not None else None)
+    except VersusError as exc:
+        _fail(exc)
+
+
+# --- continuous optimisation (app/trading/optimize.py) -------------------------------------------------------------------
+
+
+class OptimizerSettingsIn(BaseModel):
+    auto_apply: Optional[bool] = Field(default=None, description="Apply a change that passes as the strategy's next version (paper-only server, no paper run using it)")
+    every_days: Optional[int] = Field(default=None, ge=1, le=60, description="Days between two runs of one strategy")
+    days: Optional[int] = Field(default=None, ge=45, le=400, description="Calendar days of bars a run uses")
+
+
+@router.get("/optimizer")
+async def optimizer_view(request: Request) -> dict:
+    """The optimizer's settings, the run going on, and per strategy its last runs and the changes it applied (followed live)."""
+    return await _mgr(request).optimizer.view()
+
+
+@router.put("/optimizer/settings")
+async def optimizer_settings(body: OptimizerSettingsIn, request: Request) -> dict:
+    return await _mgr(request).optimizer.set_settings(**body.model_dump())
+
+
+@router.post("/optimizer/{sid}/run", status_code=202)
+async def optimizer_run(sid: str, request: Request) -> dict:
+    try:
+        return await _mgr(request).optimizer.start(sid, "manual")
+    except OptimizeError as exc:
+        _fail(exc)
+
+
+@router.post("/optimizer/{sid}/apply")
+async def optimizer_apply(sid: str, request: Request) -> dict:
+    """Applies the last run's passed change (proposed because auto-apply was off or a paper run used the strategy)."""
+    try:
+        return await _mgr(request).optimizer.apply(sid)
+    except OptimizeError as exc:
+        _fail(exc)
+
+
+@router.post("/optimizer/{sid}/undo")
+async def optimizer_undo(sid: str, request: Request) -> dict:
+    """The rules before the optimizer's last applied change, restored as the strategy's next version."""
+    try:
+        return await _mgr(request).optimizer.undo(sid)
+    except OptimizeError as exc:
+        _fail(exc)
+
+
+# --- strategy research: ATPS v1.1 (app/trading/discovery.py) -----------------------------------------------------------------
+
+
+class ResearchRunIn(BaseModel):
+    kind: Literal["stocks", "index"] = "stocks"
+    trials: int = Field(default=discovery.TRIALS, ge=20, le=600, description="Parameter sets the search tries on the training sessions")
+    days: Optional[int] = Field(default=None, ge=30, le=400, description="Calendar days of bars to test (after the indicators' warm-up)")
+
+
+class DecisionIn(BaseModel):
+    by: Optional[str] = Field(default=None, max_length=80, description="Who decided (kept in the audit history)")
+    note: str = Field(default="", max_length=500)
+
+
+@router.get("/research")
+async def research_view(request: Request) -> dict:
+    """The strategy research page: each ATPS version's state (validated or not), the candidates' stages, the runs, the
+    audit history and whether autonomous trading is on."""
+    return await _mgr(request).discovery.state()
+
+
+@router.get("/research/runs/{rid}")
+async def research_report(rid: str, request: Request) -> dict:
+    rep = await _mgr(request).discovery.report(rid)
+    if rep is None:
+        raise HTTPException(404, "That research run does not exist.")
+    return rep
+
+
+@router.post("/research/run", status_code=202)
+async def research_run(body: ResearchRunIn, request: Request) -> dict:
+    """Starts a research run on the server (its bars from Upstox; after the close)."""
+    try:
+        return await _mgr(request).discovery.start(body.kind, body.trials, body.days)
+    except DiscoveryError as exc:
+        _fail(exc)
+
+
+@router.post("/research/{sid}/approve")
+async def research_approve(sid: str, body: DecisionIn, request: Request) -> dict:
+    """The owner's approval: the candidate that passed every gate and the shadow paper test becomes the strategy's next version."""
+    try:
+        return await _mgr(request).discovery.approve(sid, body.by, body.note)
+    except DiscoveryError as exc:
+        _fail(exc)
+
+
+@router.post("/research/{sid}/reject")
+async def research_reject(sid: str, body: DecisionIn, request: Request) -> dict:
+    try:
+        return await _mgr(request).discovery.reject(sid, body.by, body.note)
+    except DiscoveryError as exc:
+        _fail(exc)
+
+
+@router.post("/research/{sid}/rollback")
+async def research_rollback(sid: str, body: DecisionIn, request: Request) -> dict:
+    """The rules before the approved version come back (as the next version); autonomous trading stops until a version is approved again."""
+    try:
+        return await _mgr(request).discovery.rollback(sid, body.by, body.note)
+    except DiscoveryError as exc:
+        _fail(exc)
+
+
+@router.get("/live-vs-backtest")
+async def live_vs_backtest() -> dict:
+    """Each strategy's paper (and replayed) trades of its current rules against the backtest of those rules."""
+    rows = await store.load_strategies()
+    sts = [{"id": r.id, "name": r.name, "version": r.version, "backtest": r.backtest} for r in rows.values()]
+    return {"strategies": compare.live_vs_backtest(sts, await store.samples()), "min_trades": compare.MIN_TRADES}
+
+
 # --- indicators and strategies -----------------------------------------------------------------------------------------------
 
 
@@ -329,7 +552,21 @@ async def list_strategies() -> dict:
     live = await _live_stats()
     order = list(strategies.BUILTINS)
     items = sorted(rows.values(), key=lambda r: (r.source == "builtin", order.index(r.id) if r.id in order else 0, r.created_at or datetime.min))
-    return {"strategies": [store.strategy_out(r, live.get(r.id)) for r in items]}
+    return {"strategies": [store.strategy_out(r, live.get(r.id)) for r in items],
+            # On a single-strategy server only these trade; the others stay for research (backtests, the lab).
+            "single_strategy": config.SINGLE_STRATEGY, "trades_with": list(atps.IDS) if config.SINGLE_STRATEGY else None}
+
+
+@router.get("/atps")
+async def atps_info() -> dict:
+    """The single strategy (AI Adaptive Trend Pullback Strategy): the owner's configuration, its timeframes, the quality
+    score's parts and bands, what every trader is held to, and its two built-ins as they are now."""
+    await store.ensure_builtins()
+    rows = await store.load_strategies(list(atps.IDS))
+    live = await _live_stats()
+    out = atps.summary(config.SINGLE_STRATEGY)
+    out["strategies"] = [store.strategy_out(rows[k], live.get(k)) for k in atps.IDS if k in rows]
+    return out
 
 
 class StrategyIn(BaseModel):
@@ -372,13 +609,19 @@ async def get_strategy(sid: str) -> dict:
 
 @router.put("/strategies/{sid}")
 async def update_strategy(sid: str, body: StrategyIn) -> dict:
+    if why := discovery.locked(sid):
+        raise HTTPException(409, why)
     sd = _parse(body.definition)
     async with db.sessions()() as s:
         row = await s.get(db.TradingStrategy, sid)
         if row is None:
             raise HTTPException(404, "That strategy does not exist (deleted?).")
         new = sd.model_dump(mode="json")
-        if new != row.definition:
+        try:  # compared field by field as saved now: a rule stored with fewer fields (an older proposal) is not "changed"
+            same = new == strategies.parse(row.definition).model_dump(mode="json")
+        except strategies.StrategyError:
+            same = False
+        if not same:
             row.definition, row.name, row.backtest = new, sd.name, None  # changed rules need a new backtest
             await store.add_version(s, row, body.why or "edited")
         await s.commit()
@@ -421,6 +664,11 @@ async def delete_strategy(sid: str) -> Response:
     if sid in strategies.BUILTINS:
         raise HTTPException(400, "A built-in strategy cannot be deleted; pause it instead.")
     async with db.sessions()() as s:
+        held = (await s.execute(select(func.count()).select_from(db.TradingTrade).where(
+            db.TradingTrade.strategy_id == sid, db.TradingTrade.status == "open", db.TradingTrade.mode == "live"))).scalar_one()
+        if held:
+            raise HTTPException(409, f"This strategy still has {held} open position{'s' if held != 1 else ''}. Pause it now and delete it once "
+                                     f"{'they are' if held != 1 else 'it is'} closed, so its exit rule keeps managing {'them' if held != 1 else 'it'}.")
         await s.execute(delete(db.TradingStrategy).where(db.TradingStrategy.id == sid))
         await s.execute(delete(db.TradingStrategyVersion).where(db.TradingStrategyVersion.strategy_id == sid))
         await s.commit()
@@ -443,11 +691,18 @@ async def backtest_strategy(sid: str, body: BacktestIn, request: Request) -> dic
             raise HTTPException(404, "That strategy does not exist (deleted?).")
     sd = _parse(body.definition or (saved.definition if saved else {}))
     try:
-        res = await lab.backtest(_market(request), sd, body.symbols or None, body.days)
+        res = await lab.backtest(_market(request), sd, body.symbols or None, body.days, _plan(request))
     except lab.LabError as exc:
         _fail(exc)
     if saved is not None and body.definition is None:
-        await lab.save_backtest(sid, sd, res)
+        # Only a test at least as big as the standard one may replace the saved verdict (and the live size it sets).
+        why_not = lab.standard_test(sd, body.symbols or None, body.days)
+        res["saved"] = why_not is None
+        if why_not is None:
+            await lab.save_backtest(sid, sd, res)
+        else:
+            res["not_saved_why"] = (f"Not saved as this strategy's verdict: {why_not}. Leave the stocks and days empty to run the standard test, "
+                                    "which updates the verdict.")
     res.pop("_trades", None)
     return res
 
@@ -517,6 +772,73 @@ async def learning_view(request: Request) -> dict:
             "proposals": [p | {"strategy_name": names.get(p["strategy"], p["strategy"])} for p in props.get("items", [])], "proposals_at": props.get("at")}
 
 
+# --- model retraining pipelines ------------------------------------------------------------------------------------------
+
+
+@router.get("/pipelines")
+async def pipelines_view(request: Request) -> dict:
+    """Each model's retraining pipeline: what it does, its champion in use, its last runs (data, scores, decision), live
+    drift, and the trader's model calls scored at their own horizon over the last sessions (live_track)."""
+    m = _mgr(request)
+    out = await m.pipelines.status()
+    track = await m.pipelines.track()
+    out["live_track"] = [{"model": k[0], "timeframe": k[1], "how": k[2], **v} for k, v in sorted(track.items())]
+    return out
+
+
+class PipelineUseIn(BaseModel):
+    use: bool = Field(description="false = the trader stops using this pipeline's champion (it goes back to fitting on each call)")
+
+
+@router.put("/pipelines/{key}")
+async def pipeline_use(key: str, body: PipelineUseIn, request: Request) -> dict:
+    m = _mgr(request)
+    try:
+        out = await m.pipelines.set_use(key, body.use)
+    except PipelineError as exc:
+        _fail(exc)
+    await m.gov.audit("pipeline_use", key, f"the trader {'uses' if body.use else 'no longer uses'} the {key} pipeline's model")
+    return out
+
+
+@router.post("/pipelines/{key}/run", status_code=202)
+async def pipeline_run(key: str, request: Request) -> dict:
+    """Runs one pipeline now, in the background (GET /pipelines shows it running, then its result)."""
+    m = _mgr(request)
+    try:
+        m.pipelines.start(key, "manual")
+    except PipelineError as exc:
+        _fail(exc)
+    await m.gov.audit("pipeline_run", key, "run by hand")
+    return {"started": key}
+
+
+class SentimentLabelIn(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    label: Literal["positive", "neutral", "negative"]
+
+
+class SentimentLabelsIn(BaseModel):
+    labels: List[SentimentLabelIn] = Field(min_length=1, max_length=200)
+
+
+@router.get("/pipelines/finbert/labels")
+async def finbert_labels(request: Request, limit: int = 50) -> dict:
+    lab = await _mgr(request).pipelines.labels()
+    n = max(1, min(limit, 500))
+    return {"human": len(lab["human"]), "market": len(lab["market"]), "pending": len(lab["pending"]),
+            "latest_human": list(reversed(lab["human"]))[:n], "latest_market": list(reversed(lab["market"]))[:n]}
+
+
+@router.post("/pipelines/finbert/labels")
+async def finbert_add_labels(body: SentimentLabelsIn, request: Request) -> dict:
+    """Headlines labelled by a person (positive / neutral / negative): FinBERT is checked against them on its next run."""
+    try:
+        return await _mgr(request).pipelines.add_labels([x.model_dump() for x in body.labels])
+    except PipelineError as exc:
+        _fail(exc)
+
+
 class ProposalIn(BaseModel):
     strategy: str
     change: Dict[str, Any]
@@ -531,18 +853,25 @@ async def test_proposal(body: ProposalIn, request: Request) -> dict:
     if row is None:
         raise HTTPException(404, "That strategy does not exist (deleted?).")
     if body.change.get("status") == "paused":
+        if not body.apply:
+            return {"applied": False, "why": "pausing needs no test: send apply true to pause it"}
         async with db.sessions()() as s:
             r = await s.get(db.TradingStrategy, body.strategy)
             r.status, r.status_note = "paused", "paused from a learning proposal"
             await s.commit()
         return {"applied": True, "why": "paused"}
     try:
-        res = await lab.test_change(_market(request), row.definition, body.change, body.symbols or None)
+        res = await lab.test_change(_market(request), row.definition, body.change, body.symbols or None, plan=_plan(request))
     except (lab.LabError, strategies.StrategyError) as exc:
         _fail(exc)
     new_bt = res.pop("_new")
     res["applied"] = False
-    if body.apply and res["better"]:
+    why_not = lab.standard_test(strategies.parse(row.definition), body.symbols or None, None)
+    if body.apply and res["better"] and why_not:
+        res["not_applied_why"] = f"Not applied: {why_not}. Test it on the standard stocks to apply it."
+    if body.apply and res["better"] and not why_not and (locked := discovery.locked(body.strategy)):
+        res["not_applied_why"] = f"Not applied: {locked}"
+    elif body.apply and res["better"] and not why_not:
         async with db.sessions()() as s:
             r = await s.get(db.TradingStrategy, body.strategy)
             r.definition = res["definition"]
@@ -574,6 +903,8 @@ async def orders(agent_id: str, mode: str = "live", status: Optional[str] = None
 
 class ExitIn(BaseModel):
     fraction: float = Field(default=1.0, gt=0, le=1, description="1 = the whole position; 0.5 = half (whole lots)")
+    closed_in_upstox_at: Optional[float] = Field(default=None, gt=0, description="a real position already closed in Upstox by hand: marked closed "
+                                                 "here at this price (no order is sent)")
 
 
 class ModifyIn(BaseModel):
@@ -588,7 +919,7 @@ class OrderModifyIn(BaseModel):
 @router.post("/agents/{agent_id}/trades/{trade_id}/exit")
 async def exit_trade(agent_id: str, trade_id: str, body: ExitIn, request: Request) -> dict:
     try:
-        return await _mgr(request).manual_exit(agent_id, trade_id, body.fraction)
+        return await _mgr(request).manual_exit(agent_id, trade_id, body.fraction, body.closed_in_upstox_at)
     except TradingError as exc:
         _fail(exc)
 

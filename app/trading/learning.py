@@ -176,11 +176,14 @@ class Learner:
         self.days: Dict[Tuple[str, str], set] = defaultdict(set)
         self.all_days: set = set()
         self.model_dims: Dict[Tuple[str, str, str], List[float]] = defaultdict(lambda: [1.0, 1.0])
-        n = 0
+        self.n = 0
         for t in samples:
-            r = t.get("r")
-            if r is None:
-                continue
+            self.add(t)
+
+    def add(self, t: dict) -> None:
+        """One more closed trade (a walk through the past adds each day's trades after deciding on them: versus.py)."""
+        r = t.get("r")
+        if r is not None:
             w = WEIGHT.get(t.get("source", "live"), 1.0)
             self.total.add(r, w)
             self.sources[t.get("source", "live")] += 1
@@ -204,8 +207,7 @@ class Learner:
                 ab[0 if hit else 1] += w
                 for d in ("regime", "instrument"):
                     self.model_dims[(name, d, dims[d])][0 if hit else 1] += w
-            n += 1
-        self.n = n
+            self.n += 1
 
     def reliable(self, k: str, v: str, a: "Agg") -> Optional[str]:
         """'losing' / 'winning' when a condition reliably does worse / better than the trades without it: enough trades,
@@ -408,6 +410,8 @@ def review(t: dict, learner: Optional[Learner] = None) -> dict:
             right.insert(0, f"Reached the target in {t.get('minutes') or '?'} min")
         elif "trailing" in reason:
             right.insert(0, f"The trailing stop locked in {r:+.2f}R after the trade ran to {mfe:+.1f}R")
+        elif reason.startswith("early exit"):
+            right.insert(0, f"Closed early when the plan stopped working ({reason[len('early exit: '):]}), keeping {r:+.2f}R")
         if path and reason.startswith("target"):
             after = t.get("after_exit_r")
             if after is not None and after > 1:
@@ -421,6 +425,9 @@ def review(t: dict, learner: Optional[Learner] = None) -> dict:
             lessons.append("Taking part profit or trailing from +1R would have kept this one")
         elif reason.startswith("stop"):
             wrong.insert(0, f"The move failed: best {mfe:+.1f}R before the stop")
+        elif reason.startswith("early exit"):
+            at = f", at {path[-1][2]:+.2f}R on the price instead of waiting for the stop at −1R" if path and len(path[-1]) > 2 else ""
+            right.insert(0, f"Closed early when the plan stopped working ({reason[len('early exit: '):]}){at}")
         elif reason == "time":
             wrong.insert(0, f"Nothing happened within {t.get('max_hold_minutes') or '?'} minutes: closed at the time limit")
         elif reason == "session end":

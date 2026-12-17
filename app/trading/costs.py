@@ -12,8 +12,9 @@ from typing import Dict
 # Per segment: STT on the sell side, exchange charge (both sides), stamp duty (buy side), all as fractions of value.
 RATES = {
     "equity_intraday": {"stt_sell": 0.00025, "exchange": 0.0000297, "stamp_buy": 0.00003},
-    "futures": {"stt_sell": 0.0002, "exchange": 0.0000173, "stamp_buy": 0.00002},
-    "options": {"stt_sell": 0.001, "exchange": 0.0003503, "stamp_buy": 0.00003},  # on the premium
+    # F&O STT from 1 April 2026 (Budget 2026-27): futures 0.05% (was 0.02%), options 0.15% of the premium (was 0.1%).
+    "futures": {"stt_sell": 0.0005, "exchange": 0.0000173, "stamp_buy": 0.00002},
+    "options": {"stt_sell": 0.0015, "exchange": 0.0003503, "stamp_buy": 0.00003},  # on the premium
     # Delivery (swing / positional, held overnight): STT 0.1% on BOTH sides, stamp 0.015% on buys, no brokerage at a
     # discount broker, a DP charge on each sell (as app/paper.py bills it).
     "equity_delivery": {"stt_sell": 0.001, "stt_buy": 0.001, "exchange": 0.0000297, "stamp_buy": 0.00015, "dp_sell": 15.93},
@@ -47,6 +48,15 @@ def charges(segment: str, side: str, value: float, broker: Broker = Broker()) ->
     dp = r.get("dp_sell", 0.0) if side == "sell" else 0.0
     total = brokerage + stt + exchange + sebi + stamp + gst + dp
     return {k: round(v, 2) for k, v in {"brokerage": brokerage, "stt": stt, "exchange": exchange, "sebi": sebi, "stamp": stamp, "gst": gst, "total": total}.items()}
+
+
+def round_trip_orders(segment: str, side: str, entry_value: float, exit_values, broker: Broker = Broker()) -> float:
+    """Charges for opening a position and closing it in one or more exit orders (a part booked early, then the rest):
+    each exit order pays its own brokerage, as a broker bills it."""
+    first, second = ("buy", "sell") if side == "long" else ("sell", "buy")
+    out = charges(segment, first, entry_value, broker)["total"]
+    out += sum(charges(segment, second, float(v), broker)["total"] for v in exit_values if v and v > 0)
+    return round(out, 2)
 
 
 def round_trip(segment: str, side: str, entry_value: float, exit_value: float, broker: Broker = Broker()) -> float:

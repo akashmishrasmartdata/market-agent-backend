@@ -7,31 +7,40 @@ from typing import List
 import numpy as np
 import pandas as pd
 
+from app.trading.indicators import ema as _ema, rma as _rma
+
 
 def sma(x: pd.Series, n: int) -> pd.Series:
     return x.rolling(n).mean()
 
 
+def _on(x: pd.Series, values: np.ndarray) -> pd.Series:
+    return pd.Series(values, index=x.index)
+
+
 def rsi(close: pd.Series, n: int = 14) -> pd.Series:
-    """Wilder's RSI."""
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
+    """Wilder's RSI, started as TA-Lib and TradingView start it (and as the trading engine computes it): the first
+    value N changes in, from their simple averages."""
+    delta = close.astype(float).diff()
+    gain = _on(close, _rma(delta.clip(lower=0).to_numpy(), n))
+    loss = _on(close, _rma((-delta.clip(upper=0)).to_numpy(), n))
     rs = gain / loss.replace(0, np.nan)
     out = 100 - 100 / (1 + rs)
     return out.where(loss != 0, 100.0)
 
 
 def macd(close: pd.Series) -> pd.DataFrame:
-    line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    signal = line.ewm(span=9, adjust=False).mean()
+    """12/26 EMAs, a 9 EMA signal, each started from its simple average (unknown before)."""
+    c = close.astype(float).to_numpy()
+    line = _on(close, _ema(c, 12) - _ema(c, 26))
+    signal = _on(close, _ema(line.to_numpy(), 9))
     return pd.DataFrame({"macd": line, "signal": signal, "hist": line - signal})
 
 
 def atr(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 14) -> pd.Series:
     prev = close.shift(1)
     tr = pd.concat([high - low, (high - prev).abs(), (low - prev).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
+    return _on(close, _rma(tr.to_numpy(dtype=float), n))
 
 
 def swing_levels(high: np.ndarray, low: np.ndarray, close_now: float, window: int = 5, lookback: int = 120) -> dict:
@@ -69,11 +78,12 @@ def analyze(close: np.ndarray, high: np.ndarray, low: np.ndarray, volume: np.nda
     r = rsi(c).iloc[-1]
     out["rsi_14"] = _r(r, 1) if pd.notna(r) else None
     m = macd(c).iloc[-1]
-    out["macd"] = {"line": _r(m["macd"]), "signal": _r(m["signal"]), "histogram": _r(m["hist"])}
+    has_macd = bool(pd.notna(m["hist"]))  # 34 days or more
+    out["macd"] = {"line": _r(m["macd"]), "signal": _r(m["signal"]), "histogram": _r(m["hist"])} if has_macd else None
     a = atr(hi, lo, c).iloc[-1]
     out["atr_14"] = _r(a) if pd.notna(a) else None
     out["atr_pct"] = _r(100 * a / last, 2) if pd.notna(a) else None
-    mid, sd = sma(c, 20).iloc[-1], c.rolling(20).std().iloc[-1]
+    mid, sd = sma(c, 20).iloc[-1], c.rolling(20).std(ddof=0).iloc[-1]  # Bollinger's own (population), as the trading engine, TA-Lib, TradingView
     if pd.notna(mid) and pd.notna(sd):
         out["bollinger"] = {"upper": _r(mid + 2 * sd), "middle": _r(mid), "lower": _r(mid - 2 * sd), "percent_b": _r((last - (mid - 2 * sd)) / (4 * sd + 1e-12), 2)}
     if vol.sum() > 0 and len(vol) >= 20:
@@ -99,7 +109,8 @@ def analyze(close: np.ndarray, high: np.ndarray, low: np.ndarray, volume: np.nda
         vote(1 if last > s200 else -1, f"close {'above' if last > s200 else 'below'} the 200-day average")
     if pd.notna(s20) and pd.notna(s50):
         vote(1 if s20 > s50 else -1, f"20-day average {'above' if s20 > s50 else 'below'} the 50-day")
-    vote(1 if m["hist"] > 0 else -1, f"MACD histogram {'positive' if m['hist'] > 0 else 'negative'}")
+    if has_macd:
+        vote(1 if m["hist"] > 0 else -1, f"MACD histogram {'positive' if m['hist'] > 0 else 'negative'}")
     if pd.notna(r):
         if r >= 70:
             vote(-1, "RSI 70 or more (overbought)")

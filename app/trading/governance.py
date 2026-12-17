@@ -18,7 +18,8 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Deque, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
@@ -28,6 +29,15 @@ from .. import config, db
 from . import store
 
 logger = logging.getLogger("trading.governance")
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _minutes_to_midnight(now: float) -> float:
+    """Minutes from now to the next midnight in India."""
+    t = datetime.fromtimestamp(now, IST)
+    end = (t + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1.0, (end - t).total_seconds() / 60)
+
 
 KEY = "governance"
 LIVE_PHRASE = "I ACCEPT REAL MONEY RISK"
@@ -211,20 +221,27 @@ class Governance:
         pnl = sum(b["day_pnl"] for b in books)
         lim = self.s.limits
         if pnl <= -lim.max_daily_loss_all_pct / 100 * cap:
-            await self.trip("portfolio daily loss", f"all traders together lost ₹{abs(pnl):,.0f} today ({pnl / cap:.2%} of ₹{cap:,.0f})", 24 * 60, now=now)
+            # Today's loss: on until midnight (IST), when every trader's day starts again; not a full 24 hours.
+            await self.trip("portfolio daily loss", f"all traders together lost ₹{abs(pnl):,.0f} today ({pnl / cap:.2%} of ₹{cap:,.0f})", _minutes_to_midnight(now), now=now)
 
-    def portfolio_room(self, books: List[dict]) -> Optional[str]:
-        """Whether one more position fits the portfolio limits (open count and exposure)."""
+    def portfolio_room(self, books: List[dict], extra: float = 0.0) -> Optional[str]:
+        """Whether one more position fits the portfolio limits (open count and exposure). Resting limit entries and
+        orders being sent count too (each book's "pending" and "pending_exposure"). extra: the new position's value,
+        when it is known (just before its order): then it must fit too, not only what is open already."""
         if not books:
             return None
         lim = self.s.limits
-        n = sum(b["open"] for b in books)
+        n = sum(b["open"] + b.get("pending", 0) for b in books)
         if n >= lim.max_open_all:
-            return f"{n} positions open across all traders (most {lim.max_open_all})"
+            return f"{n} positions open or being opened across all traders (most {lim.max_open_all})"
         cap = sum(b["capital"] for b in books) or 1.0
-        exp = sum(b["exposure"] for b in books)
-        if exp >= lim.max_exposure_all_pct / 100 * cap:
+        exp = sum(b["exposure"] + b.get("pending_exposure", 0.0) for b in books)
+        most = lim.max_exposure_all_pct / 100 * cap
+        if exp >= most:
             return f"market exposure across all traders is {exp / cap:.0%} of their capital (most {lim.max_exposure_all_pct:g}%)"
+        if extra > 0 and exp + extra > most:
+            return (f"this ₹{extra:,.0f} position would take market exposure across all traders to {(exp + extra) / cap:.0%} of their "
+                    f"capital (most {lim.max_exposure_all_pct:g}%)")
         return None
 
     # --- live trading permission ------------------------------------------------------------------------------------------
@@ -242,6 +259,8 @@ class Governance:
         return {"live": all(g["open"] for g in gates), "gates": gates, "permission": perm}
 
     async def grant_live(self, agent_id: str, phrase: str, max_order_value: float, note: str = "") -> None:
+        if not config.LIVE_TRADING_ENABLED:
+            raise ValueError(config.PAPER_ONLY_TEXT)
         if phrase.strip() != LIVE_PHRASE:
             raise ValueError(f'type exactly "{LIVE_PHRASE}" to allow real orders')
         self.s.live[agent_id] = {"granted_at": datetime.now(timezone.utc).isoformat(), "max_order_value": max_order_value, "note": note}
@@ -269,4 +288,5 @@ class Governance:
     def snapshot(self) -> dict:
         self._expire(time.time())
         return {**self.s.model_dump(), "live_phrase": LIVE_PHRASE, "live_trading_enabled": config.LIVE_TRADING_ENABLED,
-                "trading_token_set": bool(config.UPSTOX_TRADING_TOKEN)}
+                "trading_token_set": bool(config.UPSTOX_TRADING_TOKEN), "paper_only": not config.LIVE_TRADING_ENABLED,
+                "paper_only_text": config.PAPER_ONLY_TEXT if not config.LIVE_TRADING_ENABLED else None}
