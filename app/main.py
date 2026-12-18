@@ -87,6 +87,13 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await db.init_db()
+        setup = db.database_setup()
+        if setup and not setup["existed"]:
+            logger.warning("MongoDB database '%s' did not exist: made it now, with %d collections",
+                           setup["database"], len(setup["made_now"]))
+        elif setup:
+            logger.info("MongoDB database '%s' found (%d collections missing were made now)",
+                        setup["database"], len(setup["made_now"]))
         if db.storage_warning():
             logger.error(db.storage_warning())
         await validation.mark_interrupted()
@@ -177,6 +184,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             "database": database,
             "database_kind": "mongodb" if db.is_mongo() else db.engine().dialect.name,
             "database_warning": db.storage_warning(),
+            "database_setup": db.database_setup(),  # MongoDB: name, existed at start, collections made at start
             "ml_server": ml,
             "llm": llm,
             "market_data": services.market.describe() if hasattr(services.market, "describe") else {"provider": "unknown"},

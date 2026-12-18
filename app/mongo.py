@@ -39,7 +39,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, InsertOne, UpdateOne
-from pymongo.errors import BulkWriteError, DuplicateKeyError
+from pymongo.errors import BulkWriteError, CollectionInvalid, DuplicateKeyError
 from sqlalchemy import JSON, Boolean, Date, DateTime, Float, Integer, String, Table, Text
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound, NoResultFound
 from sqlalchemy.sql import operators as ops
@@ -818,6 +818,7 @@ class MongoStore:
         self.models = Models(base)
         self._clients: Dict[Any, AsyncMongoClient] = {}
         self._locks: Dict[Tuple[Any, str, Any], asyncio.Lock] = {}
+        self.setup: Optional[Dict[str, Any]] = None  # what init() found and made (shown by /health)
 
     @property
     def client(self) -> AsyncMongoClient:
@@ -854,8 +855,21 @@ class MongoStore:
         res = await self.coll(table).delete_many({"_id": {"$in": ids}})
         return res.deleted_count
 
-    async def init(self) -> None:
-        """Indexes for the models' indexes and unique constraints (collections are made on first write)."""
+    async def init(self) -> Dict[str, Any]:
+        """Makes sure the database is there, then its indexes. MongoDB keeps no empty database: one that holds no
+        collection does not exist yet. So this checks the database's collections, makes every missing one (which
+        makes the database itself when it is new) and then the indexes for the models' indexes and unique
+        constraints. Returns what it found and made, also kept in self.setup."""
+        have = set(await self.db.list_collection_names())
+        made: List[str] = []
+        for name in self.models.tables:
+            if name in have:
+                continue
+            try:
+                await self.db.create_collection(name)
+            except CollectionInvalid:  # another start of the backend made it meanwhile
+                pass
+            made.append(name)
         for table in self.models.tables.values():
             coll = self.coll(table.name)
             specs = []
@@ -875,6 +889,13 @@ class MongoStore:
                     if nullable:
                         kwargs["partialFilterExpression"] = {field(c): {"$type": _bson_type(c)} for c in nullable}
                 await coll.create_index([(field(c), ASCENDING) for c in cols], **kwargs)
+        self.setup = {
+            "database": self.db.name,
+            "existed": bool(have),  # false = the database was made by this start
+            "collections": len(self.models.tables),
+            "made_now": made,
+        }
+        return self.setup
 
     async def ping(self) -> None:
         await self.client.admin.command("ping")

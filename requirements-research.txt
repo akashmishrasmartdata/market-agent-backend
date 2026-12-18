@@ -1,0 +1,10 @@
+# The P3 research (app/research, from a shell; the server does not need these): the outcome models and statistics.
+-r requirements.txt
+scipy==1.15.3
+scikit-learn==1.7.2
+xgboost==3.2.0
+lightgbm==4.7.0
+catboost==1.2.10
+hmmlearn==0.3.3
+arch==9.0.0
+statsmodels==0.15.0

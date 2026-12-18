@@ -20,6 +20,10 @@ def default_agent_id(client) -> str:
 def test_health_is_open_and_v1_needs_the_key(client, monkeypatch):
     h = client.get("/health").json()
     assert h["ok"] and h["database"] == "ok" and h["ml_server"]["reachable"] and h["paper_trading_only"]
+    if h["database_kind"] == "mongodb":  # the startup check of the database (made when missing)
+        assert h["database_setup"]["database"].startswith("market_agent") and h["database_setup"]["collections"] > 10
+    else:
+        assert h["database_setup"] is None
     assert client.get("/v1/agents").status_code == 401
     assert client.get("/v1/agents", headers={"X-API-Key": "wrong"}).status_code == 401
     monkeypatch.setenv("BACKEND_API_KEY", "")

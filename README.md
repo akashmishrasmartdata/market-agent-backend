@@ -545,6 +545,85 @@ data and proves it before it may trade. Many versions can be researched; one tra
     - Only the Nifty 50, not ATPS's Nifty 500 watchlist: 500 stocks' 1-minute history is for a bigger machine
       (`--universe nifty500`).
 
+**P3: data-driven trading edge discovery (17 Dec).** `app/research/` asks whether any intraday edge in Indian stocks
+or index futures survives costs, multiple testing and an untouched test. It is a research package only. It never
+trades, never places an order and never touches the agent's strategy or settings; a test checks this. Its outputs
+are reports and, only if a candidate passes every gate, one frozen candidate for the forward test. Otherwise the
+verdict is NO VALID STRATEGY and `REQUIRE_VALIDATED_STRATEGY` keeps autonomous trading off.
+- **Periods (owner's decision, 17 Dec).**
+  - Training: 1 Jan 2024 – 30 Jun 2025.
+  - Chronological validation: 1 Jul – 31 Dec 2025.
+  - 2026 (already reviewed in P2): research-and-development validation only.
+  - Forward test: every bar from 18 Dec 2026 on. `Store.bars()` never returns forward bars. Only
+    `Store.forward_bars()` does, and only for a candidate frozen by `forward.freeze()` whose files, rules and
+    hypothesis library still match their sha256. No function takes forward results back into a selection.
+- **Data (`store.py`).**
+  - Source: the outside kit's 1-minute and daily Upstox bars (`p3_download.zip`). Coverage: 496 Nifty 500 stocks,
+    Nifty 50, Bank Nifty and India VIX from Jan 2024; the live NIFTY / BANKNIFTY futures from Sep 2026.
+  - Import safety: the files are untrusted. Archive members are checked one by one (no absolute paths, `..` or links;
+    size and unpack limits; only the expected names). Nothing in them is run.
+  - Cleaning: time order, duplicates, session minutes, impossible prices.
+  - Corporate actions: Upstox's daily bars come split-adjusted. Each session's 1-minute bars are scaled to them when
+    they differ by a split ratio. Splits found in the daily bars by price and volume, or listed in
+    `corporate_actions.csv`, are adjusted. A split-like gap that is not confirmed is only marked; no event is taken
+    across it.
+  - A quality report is produced per symbol.
+  - Universe: point in time by liquidity (`pit_universe`).
+  - Futures: `continuous()` joins contracts with back-adjusted rolls.
+- **Features (`features.py`).** 70 causal features over the 14 research areas.
+  - Covered: EMA, relative volume by time of day, VWAP, momentum, volatility and compression, structure, opening
+    range, gaps, relative strength against Nifty 50, sector strength without the stock itself, liquidity, timing
+    (with the monthly F&O expiry), regime (Nifty trend, volatility rank, India VIX, breadth), failed breakouts and
+    price action.
+  - A test cuts the bars short and checks that no value changes (no look-ahead).
+- **Labels (`labels.py`).** Triple barrier.
+  - Entry: at the next bar's open plus slippage. Slippage is 3–15 bps a side by the stock's traded value.
+  - Barriers: three pre-registered stop / target / time sets, all at least 1:2.
+  - Path: walked on 1-minute bars. A bar reaching both barriers counts as the stop. A gap through the stop fills at
+    the open.
+  - Size and costs: the trader's sizing (0.5% risk, at most 10% of capital in a position). Every charge comes from
+    `app/trading/costs.py`. Results are in net R, with MFE, MAE and bars held.
+- **Hypotheses (`hypotheses.py`).** 58 pre-registered rules over the 14 areas, long and short, × 3 barriers = 174
+  tests. The library's sha256 is in every report. Requirement 17's EMA / EMA + volume 1.5× / 2× rules are among them.
+- **Discovery and significance (`edge.py`, `stats.py`).**
+  - Pass 1: features and the cross-section.
+  - Pass 2: every test on every stock, each with matched random entries (same stock, session, side and barrier).
+  - Training: day-clustered t, Benjamini-Hochberg at q 0.05 over all 174 tests, and an edge over the random entries
+    (also corrected). White's Reality Check, Hansen's SPA and PBO (CSCV) cover everything tried.
+  - Validation: opened only for training survivors. If there are none, it opens for the 10 best by training t, to
+    show decay; nothing is chosen from them.
+  - 2026: checked last.
+  - Each opening is logged in the audit. The gates are fixed in `edge.GATES`.
+- **Models (`models.py`).**
+  - Prediction targets: the chance of the target before the stop, expected net R, downside and duration.
+  - Models: logistic regression (the baseline), XGBoost, LightGBM, CatBoost, their mean and a stacking. GARCH(1,1)
+    per stock and a 3-state HMM on Nifty serve as features; both are fitted on training only and the HMM is filtered,
+    not smoothed. IsolationForest tests skipping the most unusual 10% of trades.
+  - Validation scheme: purged walk-forward inside training (2 sessions of embargo), isotonic calibration, and a
+    threshold rule fixed in advance.
+  - Contribution: each model's filter against taking every trade, with a 90% range.
+  - Not run:
+    - Kronos and Chronos-2: no forecasting server, and a look-ahead risk from their pre-training data.
+    - FinBERT: no dated news.
+    - LLM supervisor: it knows what happened after these dates, so it may only explain trades in the forward test.
+- **Candidates and portfolio (`candidates.py`).**
+  - Candidates: the tests that pass training, validation and 2026, plus an AI-filtered version when the filter
+    helped on training's out-of-fold trades.
+  - Portfolio: each candidate goes through `discovery.portfolio` (the trader's risk limits) and is stress-tested with
+    charges ×1.5 and ×2 and 5 extra bps of slippage.
+  - Comparison: ATPS v1.0 with its rules unchanged (AI off: no AI answers exist for 2024–2025), matched random
+    entries, Nifty 50 held, and not trading.
+  - Selection: a candidate must pass every gate. If several pass, the best validation Sharpe wins (fixed in
+    advance). The winner is frozen and still cannot trade until the forward test, shadow paper and your approval.
+- **Running it** (a shell; nothing on the server changes):
+  - `python -m app.research import p3_data.zip <dest> todo.json [--actions corporate_actions.csv]`
+  - `python -m app.research run <dest> <out> [--kind stocks|index] [--workers 4]` writes `report.md`,
+    `report.json` and `scan.npz`.
+  - `python -m app.research forward <dest> <out>/frozen/<name>` scores the frozen candidate on forward bars.
+  - The models need `requirements-research.txt` (not used by the server).
+  - `--legacy --engineering` runs everything on the 2026 5-minute cache with the periods moved onto 2026. This only
+    checks that the engines run; it is not a result.
+
 - **What it trades.** A two-stage scan prices the whole Nifty 500 every minute (one batched Upstox quote call),
   filters out what cannot be traded well (price, turnover, spread, circuit limits), scores the rest and gives a
   shortlist to the strategies. Nifty and Bank Nifty are signalled on their front futures and traded as an ATM option
@@ -731,6 +810,9 @@ hours a month cover one service running all month (744 hours), not two.
 there) and `DATABASE_URL` is not used; `/health` shows `"database_kind": "mongodb"`. In Docker that is the compose's
 own MongoDB container (volume `market-agent-mongo`, password `MONGO_PASSWORD`, on `127.0.0.1:27019` of the machine
 only), unless `.env` sets another `MONGODB_URL`. Without Docker and without `MONGODB_URL`: SQLite in `./data`.
+Nothing has to be made in Atlas by hand: at every start the backend checks the database named in the URL (else
+`MONGODB_DB`, default `market_agent`) and makes it when it is missing, with every collection and index. The log says
+which ("did not exist: made it now" or "found"), and `/health` shows it under `database_setup`.
 
 **From PostgreSQL to MongoDB, once.** The data from before MongoDB stays in the PostgreSQL container. Copy it before
 the backend first starts on the empty MongoDB (a backend that finds no agent creates the default one). The copy reads
@@ -891,6 +973,26 @@ They cover:
   judged; leave-one-out with the quality score off; shadow paper, approval, rollback and the next version's label;
   a failed shadow test; the rules locked against edits; a trader trading only a validated version, and the gate's
   switches; a replay priced as the backtest.
+- the P3 research (`tests/test_p3_research.py`, on synthetic markets; the model tests skip without
+  `requirements-research.txt`):
+  - the import refusing unsafe archives (paths, links, oversized files) and checking every file;
+  - cleaning counted;
+  - splits found by price and volume but not crashes, and 1-minute bars scaled to the adjusted daily ones;
+  - the forward bars locked, and a changed frozen file refused;
+  - 5-minute bars aligned to 09:15;
+  - a back-adjusted futures roll and a point-in-time universe;
+  - every feature unchanged when later bars are cut off;
+  - sector strength without the stock itself;
+  - the barriers: target first, both on one bar = stop, a gap fills at the open, time exits, slippage, charges, one
+    trade at a time;
+  - Benjamini-Hochberg as in the textbook;
+  - clustered t from sums;
+  - SPA / PBO on noise and on an edge;
+  - the library's 58 rules and 174 tests;
+  - discovery finding a planted edge and finding nothing in noise;
+  - purged folds, and the HMM filter never reading later days;
+  - the models learning nothing from noise;
+  - nothing in `app/research` able to trade.
 
 ## Not built yet
 

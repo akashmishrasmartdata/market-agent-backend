@@ -520,6 +520,12 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+def database_setup() -> Optional[dict]:
+    """On MongoDB: the database's name, whether it was already there when the backend started, and the collections
+    that start made (init_db). None on SQL databases."""
+    return _mongo.setup if is_mongo() and _mongo is not None else None
+
+
 def storage_warning() -> Optional[str]:
     """Why the data is not being kept, when it is not: a SQLite file on a disk that is erased on every deploy."""
     if is_mongo() or engine().dialect.name != "sqlite" or not config.EPHEMERAL_DISK:
