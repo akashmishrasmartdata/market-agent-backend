@@ -8,8 +8,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-# Not root at run time; the SQLite file (when no DATABASE_URL is given) goes to /app/data.
-RUN useradd --create-home --uid 10001 agent && mkdir -p /app/data && chown agent /app/data
+# Not root at run time. The data is in MongoDB Atlas (MONGODB_URL), nothing is kept in the container.
+RUN useradd --create-home --uid 10001 agent
 USER agent
 
 EXPOSE 9400

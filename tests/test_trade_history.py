@@ -130,18 +130,6 @@ def test_a_trades_report_says_why_it_was_taken_and_closed_with_money_orders_and_
     assert client.get("/v1/trading/trades/nope", headers=KEY).status_code == 404
 
 
-def test_health_warns_when_the_data_is_on_a_disk_that_is_erased(client, monkeypatch):
-    from app import config
-
-    assert client.get("/health").json()["database_warning"] is None
-    monkeypatch.setattr(config, "EPHEMERAL_DISK", True)
-    warning = client.get("/health").json()["database_warning"]
-    if db.is_mongo():
-        assert warning is None  # MongoDB keeps the data wherever the backend runs
-    else:
-        assert "not being kept" in warning and "MONGODB_URL" in warning
-
-
 def test_live_entries_and_exits_are_also_written_to_the_server_log(caplog):
     import logging
 

@@ -148,7 +148,7 @@ def test_one_run_at_a_time():
 
     app = create_app(services=fakes.services(), run_scheduler=False)
     with TestClient(app) as c:
-        # A run that is going (made through the app's own event loop: asyncpg connections belong to one loop).
+        # A run that is going (made through the app's own event loop: the database client belongs to one loop).
         c.portal.call(validation.start_run, validation.ValidationParams(symbols=["TCS.NS"]))
         r = c.post("/v1/validation/runs", json={"symbols": ["TCS.NS"]}, headers=KEY)
         assert r.status_code == 409 and "already going" in r.json()["detail"]

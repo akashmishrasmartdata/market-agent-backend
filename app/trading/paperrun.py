@@ -651,7 +651,6 @@ class PaperRuns:
             "sessions": sessions,
             "changes": [{"day": c["day"], "what": c["what"]} for c in run.get("changes") or []],
             "past": await self.past_runs(aid),
-            "storage_warning": db.storage_warning(),
         }
 
     async def health_of(self, aid: str, day: date) -> Optional[dict]:

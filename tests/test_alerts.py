@@ -19,7 +19,7 @@ from app.notify import Notifier, clip
 from app.scheduler import run_schedule
 
 from . import fakes
-from .conftest import KEY, run, sql_only
+from .conftest import KEY, run
 from .test_runtime import make_agent
 
 T0 = datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc)  # Monday 09:30 IST
@@ -313,20 +313,3 @@ def test_a_schedule_with_notify_sends_its_answer():
     assert events[0].kind == "report" and events[0].title.startswith("Daily pre-market report, ")
     assert "**Nifty**" in events[0].body  # the dashboard keeps the markdown
     assert n.sent[0]["body"] == "Pre-market\n\nNifty looks range-bound today."  # chat apps get plain text
-
-
-@sql_only
-def test_new_columns_are_added_to_an_older_table():
-    """A database made before `notify` existed gets the column at start (no migration step)."""
-    from sqlalchemy import text
-
-    async def go():
-        async with db.engine().begin() as conn:
-            await conn.run_sync(db.Base.metadata.drop_all)
-            await conn.execute(text("CREATE TABLE schedules (id VARCHAR(36) PRIMARY KEY, agent_id VARCHAR(36), label VARCHAR(200), cron VARCHAR(100), timezone VARCHAR(64), task TEXT, enabled BOOLEAN, next_run_at TIMESTAMP, last_run_at TIMESTAMP, last_status VARCHAR(40), last_conversation_id VARCHAR(36), claimed_until TIMESTAMP)"))
-        await db.init_db()
-        async with db.engine().begin() as conn:
-            cols = await conn.run_sync(lambda c: [x["name"] for x in __import__("sqlalchemy").inspect(c).get_columns("schedules")])
-        return cols
-
-    assert "notify" in run(go())

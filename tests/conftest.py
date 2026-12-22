@@ -1,4 +1,4 @@
-"""Settings for the tests (before the app is imported), a fresh database per test, and helpers."""
+"""Settings for the tests (before the app is imported), a fresh MongoDB database per test, and helpers."""
 
 from __future__ import annotations
 
@@ -7,15 +7,19 @@ import os
 import tempfile
 from pathlib import Path
 
+import pytest
+
 _DIR = Path(tempfile.mkdtemp(prefix="market-agent-tests-"))
-DB_FILE = _DIR / "test.db"
-# TEST_DATABASE_URL=postgresql+asyncpg://... runs every test on PostgreSQL instead (its tables are dropped per test).
-TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
-# TEST_MONGODB_URL=mongodb://host:port runs every test on MongoDB (a database of its own, dropped per test).
+# The tests need a MongoDB server of their own (a database of its own per run, emptied per test, dropped at the end):
+# TEST_MONGODB_URL=mongodb://127.0.0.1:27018 (docker run -d -p 127.0.0.1:27018:27017 mongo:8). Never the real Atlas.
 TEST_MONGODB_URL = os.environ.get("TEST_MONGODB_URL", "")
+if not TEST_MONGODB_URL:
+    pytest.exit("Set TEST_MONGODB_URL to a MongoDB server for the tests, e.g. docker run -d --name market-agent-mongo-test "
+                "-p 127.0.0.1:27018:27017 mongo:8, then TEST_MONGODB_URL=mongodb://127.0.0.1:27018 (README, Tests).", 2)
+for _name in ("MONGODB_URI", "MONGODB_DB_NAME"):  # a real Atlas URL in the shell never reaches the tests
+    os.environ.pop(_name, None)
 os.environ.update(
     {
-        "DATABASE_URL": TEST_DATABASE_URL or f"sqlite+aiosqlite:///{DB_FILE}",
         "MONGODB_URL": TEST_MONGODB_URL,
         "MONGODB_DB": f"market_agent_test_{os.getpid()}",
         "BACKEND_API_KEY": "test-key",
@@ -28,7 +32,6 @@ os.environ.update(
     }
 )
 
-import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import db  # noqa: E402
@@ -53,34 +56,23 @@ def run(coro):
 
 
 async def _drop_all() -> None:
-    if db.is_mongo():
-        await db.mongo().drop_all()
-    else:
-        async with db.engine().begin() as conn:
-            await conn.run_sync(db.Base.metadata.drop_all)
+    await db.mongo().drop_all()
     await db.dispose()
-
-
-sql_only = pytest.mark.skipif(bool(TEST_MONGODB_URL), reason="SQL only (raw SQL on the engine)")
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _drop_mongo_test_database():
     yield
-    if TEST_MONGODB_URL:
-        from pymongo import MongoClient
+    from pymongo import MongoClient
 
-        with MongoClient(TEST_MONGODB_URL) as c:
-            c.drop_database(os.environ["MONGODB_DB"])
+    with MongoClient(TEST_MONGODB_URL) as c:
+        c.drop_database(os.environ["MONGODB_DB"])
 
 
 @pytest.fixture(autouse=True)
 def fresh_db():
     asyncio.run(db.dispose())
-    if TEST_DATABASE_URL or TEST_MONGODB_URL:
-        asyncio.run(_drop_all())
-    elif DB_FILE.exists():
-        DB_FILE.unlink()
+    asyncio.run(_drop_all())
     yield
     asyncio.run(db.dispose())
 

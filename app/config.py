@@ -36,38 +36,11 @@ def api_key() -> str:
 
 VERSION = "0.1.0"
 
-def database_url(raw: str) -> str:
-    """Hosting services (Render, Neon, Supabase...) give postgres://user:pass@host/db?sslmode=require. This backend talks
-    to PostgreSQL through asyncpg: it needs postgresql+asyncpg://, ssl= instead of sslmode=, and knows no
-    channel_binding (the connection is still encrypted with ssl=require)."""
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-    raw = (raw or "").strip()
-    for prefix in ("postgres://", "postgresql://"):
-        if raw.startswith(prefix):
-            raw = "postgresql+asyncpg://" + raw[len(prefix):]
-    if not raw.startswith("postgresql+asyncpg://"):
-        return raw
-    parts = urlsplit(raw)
-    query = []
-    for k, v in parse_qsl(parts.query, keep_blank_values=True):
-        if k == "sslmode":
-            query.append(("ssl", v))
-        elif k != "channel_binding":
-            query.append((k, v))
-    return urlunsplit(parts._replace(query=urlencode(query)))
-
-
-DATABASE_URL = database_url(os.getenv("DATABASE_URL", "") or "sqlite+aiosqlite:///./data/market_agent.db")
-
-# MongoDB (e.g. Atlas): when set, every table is kept there instead of DATABASE_URL (app/mongo.py), e.g.
-# mongodb+srv://user:password@cluster0.abcde.mongodb.net/?retryWrites=true&w=majority. The database is the one named
-# in the URL, else MONGODB_DB.
-# MONGODB_URI / MONGODB_DB_NAME (the names many hosts and guides use) are read too when the usual ones are not set.
+# The database: MongoDB Atlas only (app/mongo.py keeps every table of app/db.py as a collection). The connection string
+# comes from Atlas -> Connect -> Drivers, e.g. mongodb+srv://user:password@cluster0.abcde.mongodb.net/market_agent?...
+# The database is the one named in the URL, else MONGODB_DB. MONGODB_URI / MONGODB_DB_NAME (the names many hosts and
+# guides use) are read too when the usual ones are not set. Without a URL the backend does not start.
 MONGODB_URL = (os.getenv("MONGODB_URL", "") or os.getenv("MONGODB_URI", "")).strip()
-# A disk that is erased on every deploy and restart (Render's free web services; Render sets RENDER=true): a SQLite file
-# there loses every trader, trade and setting each time, so /health and the dashboard warn about it.
-EPHEMERAL_DISK = _on("EPHEMERAL_DISK", "on" if os.getenv("RENDER", "").strip() else "off")
 MONGODB_DB = (os.getenv("MONGODB_DB", "") or os.getenv("MONGODB_DB_NAME", "")).strip() or "market_agent"
 
 # The SmartAgentic ML Server: its /v1/finance routes (Kronos, FinBERT, LightGBM / XGBoost direction, Chronos-2 on

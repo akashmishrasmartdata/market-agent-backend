@@ -110,7 +110,7 @@ async def remove(portfolio_id: str) -> Response:
         p = await s.get(db.Portfolio, portfolio_id)
         if p is None:
             raise HTTPException(404, "That paper portfolio does not exist (deleted?).")
-        # Its orders and positions too (also without the database's cascade, e.g. SQLite).
+        # Its orders and positions too (MongoDB has no cascade).
         await s.execute(delete(db.PaperOrder).where(db.PaperOrder.portfolio_id == portfolio_id))
         await s.execute(delete(db.Position).where(db.Position.portfolio_id == portfolio_id))
         await s.delete(p)

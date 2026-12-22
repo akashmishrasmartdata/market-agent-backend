@@ -2,10 +2,8 @@
 fastapi==0.115.6
 uvicorn[standard]==0.32.1
 pydantic==2.10.4
-SQLAlchemy==2.0.36
-aiosqlite==0.20.0
-asyncpg==0.30.0
-pymongo==4.18.3  # MongoDB (e.g. Atlas) when MONGODB_URL is set: app/mongo.py
+SQLAlchemy==2.0.36  # describes the models and builds the statements app/mongo.py runs on MongoDB (no SQL database)
+pymongo==4.18.3  # MongoDB Atlas, the only database: app/mongo.py
 httpx==0.29.0
 websockets==17.4  # Upstox's live feed (app/market/feed.py)
 croniter==5.0.1

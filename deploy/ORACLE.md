@@ -1,7 +1,7 @@
 # Host the backend on Oracle Cloud (Always Free)
 
-This puts the backend (the API, the auto trader, alerts, schedules) and its PostgreSQL on an Oracle Cloud server in
-Mumbai, behind HTTPS. The ML server stays where it is (`ML_SERVER_URL`); the frontend is hosted elsewhere and talks
+This puts the backend (the API, the auto trader, alerts, schedules) on an Oracle Cloud server in Mumbai, behind
+HTTPS. Its data stays in MongoDB Atlas (`MONGODB_URL`), so nothing has to be moved. The ML server stays where it is (`ML_SERVER_URL`); the frontend is hosted elsewhere and talks
 to this backend.
 
 What runs on the server (`docker-compose.yml` + `docker-compose.server.yml`):
@@ -9,7 +9,6 @@ What runs on the server (`docker-compose.yml` + `docker-compose.server.yml`):
 | Container | What | Open to the internet |
 |---|---|---|
 | `market-agent` | the backend | no (127.0.0.1:9400 on the server) |
-| `market-agent-db` | PostgreSQL | no |
 | `market-agent-caddy` | HTTPS in front of the backend, free certificate renewed by itself | ports 80 and 443 |
 
 Every `/v1` call still needs the `X-API-Key` header. `/docs` and `/openapi.json` are closed to the internet.
@@ -64,25 +63,22 @@ Log in again (`ssh ...`) so the docker group applies, and check: `docker compose
 
 ## 3. Move the backend
 
-On your laptop, stop the laptop's backend first so that only one trader runs and no trade is lost in between (its
-database keeps running for the copy):
+On your laptop, stop the laptop's backend first so that only one trader runs on the Atlas data:
 
 ```bash
 cd ~/Desktop/Orchestration/Backend
 docker compose stop market-agent
 
-# the database: strategies, trades, learning, agents, alerts...
-docker exec market-agent-db pg_dump -U market_agent -d market_agent -Fc > ~/market_agent.dump
 
 # the code (without the local settings, virtualenv and caches)
 cd ~/Desktop/Orchestration
 tar czf ~/market-backend.tgz --exclude=.venv --exclude=.env --exclude=data --exclude=.pytest_cache --exclude=__pycache__ Backend
 
-scp -i <private-key-file> ~/market-backend.tgz ~/market_agent.dump ubuntu@<IP>:~
+scp -i <private-key-file> ~/market-backend.tgz ubuntu@<IP>:~
 scp -i <private-key-file> ~/Desktop/Orchestration/Backend/.env ubuntu@<IP>:~/backend.env
 ```
 
-The last line copies your settings (API key, Upstox token...) to your own server only.
+The last line copies your settings (API key, Upstox token, the Atlas `MONGODB_URL`...) to your own server only.
 
 On the server:
 
@@ -100,24 +96,7 @@ In `.env` on the server:
   `ant auth login` signs in one machine only and does not reach a server;
 - optional: `BACKEND_MEMORY=2g`.
 
-Also add `MONGO_PASSWORD=` (letters and digits, e.g. `openssl rand -hex 24`): the backend keeps its data in the
-compose's MongoDB.
-
-Put the data in before the backend starts for the first time: the dump goes into PostgreSQL, then it is copied into
-MongoDB:
-
-```bash
-cd ~/Backend
-docker compose up -d --wait market-agent-db market-agent-mongo
-docker exec -i market-agent-db pg_restore -U market_agent -d market_agent --no-owner < ~/market_agent.dump
-docker compose build market-agent
-docker compose run --rm --no-deps market-agent python -m app.copy_to_mongo
-```
-
-(If the laptop already runs on MongoDB, move that instead: `docker exec market-agent-mongo mongodump
--u market_agent -p <MONGO_PASSWORD> --authenticationDatabase admin --db market_agent --archive > ~/market_agent.archive`
-on the laptop, and `docker exec -i market-agent-mongo mongorestore -u market_agent -p <MONGO_PASSWORD>
---authenticationDatabase admin --archive < ~/market_agent.archive` on the server.)
+In Atlas -> Network Access, let the server's address (`<IP>`) in, or `0.0.0.0/0`.
 
 ## 4. Start it
 
@@ -136,7 +115,7 @@ curl https://<IP-DASHED>.sslip.io/health
 start; if `curl` complains about it, wait a minute (`docker logs market-agent-caddy` says what happened).
 
 Running traders start again by themselves (`TRADING_ENABLED` not set). Keep the laptop's backend stopped; to remove
-it there: `cd ~/Desktop/Orchestration/Backend && docker compose down` (its database volume stays).
+it there: `cd ~/Desktop/Orchestration/Backend && docker compose down` (the data stays in Atlas).
 
 ## 5. Connect the frontend
 
@@ -179,11 +158,11 @@ cd ~/Backend && $C up -d --build
 
 To go back: `docker tag market-agent-backend:before-update market-agent-backend:0.1.0 && $C up -d --no-build`.
 
-**Back up the database** now and then (`<MONGO_PASSWORD>` from `.env`):
+**Back up the database** now and then (the Atlas `MONGODB_URL` from `.env`; `mongodump` comes with MongoDB's
+Database Tools):
 
 ```bash
-docker exec market-agent-mongo mongodump -u market_agent -p <MONGO_PASSWORD> --authenticationDatabase admin \
-  --db market_agent --archive > ~/backup-$(date +%F).archive
+mongodump --uri "<MONGODB_URL>" --archive > ~/backup-$(date +%F).archive
 ```
 
 **Keep the free server.** Oracle may reclaim Always Free machines it sees as idle. Upgrading the account to Pay As You

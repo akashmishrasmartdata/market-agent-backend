@@ -1,4 +1,4 @@
-# On a server (e.g. Oracle Cloud): the backend and its database from docker-compose.yml, plus Caddy for HTTPS.
+# On a server (e.g. Oracle Cloud): the backend from docker-compose.yml (its data in MongoDB Atlas), plus Caddy for HTTPS.
 #   docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --build
 # The backend itself stays on 127.0.0.1:9400 of the server; only Caddy (ports 80 and 443) faces the internet.
 # Needs SITE_ADDRESS in .env (see deploy/ORACLE.md).

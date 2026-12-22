@@ -1,23 +1,21 @@
 """
-The backend's own database (MongoDB when MONGODB_URL is set, see app/mongo.py; else PostgreSQL in Docker, SQLite for a
-quick local run and tests): agents, schedules,
+The backend's own database, MongoDB Atlas (app/mongo.py; MONGODB_URL, see config): agents, schedules,
 conversations, the LLM spend, every prediction made (so it can be checked later against what happened), alerts,
 the paper portfolios and the autonomous trading agents (trading_*). It is separate from the SmartAgentic platform's database on purpose.
 
-Tables are created at start (create_all). A column added to an existing table later is added at start too, when it
-may be empty (add_missing_columns): no migration step to run. On MongoDB the models below are the schema: collections
-are made on first write, their indexes at start, and a field added later is simply missing (None) in older documents.
+The models below are the schema: each one is a MongoDB collection, its indexes are made at start, a missing database
+or collection is made at start too (init_db), and a field added later is simply missing (None) in older documents.
+SQLAlchemy only describes the models and builds the statements that app/mongo.py runs on MongoDB: no SQL database.
 """
 
 from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
-from pathlib import Path
 from typing import AsyncIterator, Optional
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, inspect, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from . import config
@@ -32,7 +30,7 @@ def now() -> datetime:
 
 
 def aware(dt: Optional[datetime]) -> Optional[datetime]:
-    """SQLite gives datetimes back without their timezone; every datetime stored here is UTC."""
+    """MongoDB gives datetimes back without their timezone; every datetime stored here is UTC."""
     return dt if dt is None or dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
@@ -450,69 +448,41 @@ class MarketEvent(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 
-_engine = None
-_sessions: Optional[async_sessionmaker] = None
 _mongo = None
 
 
+class DatabaseNotSet(RuntimeError):
+    pass
+
+
 def is_mongo() -> bool:
-    return bool(config.MONGODB_URL)
+    """Always: MongoDB Atlas is the only database (kept for the callers that still ask)."""
+    return True
 
 
 def mongo():
     """The MongoDB connection (app/mongo.py), made on first use."""
     global _mongo
     if _mongo is None:
+        if not config.MONGODB_URL:
+            raise DatabaseNotSet(
+                "No database: set MONGODB_URL (or MONGODB_URI) to the MongoDB Atlas connection string, in Backend/.env "
+                "or the host's environment (e.g. Render -> Environment), and start the backend again."
+            )
         from .mongo import MongoStore
 
         _mongo = MongoStore(config.MONGODB_URL, config.MONGODB_DB, Base)
     return _mongo
 
 
-def engine():
-    global _engine, _sessions
-    if _engine is None:
-        url = config.DATABASE_URL
-        if url.startswith("sqlite") and ":///" in url and ":memory:" not in url:
-            Path(url.split(":///", 1)[1]).parent.mkdir(parents=True, exist_ok=True)
-        _engine = create_async_engine(url, pool_pre_ping=not url.startswith("sqlite"))
-        _sessions = async_sessionmaker(_engine, expire_on_commit=False)
-    return _engine
-
-
 def sessions():
-    """Opens sessions: `async with db.sessions()() as s`. On MongoDB they run the same statements (app/mongo.py)."""
-    if is_mongo():
-        return mongo().session
-    engine()
-    return _sessions
-
-
-def add_missing_columns(conn) -> list:
-    """Adds the model's columns an older table lacks, when they may be empty (nullable): a new field needs no
-    migration step. Never drops or changes a column."""
-    insp = inspect(conn)
-    added = []
-    for table in Base.metadata.sorted_tables:
-        if not insp.has_table(table.name):
-            continue
-        have = {c["name"] for c in insp.get_columns(table.name)}
-        for col in table.columns:
-            if col.name in have or not col.nullable:
-                continue
-            kind = col.type.compile(dialect=conn.dialect)
-            conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN "{col.name}" {kind}'))
-            added.append(f"{table.name}.{col.name}")
-    return added
+    """Opens sessions: `async with db.sessions()() as s`; they run the SQLAlchemy statements on MongoDB (app/mongo.py)."""
+    return mongo().session
 
 
 async def init_db() -> None:
-    if is_mongo():
-        await mongo().init()
-        return
-    async with engine().begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(add_missing_columns)
+    """Checks the database at start: makes it and its missing collections, then the indexes (app/mongo.py)."""
+    await mongo().init()
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:
@@ -521,36 +491,18 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 
 
 def database_setup() -> Optional[dict]:
-    """On MongoDB: the database's name, whether it was already there when the backend started, and the collections
-    that start made (init_db). None on SQL databases."""
-    return _mongo.setup if is_mongo() and _mongo is not None else None
-
-
-def storage_warning() -> Optional[str]:
-    """Why the data is not being kept, when it is not: a SQLite file on a disk that is erased on every deploy."""
-    if is_mongo() or engine().dialect.name != "sqlite" or not config.EPHEMERAL_DISK:
-        return None
-    return (
-        "Your data is not being kept: this backend saves to a file on a disk that is erased on every deploy and "
-        "restart (Render's free plan), so traders, open trades and the trade history are lost each time. Connect a "
-        "lasting database (MONGODB_URL, e.g. MongoDB Atlas) in the backend's environment before trading."
-    )
+    """The database's name, whether it was already there when the backend started, and the collections that start
+    made (init_db); None before init_db ran."""
+    return _mongo.setup if _mongo is not None else None
 
 
 async def ping() -> None:
     """Raises when the database cannot be reached (for /health)."""
-    if is_mongo():
-        await mongo().ping()
-        return
-    async with sessions()() as s:
-        await s.execute(text("SELECT 1"))
+    await mongo().ping()
 
 
 async def dispose() -> None:
-    global _engine, _sessions, _mongo
-    if _engine is not None:
-        await _engine.dispose()
-    _engine, _sessions = None, None
+    global _mongo
     if _mongo is not None:
         await _mongo.close()
     _mongo = None

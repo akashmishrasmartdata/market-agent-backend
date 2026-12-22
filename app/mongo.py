@@ -1,6 +1,5 @@
 """
-MongoDB storage for the models in db.py, used when MONGODB_URL is set (otherwise SQLAlchemy runs them on SQL as
-before).
+MongoDB (Atlas) storage for the models in db.py: the backend's only database (MONGODB_URL).
 
 The code reads and writes the database through SQLAlchemy's session API and statements. This module runs those same
 statements on MongoDB, so the trading, learning, alert and agent code is identical for both databases:
@@ -382,7 +381,7 @@ class Expr:
 
 
 def _sort_rows(items: List[Any], keys: List[Tuple[Any, bool]]) -> List[Any]:
-    """Sorts by several keys (key function, descending), NULLs last going up and first going down (as PostgreSQL)."""
+    """Sorts by several keys (key function, descending), NULLs last going up and first going down."""
     for key, desc in reversed(keys):
         # (is NULL, value): going up the NULLs come last; reversed (going down) they come first
         items.sort(key=lambda it, key=key: (key(it) is None, key(it)), reverse=desc)

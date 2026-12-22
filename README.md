@@ -180,7 +180,7 @@ outside the activity log, and at 15:20 they were squared off at the last prices 
   charges in R with their 90% range, the clean trades apart from those held through a data gap or still waiting for a
   price, drawdown, per strategy and market regime, how many trades it takes to show a 0.1R edge (about 270 when a
   trade's spread is 1R), and the verdict against the run's own pass marks.
-On Render the backend is on SQLite until `MONGODB_URL` is set, so a long run there loses its data at each restart.
+The data is in MongoDB Atlas, so a long run keeps it across restarts and deploys.
 
 **AI-enhanced against traditional (16 Dec, Phase 9).** `app/trading/versus.py` (`POST /v1/trading/versus`, outside the
 busy hours; Learning -> "AI-enhanced against traditional") backtests every intraday strategy on the same bars as plain
@@ -783,22 +783,22 @@ them apart. All of this is tested only against a made-up Upstox.
 
 ## Run it
 
-**Docker** (with its own MongoDB):
+**Docker** (the data in MongoDB Atlas):
 
 ```bash
-cp .env.example .env    # BACKEND_API_KEY, MONGO_PASSWORD, POSTGRES_PASSWORD, ML_SERVER_URL, ANTHROPIC_API_KEY
+cp .env.example .env    # BACKEND_API_KEY, MONGODB_URL (Atlas), ML_SERVER_URL, ANTHROPIC_API_KEY
 docker compose up -d --build
 curl http://127.0.0.1:9400/health
 ```
 
-`docker compose logs -f market-agent` follows the log; `docker compose down` stops it and keeps the databases (their
-volumes); `docker compose down -v` deletes the databases too. The API listens on `127.0.0.1:9400` only. An ML server on
+`docker compose logs -f market-agent` follows the log; `docker compose down` stops it (the data stays in Atlas). The
+API listens on `127.0.0.1:9400` only. An ML server on
 the same machine is `ML_SERVER_URL=http://host.docker.internal:<port>`, and it must listen on Docker's bridge address
 (`--host 172.17.0.1`), not on `127.0.0.1`. In Docker, Claude needs `ANTHROPIC_API_KEY`: `ant auth login` signs in
 this machine only and is not copied into containers.
 
 **On a server** (HTTPS in front, e.g. Oracle Cloud's free tier in Mumbai): `docker-compose.server.yml` adds Caddy
-for a free, self-renewing certificate; `deploy/ORACLE.md` walks through it step by step, moving the data included.
+for a free, self-renewing certificate; `deploy/ORACLE.md` walks through it step by step.
 
 **On Render's free plan** a service sleeps after 15 minutes without requests, and the traders, schedules and alerts
 stop with it. The backend therefore calls its own public `/ping` every 10 minutes (`KEEP_AWAKE_MINUTES`), through the
@@ -806,41 +806,21 @@ address Render gives it (`RENDER_EXTERNAL_URL`), so the call counts as a visit; 
 It cannot wake a service that is already asleep (after a Render restart the first request does). Render's 750 free
 hours a month cover one service running all month (744 hours), not two.
 
-**The database.** With `MONGODB_URL` set, every table is a MongoDB collection (`app/mongo.py` runs the same queries
-there) and `DATABASE_URL` is not used; `/health` shows `"database_kind": "mongodb"`. In Docker that is the compose's
-own MongoDB container (volume `market-agent-mongo`, password `MONGO_PASSWORD`, on `127.0.0.1:27019` of the machine
-only), unless `.env` sets another `MONGODB_URL`. Without Docker and without `MONGODB_URL`: SQLite in `./data`.
-Nothing has to be made in Atlas by hand: at every start the backend checks the database named in the URL (else
-`MONGODB_DB`, default `market_agent`) and makes it when it is missing, with every collection and index. The log says
-which ("did not exist: made it now" or "found"), and `/health` shows it under `database_setup`.
-
-**From PostgreSQL to MongoDB, once.** The data from before MongoDB stays in the PostgreSQL container. Copy it before
-the backend first starts on the empty MongoDB (a backend that finds no agent creates the default one). The copy reads
-PostgreSQL, never changes it, and stops if MongoDB already holds data (`--merge` adds to it, same id = replaced;
-`--check` only counts):
-
-```bash
-docker compose build market-agent
-docker compose stop market-agent
-docker compose up -d --wait market-agent-mongo
-docker compose run --rm --no-deps market-agent python -m app.copy_to_mongo
-docker compose up -d market-agent
-```
-
-Without Docker: `COPY_FROM=<the SQL database URL> MONGODB_URL=<...> .venv/bin/python -m app.copy_to_mongo`.
-
-**MongoDB Atlas** (or any MongoDB on the internet) is the way for a host that runs no containers of yours, such as
-Render: the compose's MongoDB lives on its own machine only. In Atlas: a cluster (the free M0 holds 512 MB; this
-backend's data is a few MB), a database user, and under Network Access the addresses that connect (Render has no
-fixed address: `0.0.0.0/0`, the password then protects it). Put the string from Connect -> Drivers in `MONGODB_URL`,
-copy the data in as above, then give Render the same `MONGODB_URL`.
+**The database: MongoDB Atlas only.** Every model in `app/db.py` is a collection (`app/mongo.py` runs the backend's
+SQLAlchemy statements on MongoDB; there is no SQL database). The connection string from Atlas -> Connect -> Drivers
+goes in `MONGODB_URL` (or `MONGODB_URI`), in `.env` or the host's environment (Render -> Environment); the database is
+the one named in it, else `MONGODB_DB` (or `MONGODB_DB_NAME`, default `market_agent`). Without it the backend does not
+start. Atlas -> Network Access must let the backend in (Render has no fixed address: `0.0.0.0/0`, the password then
+protects it). Nothing has to be made in Atlas by hand: at every start the backend checks the database and makes it
+when it is missing, with every collection and index. The log says which ("did not exist: made it now" or "found"),
+and `/health` shows `"database_kind": "mongodb"` and the check under `database_setup`.
 
 Only one backend per database may run the background work (schedules, alerts, paper orders, the traders): any
 other backend on the same database gets `SCHEDULER_ENABLED=off`. Schedules are claimed safely by several backends,
 but the traders and the paper portfolios' locks are per process. Times are kept to the millisecond (MongoDB's
 precision).
 
-**Without Docker** (SQLite in `./data`):
+**Without Docker** (`MONGODB_URL` in `.env` as above):
 
 ```bash
 python3.11 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
@@ -862,18 +842,11 @@ watchlist scan, the assistant, the track record, model validation, agents). Its 
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q
+TEST_MONGODB_URL=mongodb://127.0.0.1:27018 .venv/bin/python -m pytest -q
 ```
 
-The tests use fakes for Yahoo, the news, the ML server and the LLM, so they make no network calls. They run on
-SQLite; to run them on PostgreSQL, point `TEST_DATABASE_URL` at an empty test database (its tables are dropped):
-
-```bash
-TEST_DATABASE_URL=postgresql+asyncpg://user:password@127.0.0.1:5432/market_agent_test .venv/bin/python -m pytest -q
-```
-
-On MongoDB, `TEST_MONGODB_URL` points at a server (each run uses, then drops, a database of its own; the raw-SQL test
-is skipped, and the copy from SQL runs only here):
+The tests use fakes for Yahoo, the news, the ML server and the LLM, so they make no network calls. They need a MongoDB
+server in `TEST_MONGODB_URL` (each run uses, then drops, a database of its own; never point it at Atlas):
 
 ```bash
 docker run -d --name market-agent-mongo-test -p 127.0.0.1:27018:27017 mongo:8

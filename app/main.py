@@ -94,8 +94,6 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
         elif setup:
             logger.info("MongoDB database '%s' found (%d collections missing were made now)",
                         setup["database"], len(setup["made_now"]))
-        if db.storage_warning():
-            logger.error(db.storage_warning())
         await validation.mark_interrupted()
         if config.SEED_DEFAULT_AGENT:
             await seed_default_agent()
@@ -182,9 +180,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             "ok": database == "ok",
             "version": config.VERSION,
             "database": database,
-            "database_kind": "mongodb" if db.is_mongo() else db.engine().dialect.name,
-            "database_warning": db.storage_warning(),
-            "database_setup": db.database_setup(),  # MongoDB: name, existed at start, collections made at start
+            "database_kind": "mongodb",
+            "database_setup": db.database_setup(),  # name, existed at start, collections made at start
             "ml_server": ml,
             "llm": llm,
             "market_data": services.market.describe() if hasattr(services.market, "describe") else {"provider": "unknown"},

@@ -510,12 +510,3 @@ def test_yahoo_refusing_a_cloud_server_is_one_plain_warning_not_a_flood(caplog):
     assert sum("Yahoo Finance refuses requests from this server" in t for t in texts) == 1  # said once
     assert "some other yfinance problem" in texts  # other errors still show
     assert f.count == 20 and f.note()["refused"] == 20
-
-
-def test_hosting_services_database_addresses_work_with_asyncpg():
-    from app.config import database_url
-
-    assert database_url("postgres://u:p@dpg-x.oregon-postgres.render.com/db") == "postgresql+asyncpg://u:p@dpg-x.oregon-postgres.render.com/db"
-    assert database_url("postgresql://u:p@ep-x.neon.tech/db?sslmode=require&channel_binding=require") == "postgresql+asyncpg://u:p@ep-x.neon.tech/db?ssl=require"
-    assert database_url("postgresql+asyncpg://u:p@market-agent-db:5432/market_agent") == "postgresql+asyncpg://u:p@market-agent-db:5432/market_agent"
-    assert database_url("sqlite+aiosqlite:///./data/x.db") == "sqlite+aiosqlite:///./data/x.db"

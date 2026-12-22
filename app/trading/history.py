@@ -17,7 +17,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def aware(dt: Optional[datetime]) -> Optional[datetime]:
-    """A time with its zone (SQLite gives UTC times back without one)."""
+    """A time with its zone (MongoDB gives UTC times back without one)."""
     if dt is None:
         return None
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
