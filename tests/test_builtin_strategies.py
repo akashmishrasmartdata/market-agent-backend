@@ -1,4 +1,4 @@
-"""The 27 built-in strategies checked (the outside review's phase 6; the two of the single strategy, ATPS, since 17 Dec).
+"""The built-in strategies checked (27 original; the 19 library templates of 22 Dec where noted) (the outside review's phase 6; the two of the single strategy, ATPS, since 17 Dec).
 
 - Each one's rules are its description: every condition of every rule, computed again with the reference calculations
   of tests/indicator_refs.py (no code shared with the trading engine), equals the strategy's own, bar by bar; and the
@@ -373,7 +373,15 @@ def _clauses(rule: dict) -> list:
     return rule["all"] if "all" in rule else [rule]
 
 
-@pytest.mark.parametrize("sid", list(strategies.BUILTINS))
+# The predefined library's templates (app/intelligence/library.py) read the intelligence engines' own detectors, which
+# tests/indicator_refs.py does not compute again: their rules are checked in tests/test_intelligence.py (conditions
+# exercised, causal, the engines' own unit tests); the mirror and the backtest checks below cover them too.
+from app.intelligence.library import TEMPLATES as _LIBRARY  # noqa: E402
+
+ORIGINAL = [k for k in strategies.BUILTINS if k not in _LIBRARY]
+
+
+@pytest.mark.parametrize("sid", ORIGINAL)
 def test_each_rule_is_its_description(sid):
     sd = strategies.builtin(sid)
     f = frame_for(sd)
@@ -399,7 +407,7 @@ def test_the_conditions_are_exercised():
     """The comparison above is only worth something where the conditions take both values: each holds somewhere and
     fails somewhere on the test bars (the live facts excepted: known on the last bar only)."""
     never = []
-    for sid in strategies.BUILTINS:
+    for sid in ORIGINAL:
         sd = strategies.builtin(sid)
         if sd.live_only:
             continue
@@ -419,7 +427,18 @@ _PAIRS = [(("bbands", "lower"), ("bbands", "upper")), (("donchian", "upper"), ("
           (("bullish_engulfing", "signal"), ("bearish_engulfing", "signal")), (("tweezer_bottom", "signal"), ("tweezer_top", "signal")),
           (("structure", "bos_up"), ("structure", "bos_down")), (("structure", "choch_up"), ("structure", "choch_down")),
           (("flag", "breakout_up"), ("flag", "breakout_down")), (("flag", "flag_low"), ("flag", "flag_high")),
-          (("head_shoulders", "break_up"), ("head_shoulders", "break_down")), (("divergence", "bearish"), ("divergence", "bullish"))]
+          (("head_shoulders", "break_up"), ("head_shoulders", "break_down")), (("divergence", "bearish"), ("divergence", "bullish")),
+          # the intelligence engines' detectors (the library's templates)
+          (("smc", "mss_up"), ("smc", "mss_down")), (("smc_blocks", "bull_retest"), ("smc_blocks", "bear_retest")),
+          (("smc_blocks", "bull_bottom"), ("smc_blocks", "bear_top")), (("fvg_zones", "bull_retest"), ("fvg_zones", "bear_retest")),
+          (("fvg_zones", "ifvg_bull_retest"), ("fvg_zones", "ifvg_bear_retest")), (("fvg_zones", "near_bull_bottom"), ("fvg_zones", "near_bear_top")),
+          (("fvg_zones", "ifvg_bull_bottom"), ("fvg_zones", "ifvg_bear_top")), (("liquidity", "ssl_swept"), ("liquidity", "bsl_swept")),
+          (("liquidity", "eql_swept"), ("liquidity", "eqh_swept")), (("vp", "val"), ("vp", "vah")),
+          (("price_action", "retest_up"), ("price_action", "retest_down")), (("price_action", "false_down"), ("price_action", "false_up")),
+          (("price_action", "breakout_level"), ("price_action", "breakdown_level")), (("double_top_bottom", "double_bottom"), ("double_top_bottom", "double_top")),
+          (("pin_bar_bull", "signal"), ("pin_bar_bear", "signal")), (("sr_zones", "room_down_atr"), ("sr_zones", "room_up_atr")),
+          (("day", "high"), ("day", "low")), (("supply_demand", "in_demand"), ("supply_demand", "in_supply")),
+          (("supply_demand", "demand_fresh"), ("supply_demand", "supply_fresh")), (("supply_demand", "demand_low"), ("supply_demand", "supply_high"))]
 PAIR = {**dict(_PAIRS), **{b: a for a, b in _PAIRS}}
 SIGNED = {("roc", "value"), ("ema_slope", "pct"), ("ema_slope", "atr"), ("ma_dist", "atr"), ("ma_dist", "pct"), ("squeeze", "momentum"),
           ("structure", "trend"), ("supertrend", "direction"), ("day", "change_pct"), ("macd", "macd"), ("macd", "signal"), ("macd", "hist"),
@@ -428,6 +447,8 @@ CENTRED = {("rsi", "value"): 100.0, ("ctx", "model_prob_up"): 1.0}  # mirrored: 
 SWAPPED = {("adx", "plus_di"), ("adx", "minus_di")}  # mirrored: the other one, not negated
 SAME = {("adx", "adx"), ("rvol", "value"), ("rvol_tod", "value"), ("volume_z", "value"), ("price", "body_pct"), ("squeeze", "fired")}
 DISCRETE = {("supertrend", "direction"), ("structure", "trend")}  # +1 / -1: "is" means above 0
+# Distances that are both positive, one each way: the mirror reads the other one against the same number.
+PAIRED_VALUE = {("sr_zones", "room_down_atr"), ("sr_zones", "room_up_atr")}
 # A formula's mirror, written out (checked on a market turned upside down: test_the_formula_mirrors_hold): the value is
 # the same on the mirror image, so the comparison stays.
 FORMULA_MIRROR = {"(lowest(low, 6) - ema(21)) / atr(14)": "(ema(21) - highest(high, 6)) / atr(14)",
@@ -445,6 +466,8 @@ def _key(o: dict):
 
 def _other(o: dict) -> dict:
     k = _key(o)
+    if o.get("add_atr"):  # a price level offset by some ATR: offset the other way on the mirror image
+        o = {**o, "add_atr": -o["add_atr"]}
     if k in PAIR:
         return {**o, "ind": PAIR[k][0], "out": PAIR[k][1]}
     return o
@@ -486,6 +509,8 @@ def mirror(c: dict) -> dict:
         x = right["value"]
         if k in SAME:
             return c
+        if k in PAIRED_VALUE:
+            return {"left": _other(left), "op": op, "right": right}
         if k in SIGNED:
             return {"left": left, "op": FLIP[op], "right": {"value": -x}}
         if k in CENTRED:
@@ -580,7 +605,7 @@ def test_each_builtin_runs_without_look_ahead_and_with_sound_levels(sid):
 
 
 def test_every_builtin_is_counted():
-    assert len(strategies.BUILTINS) == 27
+    assert len(strategies.BUILTINS) == 27 + len(_LIBRARY) == 46
     assert list(strategies.BUILTINS)[:2] == list(strategies.ATPS_IDS) and set(strategies.ATPS_IDS) <= set(strategies.INTRADAY_BUILTINS)
     assert set(strategies.INTRADAY_BUILTINS) | set(strategies.SWING_BUILTINS) == set(strategies.BUILTINS)
     assert {k for k in strategies.BUILTINS if strategies.builtin(k).live_only} == {"ai-prediction", "news-momentum"}

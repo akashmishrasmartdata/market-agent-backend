@@ -34,6 +34,7 @@ import numpy as np
 from . import atps, costs, plan as planner, regime as regimes
 from .indicators import Frame, snapshot
 from .strategy import StrategyDef
+from ..intelligence import stop_check
 
 EOD_MINUTE = 15 * 60 + 20  # positions are closed by 15:20 IST
 IST_OFFSET = 19800
@@ -244,6 +245,11 @@ def simulate(sd: StrategyDef, f: Frame, cfg: BtConfig, tape: Optional[Tape] = No
             ps, ptg, _ = sd.levels(f, i, side, trig)
             if ps is not None and sgn * (trig - ps) > 0:
                 pre, pstop, ptarget = trig, ps, ptg
+        blocked = sd.level_block(f, i, side, pre, pstop, ptarget) if sd.mandatory else []
+        if blocked:  # a mandatory engine that judges the levels (support / resistance before the target), as live
+            counts["intelligence: levels"] = counts.get("intelligence: levels", 0) + 1
+            i += 1
+            continue
         qscore = None
         if sd.quality is not None:
             # The single strategy's quality score, as live; the AI part only when the models' past answers are known
@@ -425,7 +431,9 @@ def simulate(sd: StrategyDef, f: Frame, cfg: BtConfig, tape: Optional[Tape] = No
         risk_rupees = risk * qty0
         mfe = max((p_[0] for p_ in path), default=0.0)
         mae = min((p_[1] for p_ in path), default=0.0)
+        sc = stop_check.check(f, i, side, entry, stop)  # report only: the stop against the structure (never moved)
         trades.append({
+            "stop_check": {"verdict": sc["verdict"], "inside_atr": sc["inside_atr"]},
             "symbol": f.symbol, "side": side, "signal_time": int(f.t[i]), "entry_time": int(f.t[e]), "exit_time": int(f.t[j]) + f.interval * 60,
             "entry": _f(entry), "stop": _f(stop), "target": _f(target), "exit": _f(exit_px), "reason": reason, "qty": int(qty0),
             "gross": _f(gross, 2), "charges": _f(fees, 2), "net": _f(net, 2), "r": _f(net / risk_rupees), "risk_rupees": _f(risk_rupees, 2),

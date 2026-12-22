@@ -239,7 +239,8 @@ LOCKS = [
     ("plan", "the target stays 2R and the hold is not extended (no adaptive plan); the best signals by quality score get the slots"),
     ("use_models", "the AI models validate every signal (they never trade on their own)"),
     ("llm_mode", "no LLM note on every trade (the morning outlook and evening review stay)"),
-    ("unvalidated", "until its backtest validates it, a strategy paper-trades at half size"),
+    ("unvalidated", "only an approved version of the master strategy paper-trades on its own; every other switched-on strategy "
+                    "is watched in shadow only (its would-be trades recorded, none placed)"),
 ]
 
 

@@ -11,6 +11,7 @@ live gate is open (see /governance); nothing here places a real order by itself.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -575,16 +576,41 @@ async def _live_stats() -> Dict[str, dict]:
     return {k: {"trades": v["trades"], "win_rate": round(v["wins"] / v["trades"], 3), "avg_r": round(v["sum_r"] / v["trades"], 3)} for k, v in out.items()}
 
 
+async def _approved() -> dict:
+    return await store.Cache().get(discovery.APPROVED_KEY) or {}
+
+
+def _out(r, live: Optional[dict], approved: dict) -> dict:
+    """A strategy as the pages show it, with what it may do (discovery.permission): paper-trade on its own, or shadow only."""
+    out = store.strategy_out(r, live)
+    out["governance"] = discovery.permission(r, approved, bool(config.REQUIRE_VALIDATED_STRATEGY))
+    return out
+
+
 @router.get("/strategies")
 async def list_strategies() -> dict:
     rows = await store.load_strategies()
     live = await _live_stats()
+    approved = await _approved()
     order = list(strategies.BUILTINS)
     items = sorted(rows.values(), key=lambda r: (r.source == "builtin", order.index(r.id) if r.id in order else 0, r.created_at or datetime.min))
-    return {"strategies": [store.strategy_out(r, live.get(r.id)) for r in items],
-            # On a single-strategy server only the switched-on ones trade (one or several; none = no new trades); the
-            # others stay for research (backtests, the lab).
-            "single_strategy": config.SINGLE_STRATEGY, "trades_with": [r.id for r in items if store.is_on(r)] if config.SINGLE_STRATEGY else None}
+    outs = [_out(r, live.get(r.id), approved) for r in items]
+    return {"strategies": outs,
+            # On a single-strategy server only the switched-on ones are read by the traders (one or several; none = no new
+            # trades); of those, only an approved version of the master strategy paper-trades, the rest are watched in
+            # shadow only. The others stay for research (backtests, the lab).
+            "single_strategy": config.SINGLE_STRATEGY, "trades_with": [r.id for r in items if store.is_on(r)] if config.SINGLE_STRATEGY else None,
+            "paper_trades_with": [o["id"] for o in outs if o["governance"]["mode"] == "paper" and o.get("trading")] if config.SINGLE_STRATEGY else None,
+            "shadow_only": [o["id"] for o in outs if o["governance"]["mode"] == "shadow"] if config.SINGLE_STRATEGY else None,
+            "validated_gate": bool(config.REQUIRE_VALIDATED_STRATEGY), "master": list(atps.IDS)}
+
+
+@router.get("/strategies/{sid}/shadow")
+async def strategy_shadow(sid: str, limit: int = 200) -> dict:
+    """Shadow monitoring: the would-be trades of this strategy while it was switched on without permission to paper-trade
+    (kept apart from the paper portfolio), with their record in R after estimated costs."""
+    rows = await store.Cache().get(store.SHADOW_KEY + sid) or []
+    return {"strategy": sid, "summary": store.shadow_summary(rows), "trades": rows[-max(1, min(limit, store.SHADOW_KEEP)):][::-1]}
 
 
 @router.get("/atps")
@@ -595,7 +621,8 @@ async def atps_info() -> dict:
     rows = await store.load_strategies(list(atps.IDS))
     live = await _live_stats()
     out = atps.summary(config.SINGLE_STRATEGY)
-    out["strategies"] = [store.strategy_out(rows[k], live.get(k)) for k in atps.IDS if k in rows]
+    approved = await _approved()
+    out["strategies"] = [_out(rows[k], live.get(k), approved) for k in atps.IDS if k in rows]
     return out
 
 
@@ -626,7 +653,7 @@ async def create_strategy(body: StrategyIn) -> dict:
         s.add(row)
         await store.add_version(s, row, "written from your description" if body.source == "words" else "created")
         await s.commit()
-    return store.strategy_out(row)
+    return _out(row, None, await _approved())
 
 
 @router.get("/strategies/{sid}")
@@ -634,7 +661,7 @@ async def get_strategy(sid: str) -> dict:
     rows = await store.load_strategies([sid])
     if sid not in rows:
         raise HTTPException(404, "That strategy does not exist (deleted?).")
-    return store.strategy_out(rows[sid], (await _live_stats()).get(sid))
+    return _out(rows[sid], (await _live_stats()).get(sid), await _approved())
 
 
 @router.put("/strategies/{sid}")
@@ -655,7 +682,7 @@ async def update_strategy(sid: str, body: StrategyIn) -> dict:
             row.definition, row.name, row.backtest = new, sd.name, None  # changed rules need a new backtest
             await store.add_version(s, row, body.why or "edited")
         await s.commit()
-    return store.strategy_out(row)
+    return _out(row, None, await _approved())
 
 
 @router.get("/strategies/{sid}/versions")
@@ -686,7 +713,7 @@ async def restore_version(sid: str, version: int) -> dict:
         row.definition, row.name, row.backtest = sd.model_dump(mode="json"), sd.name, v.backtest
         await store.add_version(s, row, f"restored version {version}")
         await s.commit()
-    return store.strategy_out(row)
+    return _out(row, None, await _approved())
 
 
 @router.delete("/strategies/{sid}", status_code=204)
@@ -739,16 +766,20 @@ async def backtest_strategy(sid: str, body: BacktestIn, request: Request) -> dic
 
 class SwitchIn(BaseModel):
     on: bool
-    # Switching on a strategy whose backtest has not validated it: the owner saw that it paper-trades at half size.
+    # Switching on a strategy that may not paper-trade on its own: the owner saw that it is watched in shadow only.
     confirm: bool = False
 
 
 @router.post("/strategies/{sid}/trading")
 async def switch_strategy(sid: str, body: SwitchIn, request: Request) -> dict:
-    """The owner's On / Off switch (single-strategy server): only switched-on strategies trade, one or several. Switching
-    one off stops its new trades; a position it holds is still managed and closed by its own exit rules."""
+    """The owner's On / Off switch (single-strategy server): the traders read only switched-on strategies, one or several.
+    Of those, only an approved version of the master strategy paper-trades on its own; the others are watched in shadow
+    only (discovery.permission). Switching one off stops its new trades; a position it holds is still managed and closed
+    by its own exit rules."""
     if not config.SINGLE_STRATEGY:
         raise HTTPException(409, "This server trades every active strategy: use Pause / Activate instead of the switch.")
+    approved = await _approved()
+    gate = bool(config.REQUIRE_VALIDATED_STRATEGY)
     async with db.sessions()() as s:
         row = await s.get(db.TradingStrategy, sid)
         if row is None:
@@ -757,7 +788,11 @@ async def switch_strategy(sid: str, body: SwitchIn, request: Request) -> dict:
             why = store.switch_refusal(row)
             if why:
                 raise HTTPException(409, f"{row.name} cannot trade: {why}.")
-            if not store.is_validated(row) and not body.confirm:
+            perm = discovery.permission(SimpleNamespace(id=row.id, version=row.version, trading=True, backtest=row.backtest), approved, gate)
+            if perm["mode"] != "paper" and not body.confirm:
+                raise HTTPException(409, f"{row.name} may not paper-trade on its own ({perm['why']}) It would be watched in shadow only. "
+                                         "Confirm to switch it on for shadow monitoring.")
+            if perm["mode"] == "paper" and not store.is_validated(row) and not gate and not body.confirm:
                 verdict = (row.backtest or {}).get("verdict") or "never backtested"
                 raise HTTPException(409, f"{row.name} is not validated ({verdict}): it would paper-trade at half size. Confirm to switch it on anyway.")
             row.trading, row.status, row.status_note = True, "active", ""
@@ -767,10 +802,10 @@ async def switch_strategy(sid: str, body: SwitchIn, request: Request) -> dict:
     m = _mgr(request)
     for tr in m.live.values():
         tr._strats_at = 0.0  # the traders read the switches again on their next scan, not in 30 s
-    verdict = (row.backtest or {}).get("verdict") or "never backtested"
+    perm = discovery.permission(row, approved, gate)
     await m.gov.audit("strategy_on" if body.on else "strategy_off", sid,
-                      f"{row.name} switched {'on' if body.on else 'off'} for trading" + (f" (not validated: {verdict}; half-size paper test)" if body.on and not store.is_validated(row) else ""))
-    return store.strategy_out(row, (await _live_stats()).get(sid))
+                      f"{row.name} switched {'on' if body.on else 'off'} for trading" + (f" ({perm['status'].replace('_', ' ')}: {perm['mode']})" if body.on else ""))
+    return _out(row, (await _live_stats()).get(sid), approved)
 
 
 _UNIVERSE: Dict[int, Any] = {}
@@ -845,7 +880,7 @@ async def strategy_markets(sid: str, body: MarketsIn, request: Request) -> dict:
     except strategies.StrategyError:
         instruments = "both"
     await m.gov.audit("strategy_markets", sid, f"{row.name} trades {markets_mod.text(markets_mod.of(row), instruments)}")
-    return store.strategy_out(row, (await _live_stats()).get(sid))
+    return _out(row, (await _live_stats()).get(sid), await _approved())
 
 
 @router.post("/strategies/{sid}/{action}")
@@ -865,7 +900,7 @@ async def strategy_status(sid: str, action: Literal["pause", "activate", "reset"
             row.status = "paused" if action == "pause" else "active"
             row.status_note = "paused by you" if action == "pause" else ""
         await s.commit()
-    return store.strategy_out(row)
+    return _out(row, None, await _approved())
 
 
 class DraftIn(BaseModel):

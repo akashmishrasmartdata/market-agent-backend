@@ -169,6 +169,35 @@ def is_validated(r: Any) -> bool:
     return (getattr(r, "backtest", None) or {}).get("verdict") == "validated"
 
 
+# Shadow monitoring (engine.needs_validation): the would-be trades of the switched-on strategies that may not paper-trade
+# on their own, kept apart from the paper portfolio and its trades (newest last, at most SHADOW_KEEP per strategy).
+SHADOW_KEY = "governance:shadow:"  # + strategy id
+SHADOW_KEEP = 2000
+
+
+async def add_shadow_trades(cache: "Cache", sid: str, agent_id: Optional[str], rows: List[dict]) -> None:
+    key = SHADOW_KEY + sid
+    have = await cache.get(key) or []
+    for r in rows:
+        have.append({k: r.get(k) for k in ("symbol", "side", "day", "entry_minute", "timeframe", "r", "cost_r", "rr", "exit_reason",
+                                             "label_target_first", "regime")} | {"agent": agent_id, "version": r.get("version")})
+    await cache.put(key, have[-SHADOW_KEEP:])
+
+
+def shadow_summary(rows: List[dict]) -> dict:
+    """The shadow record in R after costs (the cost of each would-be trade, in R, taken off its result)."""
+    net = [float(r["r"]) - float(r.get("cost_r") or 0) for r in rows if r.get("r") is not None]
+    wins = [x for x in net if x > 0]
+    losses = [-x for x in net if x < 0]
+    days = sorted({r.get("day") for r in rows if r.get("day")})
+    return {"trades": len(net), "sessions": len(days), "from": days[0] if days else None, "to": days[-1] if days else None,
+            "win_rate": round(len(wins) / len(net), 4) if net else None, "avg_net_r": round(sum(net) / len(net), 4) if net else None,
+            "total_net_r": round(sum(net), 3) if net else None,
+            "profit_factor": round(sum(wins) / sum(losses), 3) if losses and wins else (None if not net else (0.0 if not wins else None)),
+            "note": "Would-be trades of a strategy watched in shadow only: never placed, so no fill, slippage or queue is real. "
+                    "In R after the estimated costs; not a validation."}
+
+
 def switch_refusal(r: Any, sd: Optional[strategies.StrategyDef] = None) -> Optional[str]:
     """Why this strategy may not be switched on (None: it may)."""
     if sd is None:
@@ -208,7 +237,15 @@ def strategy_out(r: db.TradingStrategy, live: Optional[dict] = None) -> dict:
         "description": r.definition.get("description", ""), "rules": sd.rules_text() if sd else None, "live_only": bool(sd and sd.live_only),
         "error": err, "backtest": bt or None, "verdict": bt.get("verdict") if bt else ("live only" if sd and sd.live_only else "not tested"),
         "live": live, "updated_at": r.updated_at.isoformat() if r.updated_at else None, "version": r.version,
+        # The predefined library's code and concept (app/intelligence/library.py), and how it uses each intelligence engine.
+        "library": _library().get(r.id), "intelligence": dict(sd.intelligence) if sd else {}, "intelligence_tf": sd.intelligence_tf if sd else None,
     }
+
+
+def _library() -> dict:
+    from ..intelligence.library import BY_ID  # here: the intelligence package imports the trading modules
+
+    return BY_ID
 
 
 # --- learning samples ------------------------------------------------------------------------------------------------------

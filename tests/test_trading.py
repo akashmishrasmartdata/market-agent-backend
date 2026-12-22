@@ -353,7 +353,8 @@ def test_api(client):
     r = client.post("/v1/trading/agents", json={"name": "Desk 1"}, headers=KEY)
     assert r.status_code == 201
     aid = r.json()["id"]
-    assert set(r.json()["settings"]["strategies"]) == set(strategies.INTRADAY_BUILTINS)
+    # a new trader follows the intraday built-ins, not the predefined library's templates (research only, switched off)
+    assert set(r.json()["settings"]["strategies"]) == set(strategies.DEFAULT_INTRADAY) and set(strategies.DEFAULT_INTRADAY) < set(strategies.INTRADAY_BUILTINS)
     r = client.post(f"/v1/trading/agents/{aid}/start", headers=KEY)
     assert r.status_code == 409 and "UPSTOX_ACCESS_TOKEN" in r.json()["detail"]
     assert client.get(f"/v1/trading/agents/{aid}", headers=KEY).json()["live_problem"]
@@ -439,7 +440,9 @@ def test_multi_timeframe_strategy_checks_and_text():
     text = sd.rules_text()["buy_when"]
     assert "EMA(20) (15m)" in text and "(1h)" in text and "EMA(9) (5m)" not in text
     from app.trading.engine import keep_bars
-    assert keep_bars(sd) == 12 * 150
+    from app.trading.engine import MAX_KEEP_BARS
+
+    assert keep_bars(sd) == MAX_KEEP_BARS  # an hourly chart's 90 sessions (22 Dec 2026 review), capped
     try:
         strategies.parse({**d, "long_entry": {"left": "close", "op": "gt", "right": {"ind": "ema", "tf": "1m"}}})
         raise AssertionError("a shorter chart must be refused")

@@ -53,6 +53,7 @@ from .routes import insights as insights_routes
 from .routes import market as market_routes
 from .routes import paper as paper_routes
 from .routes import research as research_routes
+from .routes import intelligence as intelligence_routes
 from .routes import trading as trading_routes
 from .routes import validation as validation_routes
 from .routes.agents import new_schedule
@@ -108,6 +109,13 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             if w:
                 w.start()
         app.state.alerts, app.state.paper = engine, worker
+        recorder = None
+        if run_scheduler and config.OPTIONS_RECORDER and getattr(services, "options", None) is not None:
+            from .intelligence.options_recorder import Recorder
+
+            recorder = Recorder(services.options, services.market, trading_store.Cache())
+            recorder.start()
+        app.state.options_recorder = recorder
         await trading_store.ensure_builtins()
         await services.events.seed_official()  # the verified RBI / CPI / GDP dates
         if run_scheduler:
@@ -125,6 +133,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
         finally:
             if awake:
                 await awake.stop()
+            if recorder:
+                await recorder.stop()
             await trading.shutdown()
             await services.events.stop()
             for w in (engine, worker):
@@ -202,6 +212,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.include_router(alerts_routes.router)
     app.include_router(paper_routes.router)
     app.include_router(research_routes.router)
+    app.include_router(intelligence_routes.router)
     app.include_router(trading_routes.router)
     app.include_router(events_routes.router)
     app.include_router(insights_routes.router)

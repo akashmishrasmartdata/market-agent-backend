@@ -5,12 +5,14 @@ Each minute (scan): one batch of live quotes scores all of the Nifty 500 (scanne
 and the open positions get their 1-minute bars, turned into each strategy's bar size, and every enabled strategy's rules
 are checked at the last finished bar. A signal then goes through, in order (each step can stop it, none can enlarge it):
 
-  the strategy's status (paused; not yet validated = a half-size paper test or off) -> the market regime -> the stop
+  the strategy's status (paused) -> the market regime -> the stop
   and target and their reward-to-risk -> the models (LightGBM / XGBoost, weighted by how right each has been on these
   trades; a strategy set to "confirm" needs them not to disagree) -> what the record says about these conditions (the
   learner: reliably losing setups are skipped, weak ones made smaller) -> the trade-outcome model, once validated ->
-  the LLM's caution for the day (hybrid mode: it can only halve sizes) -> the risk engine (risk.py) -> a fill from the
-  live order book (execution.py).
+  the LLM's caution for the day (hybrid mode: it can only halve sizes) -> the risk engine (risk.py) -> the execution
+  governance (only an approved version of the master strategy paper-trades on its own; every other switched-on
+  strategy is watched in shadow only: checked through all of the above, its would-be outcome recorded, no trade)
+  -> a fill from the live order book (execution.py).
 
 Every few seconds (monitor): open positions are checked against their stop, target, trailing stop, the strategy's exit
 rule, the holding limit, the 15:20 square-off and the kill switch. A closed trade is reviewed (what went right or
@@ -36,11 +38,12 @@ import dataclasses
 import logging
 import math
 import time
+import weakref
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Deque, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -56,6 +59,10 @@ from . import allocation, atps, costs, discovery, execution, gaps, learning, reg
 from . import markets as markets_mod
 from . import plan as planner
 from . import strategy as strategies
+from ..intelligence import options_intelligence as opt_intel
+from ..intelligence import registry as intel
+from ..intelligence import candles, incremental, stop_check, warmup
+from ..intelligence import workers as intel_workers
 from .broker import BrokerError, OrderRequest, OrderResult, PaperBroker, ShutBroker, UpstoxBroker
 from .governance import Governance
 from .indicators import Frame, snapshot
@@ -68,6 +75,8 @@ from .views import IST, TF_OF, VIX_KEY, days_for, history_bars, ist_date, ist_mi
 logger = logging.getLogger("trading.engine")
 
 KEEP_BARS = 600  # bars per frame for the strategies (enough for a 200-bar average to settle)
+SESSION_BARS = 375  # 1-minute bars in a session (09:15-15:30): the most a frame grows by in a day
+INTEL_TIMEOUT = 3.0  # seconds the market intelligence engines may take at one signal
 MAX_KEEP_BARS = 4000  # most bars a frame keeps for indicators that need more (an hourly 200-bar average read by a 15-minute strategy)
 MODEL_BARS = 1500  # bars sent to the direction models
 MODEL_MIN_BARS = 330
@@ -119,8 +128,8 @@ class TraderConfig(BaseModel):
     trade_stocks: bool = True
     index: IndexSettings = Field(default_factory=IndexSettings)
     direction: Literal["long", "short", "both"] = "both"
-    strategies: List[str] = Field(default_factory=lambda: list(strategies.INTRADAY_BUILTINS), max_length=100)
-    unvalidated: Literal["paper_test", "off"] = Field(default="paper_test", description="Strategies without a validated backtest: paper-test them at half size, or skip them")
+    strategies: List[str] = Field(default_factory=lambda: list(strategies.DEFAULT_INTRADAY), max_length=100)
+    unvalidated: Literal["paper_test", "off"] = Field(default="paper_test", description="Only with the validated-strategy gate off (REQUIRE_VALIDATED_STRATEGY=off, a test or research server): strategies without a validated backtest are paper-tested at half size, or skipped. With the gate on (the default) an unapproved strategy is watched in shadow only")
     use_models: bool = Field(default=True, description="Ask LightGBM / XGBoost about every signal (recorded, and used by strategies set to confirm)")
     llm_mode: Literal["off", "hybrid", "enhanced"] = Field(default="hybrid", description="off: no LLM; hybrid: a morning outlook and an evening review; enhanced: also a note on each closed trade")
     llm_daily_calls: int = Field(default=8, ge=0, le=100)
@@ -315,11 +324,19 @@ def book_imbalance(q) -> Optional[float]:
     return round((b - a) / (a + b), 4) if a + b > 0 else None
 
 
+def intel_key(sd: strategies.StrategyDef, f: Frame, side: str) -> tuple:
+    """The same market intelligence work (this frame's bars, side, engine modes and chart): asked twice, it runs once."""
+    if not f.n:
+        return (f.symbol, f.interval, 0, side)
+    sums = tuple(round(float(np.nansum(a)), 6) for a in (f.high, f.low, f.close, f.volume))
+    return (f.symbol, f.interval, f.n, int(f.t[0]), int(f.t[-1]), sums, side, tuple(sorted((sd.intelligence or {}).items())), sd.intelligence_tf)
+
+
 def keep_bars(sd: strategies.StrategyDef) -> int:
     """Bars of its own size a strategy's frame keeps: more when a rule reads a longer chart, so that chart has enough
     finished bars for its indicators (a daily rule gets every day there is)."""
     tfs = sd.higher_tfs
-    need = min(MAX_KEEP_BARS, sd.bars_needed())
+    need = min(MAX_KEEP_BARS, max(sd.bars_needed(), warmup.own_bars(sd)))
     if not tfs:
         return max(KEEP_BARS, need)
     if "1d" in tfs:
@@ -381,6 +398,13 @@ class Trader:
         self._mk: Dict[str, dict] = {}  # where each strategy trades (markets.py), a live trader only
         self._strats_at = 0.0
         self._frames: Dict[Tuple[str, int], Tuple[int, Frame]] = {}
+        # Each frame's first bar for the day (key, minutes, keep) -> (IST day, first bar time): the frame grows through the
+        # session instead of sliding, so the engines continue their walks bar by bar (intelligence/incremental.py).
+        self._anchors: Dict[Tuple[str, int, int], Tuple[date, float]] = {}
+        self._monitored_at = 0.0  # time.monotonic() of the last look at the open positions (monitor)
+        self._monitor_ms: Deque[float] = deque(maxlen=500)  # how long those looks took
+        self._walks = f"{agent_id}:{id(self)}:{time.time_ns()}"  # this trader's walks in intelligence/incremental.py, dropped with it
+        weakref.finalize(self, incremental.drop, None, self._walks)
         self._bars: Dict[str, Any] = {}
         self._arrays: Dict[str, Tuple[Any, int, np.ndarray]] = {}  # key -> (its bars list, length, the same as one array)
         # (key, minutes) -> (IST day, fetched at, earlier days' bars of that size straight from the broker): for strategies
@@ -475,7 +499,7 @@ class Trader:
             # The owner's switches (Strategies page) say what trades: one strategy or several, none = no new trades.
             self.cfg.strategies = await store.switched_on()
         rows = await store.load_strategies(self.cfg.strategies)
-        if config.SINGLE_STRATEGY and config.REQUIRE_VALIDATED_STRATEGY and not self.replay:
+        if config.REQUIRE_VALIDATED_STRATEGY and not self.replay:
             self._approved = await self.cache.get(discovery.APPROVED_KEY) or {}
         out = {}
         for sid, r in rows.items():
@@ -694,7 +718,9 @@ class Trader:
         if open_ts <= now < close_ts + 60:
             await self._futures(day)
             if self.positions or self.pending:
+                t0 = time.perf_counter()
                 await self.monitor(now, close_ts)
+                self._monitor_ms.append(round((time.perf_counter() - t0) * 1000, 2))
             if now < close_ts and self._scan_due(now):
                 self._last_scan = now
                 if not self.replay:
@@ -795,6 +821,7 @@ class Trader:
             await self._scan(now, open_ts, close_ts, speed)
         finally:
             speed.pop("_t", None)
+            speed.pop("_t0", None)
             speed["total_ms"] = round((time.perf_counter() - clock) * 1000, 1)
             self._speed.append(speed)
 
@@ -804,7 +831,7 @@ class Trader:
         speed["_t"] = t
 
     async def _scan(self, now: float, open_ts: float, close_ts: float, speed: dict) -> None:
-        speed["_t"] = time.perf_counter()
+        speed["_t"] = speed["_t0"] = time.perf_counter()
         members = await self.view.members()
         if self.replay and not self._stats:
             self._stats = await self.view.stats(ist_date(now))
@@ -845,7 +872,9 @@ class Trader:
                 del self.day_symbols[d]
         by_sym = {r["symbol"]: r for r in res["rows"]}
 
-        # Bars: the shortlist, the index futures, the open positions' instruments.
+        # Bars: the index futures and the open positions' instruments first, then the shortlist. Live, the index's
+        # signals are decided (and get their slots) before the stocks' bars are read (the owner's review of 22 Dec 2026:
+        # index trading never waits for the stock scan); a replay keeps one pass, as its backtest does.
         targets: Dict[str, dict] = {}
         member_by_sym = {m.symbol: m for m in members}
         if self.cfg.trade_stocks:
@@ -861,6 +890,9 @@ class Trader:
             targets.setdefault(f["key"], {"kind": "index", "symbol": f["contract"], "underlying": u, "sector": SECTOR_INDEX, "row": None, "future": f})
         for p in self.positions.values():
             targets.setdefault(p.watch_key, {"kind": "position", "symbol": p.underlying, "underlying": p.underlying, "sector": p.sector, "row": by_sym.get(p.underlying)})
+        priority = not self.replay
+        first = {k: t for k, t in targets.items() if t["kind"] != "stock"} if priority else dict(targets)
+        later = {k: t for k, t in targets.items() if k not in first}
         sem = asyncio.Semaphore(4)
 
         async def fetch(key: str, name: str) -> None:
@@ -872,11 +904,14 @@ class Trader:
                     self.counts["bars failed"] += 1
                     self.last_error = f"bars of {name}: {exc}"
 
-        await asyncio.gather(*(fetch(k, t["symbol"]) for k, t in targets.items()))
+        await asyncio.gather(*(fetch(k, t["symbol"]) for k, t in first.items()))
         self._watch_targets = [k for k, t in targets.items() if t["kind"] != "position"]
         for k in [k for k in self._bars if k not in targets]:  # off the shortlist, closed or rolled: not kept all day
             del self._bars[k]
-        await self._fetch_earlier(targets, now)
+            incremental.drop(k, self._walks)
+        for k in [k for k in self._anchors if k[0] not in self._bars and k[0] not in targets]:
+            del self._anchors[k]
+        await self._fetch_earlier(first, now)
         self._lap(speed, "bars_ms")
         speed["instruments"] = len(targets)
 
@@ -920,6 +955,7 @@ class Trader:
 
         await self._load_strategies()
         await self._exit_rules(now, (nifty_change, res["breadth"], by_sym, member_by_sym))
+        await self._monitor_due(close_ts)
         if self._waiting and (self.paused or self.killed or self.state.get("suspended") or not (_hm(self.cfg.risk.start_trading) <= minute < _hm(self.cfg.risk.no_new_after))):
             await self._drop_waiting("new trades stopped (paused, suspended, kill switch or the trading hours)")
         if self.paused or self.killed:
@@ -945,6 +981,57 @@ class Trader:
                 await self.event("risk", f"No new trades: {blocked}")
             return
         self._blocked_note = None
+        ctx_in = (nifty_change, res["breadth"])
+        # The index first (live): its signals decided and given their slots before the stocks are looked at.
+        cands = await self._signals_of(first, now, ctx_in, speed)
+        speed["signals"] = len(cands)
+        carry = await self._decide_all(cands, now, minute, priority and self.cfg.plan.select_best, speed)
+        if priority:
+            speed["index_ms"] = round((time.perf_counter() - speed["_t0"]) * 1000, 1)  # from the scan's start
+            await self._monitor_due(close_ts)
+            tb = time.perf_counter()
+            await asyncio.gather(*(fetch(k, t["symbol"]) for k, t in later.items()))
+            await self._fetch_earlier(later, now)
+            speed["bars_ms"] = round(speed.get("bars_ms", 0.0) + (time.perf_counter() - tb) * 1000, 1)
+            more = await self._signals_of(later, now, ctx_in, speed)
+            speed["signals"] += len(more)
+            carry += await self._decide_all(more, now, minute, False, speed)
+            await self._monitor_due(close_ts)
+        self.counts["signals"] += speed["signals"]
+        if self.cfg.plan.select_best and (carry or self._waiting):
+            try:
+                await self._select(carry, now)
+            except Exception as exc:  # noqa: BLE001 - recorded; the next scan tries again
+                logger.exception("selection failed")
+                self.last_error = f"choosing the best signals: {exc}"
+                self._waiting = {}
+        elif self._waiting:
+            await self._drop_waiting("choosing the best signals was switched off")
+        self._save()
+
+    async def _monitor_due(self, close_ts: float) -> None:
+        """Live, during a long scan: the open positions and resting orders are checked again once monitor_seconds
+        have passed since the last look (stops and targets never wait for the stock scan). Between whole decisions only,
+        so no decision sees a half-changed book."""
+        if self.replay or not (self.positions or self.pending):
+            return
+        if time.monotonic() - self._monitored_at < max(1.0, float(self.cfg.monitor_seconds)):
+            return
+        t0 = time.perf_counter()
+        await self.monitor(self.view.now(), close_ts)
+        self.counts["monitor during scan"] += 1
+        self._monitor_ms.append(round((time.perf_counter() - t0) * 1000, 2))
+
+    async def _signals_of(self, targets: Dict[str, dict], now: float, ctx_in: tuple, speed: dict) -> list:
+        """Every switched-on strategy's rules on these instruments at their last finished bar: the signals."""
+        t0 = time.perf_counter()
+        try:
+            return await self._signals_in(targets, now, ctx_in)
+        finally:
+            speed["rules_ms"] = round(speed.get("rules_ms", 0.0) + (time.perf_counter() - t0) * 1000, 1)
+
+    async def _signals_in(self, targets: Dict[str, dict], now: float, ctx_in: tuple) -> list:
+        nifty_change, breadth = ctx_in
         cands = []
         for sid, (row, sd) in self._strats.items():
             if sd is None or row.status != "active" or sd.swing:
@@ -974,9 +1061,11 @@ class Trader:
                 if sd.live_only:
                     if self.replay:
                         continue
-                    ctx = await self._context(sd, key, tg, f, nifty_change, res["breadth"])
+                    ctx = await self._context(sd, key, tg, f, nifty_change, breadth)
                 try:
-                    sig = sd.signals(f, ctx)
+                    # With mandatory intelligence engines: the rules alone here, so decide() records what an engine
+                    # rejected (a backtest leaves those signals out, the same trades).
+                    sig = sd.signals(f, ctx, mandatory=False)
                 except Exception as exc:  # noqa: BLE001 - one broken rule must not stop the others
                     self.counts[f"rule error {sid}"] += 1
                     self.last_error = f"{row.name}: {exc}"
@@ -984,11 +1073,23 @@ class Trader:
                 for side in sd.sides():
                     if bool(sig[side][-1]):
                         cands.append((row, sd, key, tg, f, side, ctx, lt))
-        self.counts["signals"] += len(cands)
-        self._lap(speed, "rules_ms")
-        speed["signals"] = len(cands)
+        return cands
+
+    async def _decide_all(self, cands: list, now: float, minute: int, first_pass: bool, speed: dict) -> List[dict]:
+        """Each signal through decide(); with the best-signal choice, the plans waiting for a slot. first_pass (live,
+        the index): those plans get the free slots now, and the ones without a slot join the final choice."""
+        if not cands:
+            return []
+        t0 = time.perf_counter()
         if not self.replay and await self._await_models(cands):
-            self._lap(speed, "models_wait_ms")
+            speed["models_wait_ms"] = round(speed.get("models_wait_ms", 0.0) + (time.perf_counter() - t0) * 1000, 1)
+        t1 = time.perf_counter()
+        try:
+            return await self._decide_pool(cands, now, minute, first_pass)
+        finally:
+            speed["decide_ms"] = round(speed.get("decide_ms", 0.0) + (time.perf_counter() - t1) * 1000, 1)
+
+    async def _decide_pool(self, cands: list, now: float, minute: int, first_pass: bool) -> List[dict]:
         pool: List[dict] = []
         for c in cands:
             try:
@@ -999,17 +1100,13 @@ class Trader:
                 logger.exception("decision failed")
                 self.last_error = f"decision: {exc}"
                 await self.event("error", f"A {c[0].name} signal on {c[3]['symbol']} could not be handled: {exc}", c[3]["symbol"])
-        if self.cfg.plan.select_best and (pool or self._waiting):
+        if first_pass and pool:
             try:
-                await self._select(pool, now)
-            except Exception as exc:  # noqa: BLE001 - recorded; the next scan tries again
-                logger.exception("selection failed")
-                self.last_error = f"choosing the best signals: {exc}"
-                self._waiting = {}
-        elif self._waiting:
-            await self._drop_waiting("choosing the best signals was switched off")
-        self._lap(speed, "decide_ms")
-        self._save()
+                return await self._select(pool, now, first_pass=True)
+            except Exception as exc:  # noqa: BLE001 - the final choice gets them
+                logger.exception("index selection failed")
+                self.last_error = f"choosing the best index signals: {exc}"
+        return pool
 
     async def _fetch_earlier(self, targets: Dict[str, dict], now: float) -> None:
         """Earlier days' bars of a strategy's own size straight from the broker, when its indicators need more of them
@@ -1020,7 +1117,7 @@ class Trader:
         for row, sd in self._strats.values():
             if sd is None or sd.swing or row.status != "active" or sd.minutes not in TF_OF:
                 continue
-            need = min(MAX_KEEP_BARS, sd.bars_needed())
+            need = min(MAX_KEEP_BARS, max(sd.bars_needed(), warmup.own_bars(sd)))  # its indicators', engines' and charts' sessions
             if self.wants_models(sd):
                 need = max(need, 2 * MODEL_MIN_BARS)  # the models answer only from MODEL_MIN_BARS bars of the strategy's size
             if need > history_bars(sd.minutes):  # only when its indicators (or the models) need more than there is
@@ -1081,18 +1178,35 @@ class Trader:
         return a
 
     def _frame(self, key: Optional[str], minutes: int, now: float, keep: int = KEEP_BARS) -> Optional[Frame]:
+        """The finished bars of one instrument at one size: at least `keep` (0 = all there are). The first bar stays the
+        same through the day (the frame grows by at most one session, then starts again from `keep` bars the next day),
+        so the intelligence engines continue from the last bar instead of walking every bar again."""
         bars = self._array(key)
         if not len(bars):
             return None
         lag, done = (0.0, None) if self.replay else (LIVE_LAG, float(bars[-1][0]))
-        out = self._with_earlier(key, minutes, resample(bars, minutes, now, keep=keep, lag=lag, done=done), keep)
+        kk = keep + SESSION_BARS // max(1, minutes) + 2 if keep else 0
+        out = self._with_earlier(key, minutes, resample(bars, minutes, now, keep=kk, lag=lag, done=done), kk)
         if not len(out):
             return None
+        if keep:
+            day = ist_date(now)
+            anc = self._anchors.get((key, minutes, keep))
+            pos = None
+            if anc is not None and anc[0] == day:
+                pos = int(np.searchsorted(out[:, 0], anc[1]))
+                if pos >= len(out) or out[pos, 0] != anc[1] or (pos > 0 and len(out) - pos < keep):
+                    pos = None  # the first bar is gone, or more history came in: start again
+            if pos is None:
+                pos = max(0, len(out) - keep)
+                self._anchors[(key, minutes, keep)] = (day, float(out[pos, 0]))
+            out = out[pos:]
         lt = int(out[-1][0])
         hit = self._frames.get((key, minutes, keep))
         if hit and hit[0] == lt and hit[1].n == len(out):
             return hit[1]
         f = Frame(out, minutes, key)
+        f.incremental = self._walks  # its engines' walks are kept for the next, longer frame (intelligence/incremental.py)
         self._frames[(key, minutes, keep)] = (lt, f)
         return f
 
@@ -1507,7 +1621,9 @@ class Trader:
         return {
             "scans": len(scans),
             "scan": {k: med([x[k] for x in scans if x.get(k) is not None])
-                     for k in ("late_s", "quotes_ms", "bars_ms", "rules_ms", "models_wait_ms", "decide_ms", "total_ms")},
+                     for k in ("late_s", "quotes_ms", "bars_ms", "rules_ms", "models_wait_ms", "decide_ms", "index_ms", "total_ms")},
+            "monitor_ms": {"median": med(list(self._monitor_ms)), "p95": p95(list(self._monitor_ms)), "n": len(self._monitor_ms),
+                           "during_scans": self.counts.get("monitor during scan", 0)},
             "last_scan": scans[-1] if scans else None,
             "signal_delay_s": {"median": med(delay), "p95": p95(delay), "n": len(delay)},
             "decision_ms": {"median": med(took), "p95": p95(took)},
@@ -1597,13 +1713,60 @@ class Trader:
         snap = snapshot(f, f.n - 1)
         hold = min(sd.max_hold_minutes, self.cfg.index_hold_max if tg["kind"] == "index" else self.cfg.stock_hold_max)
         d.update({"entry_est": _r(w_entry, 4), "stop": _r(stop, 4), "target": _r(target, 4), "rr": _r(rr, 2), "regime": reg, "max_hold": hold})
-        d["_shadow"] = {"key": key, "strategy": row.id, "side": side, "entry_ts": now, "entry": w_entry, "stop": stop, "target": target, "max_hold": hold,
+        d["_shadow"] = {"key": key, "strategy": row.id, "version": row.version, "side": side, "entry_ts": now, "entry": w_entry, "stop": stop, "target": target, "max_hold": hold,
                         "regime": reg, "snapshot": snap, "symbol": sym, "sector": tg["sector"], "entry_minute": minute, "timeframe": sd.timeframe, "rr": rr}
         if hold < sd.max_hold_minutes:
             notes.append(f"held at most {hold} minutes ({'index' if tg['kind'] == 'index' else 'stock'} limit), not the strategy's {sd.max_hold_minutes}")
+        # The stop against the market structure (its invalidation level): recorded, never acted on (the stop is not moved).
+        try:
+            d["stop_check"] = stop_check.check(f, f.n - 1, side, w_entry, stop)
+        except Exception as exc:  # noqa: BLE001 - a report only
+            d["stop_check"] = {"verdict": "unknown", "why": f"could not be read ({exc})"}
+        d["_shadow"]["stop_check"] = {k: d["stop_check"].get(k) for k in ("verdict", "inside_atr")}
+        if d["stop_check"].get("verdict") == "inside_structure":
+            notes.append(f"stop placement: {d['stop_check']['why']} (recorded only; the stop is the strategy's)")
+        # The bars it read (candles.of_frame: duplicates, gaps, off-grid, stale) and the sessions each chart holds
+        # against what it needs (warmup): recorded, never filled; a short chart's indicators are still warming up.
+        try:
+            d["data_check"] = candles.of_frame(f, None if self.replay else now)
+            d["history"] = warmup.history_of(sd, f)
+        except Exception as exc:  # noqa: BLE001 - a report only
+            d["data_check"] = {"status": "UNKNOWN", "problems": [f"could not be checked ({exc})"]}
+        if (d.get("data_check") or {}).get("problems"):
+            notes.append("bars: " + "; ".join(d["data_check"]["problems"][:3]))
+        if d.get("history") and not d["history"]["ok"]:
+            notes.append("history: " + d["history"]["why"])
+
+        # Market intelligence: every engine's numbers are recorded with the decision (and the shadow outcome of a
+        # rejected one) for research. Only a mandatory engine can reject; context engines add notes; confirmation
+        # engines' numbers go to the trade-outcome model, which counts only once validated (meta.win_chance).
+        try:
+            # In a worker thread (about 0.1-0.2 s on a new frame, under 1 ms once computed): the event loop keeps
+            # serving the feed and the open positions meanwhile. Too slow = unknown (a mandatory engine fails closed).
+            if self.replay:
+                mi = intel.evaluate_signal(sd, f, side)
+            else:  # the bounded pool (intelligence/workers.py): index signals first, a full queue refused at once
+                mi = await intel_workers.POOL.run(intel.evaluate_signal, sd, f, side, key=intel_key(sd, f, side),
+                                                  kind="index" if tg["kind"] == "index" else "stock", timeout=INTEL_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - unreadable: a mandatory engine fails closed, the rest is unknown
+            logger.warning("market intelligence failed: strategy=%s symbol=%s error=%s", row.id, sym, exc)
+            mi = {"record": {"error": str(exc)[:200]}, "features": {}, "context": [], "confirmation": {},
+                  "failed": ([f"market intelligence could not be read ({exc})"] if sd.mandatory else [])}
+        d["intelligence"] = mi["record"]
+        d["_shadow"]["intel"] = mi["features"]
+        if mi["failed"]:
+            more = len(mi["failed"]) - 2
+            return await self._reject(d, "; ".join(mi["failed"][:2]) + (f" (and {more} more)" if more > 0 else ""), "intelligence")
+        lb = sd.level_block(f, f.n - 1, side, w_entry, stop, target) if sd.mandatory else []
+        if lb:
+            return await self._reject(d, "; ".join(lb), "intelligence")
+        notes.extend(mi["context"])
+        snap.update(mi["confirmation"])  # model inputs only (the learner's buckets do not read them)
 
         verdict = (row.backtest or {}).get("verdict")
-        if verdict != "validated":
+        gated = bool(config.REQUIRE_VALIDATED_STRATEGY and not self.replay)
+        d["governance"] = self.governance(row)
+        if verdict != "validated" and not gated:  # gated: an approved version trades at full size, the rest in shadow only
             if self.cfg.unvalidated == "off":
                 return await self._reject(d, f"not validated yet ({verdict or 'never backtested'}); unvalidated strategies are switched off", "strategy")
             factor *= 0.5
@@ -1673,6 +1836,15 @@ class Trader:
                 tq = (await self.view.quotes([trade_key])).get(trade_key)
                 if tq is None:
                     return await self._reject(d, f"no live quote for {label}", "data")
+                # The contract itself, fail-closed: a two-sided quote, its spread, traded today, open interest, the
+                # quote's age, the lot size and the expiry (app/intelligence/options_intelligence.py).
+                chk = opt_intel.check_contract({"key": trade_key, "ltp": tq.ltp, "bid": tq.bid, "ask": tq.ask, "volume": tq.volume, "time": tq.time,
+                                                "oi": opt.get("oi"), "quote_time": getattr(tq, "received", None)}, opt.get("lot"), opt.get("expiry"),
+                                               now=self.view.now(), spot=opt.get("spot"), strike=opt.get("strike"), step=opt.get("step"),
+                                               kind=opt.get("kind"))
+                d["option_check"] = chk
+                if not chk["ok"]:
+                    return await self._reject(d, f"{label}: " + "; ".join(chk["failed"][:3]), "data")
             else:
                 instrument, segment, trade_key, lot, label = "future", "futures", fut["key"], int(fut["lot_size"]), fut["contract"]
         d["instrument"], d["traded"] = instrument, label
@@ -1804,11 +1976,21 @@ class Trader:
         d["size_factor"] = round(factor, 3)
         if not res["ok"]:
             return await self._reject(d, res["reason"], "risk")
+        if instrument == "option":
+            # The order against the book it takes (the asks: options are bought), and what the premium pays before the
+            # market moves (spread both ways, charges, time decay over the longest hold), in R.
+            dep = opt_intel.depth_check(getattr(tq, "asks", None) or [], res["qty"], "buy")
+            d.setdefault("option_check", {})["depth"] = dep
+            d["option_economics"] = opt_intel.premium_economics(prem, tq.bid, tq.ask, cpu, rpu, opt.get("theta"), hold)
+            if not dep["ok"]:
+                return await self._reject(d, f"{label}: {dep['why']}", "data")
         if self.needs_validation(row):
             # Last, so the decision keeps every check and the signal's outcome is still followed (a shadow): what the
-            # rules would have done, without a trade.
-            return await self._reject(d, f"{row.name} version {row.version} has not passed the strategy research, the shadow paper test and the "
-                                         "owner's approval: autonomous trading is off until a validated version is approved", "validation")
+            # rules would have done, without a trade. Its outcome is recorded at the session's end (resolve_shadows).
+            self.counts[f"shadow {row.id}"] += 1
+            return await self._reject(d, f"shadow monitoring only, no paper trade: {row.name} version {row.version} is not an approved version of the "
+                                         f"master strategy ({d['governance']['status'].replace('_', ' ')}). Every check ran; the would-be trade is "
+                                         "recorded", "shadow")
         qty = res["qty"]
         brk = self.broker()
 
@@ -2012,11 +2194,15 @@ class Trader:
             await self._reject(c["d"], reason, "selection")
         self._waiting = {}
 
-    async def _select(self, pool: List[dict], now: float) -> None:
+    async def _select(self, pool: List[dict], now: float, first_pass: bool = False) -> List[dict]:
         """The free slots go to the best signals by expected result, not to the first to come. A good signal without a
         slot waits in line a few minutes (and is taken if a slot frees while it is still worth it); with patience on and
-        only a slot or two left, a so-so signal waits one scan to see whether something better comes."""
+        only a slot or two left, a so-so signal waits one scan to see whether something better comes.
+
+        first_pass (live, the index signals before the stocks are read): only these signals, the waiting line left as it
+        is; the ones without a slot (or held back by patience) are returned for the final choice, untouched."""
         cfg = self.cfg.plan
+        carry: List[dict] = []
         fresh = {self._sig_key(c) for c in pool}
         cands: List[dict] = []
         for c in pool:
@@ -2027,7 +2213,7 @@ class Trader:
             c.setdefault("since", prev["since"] if prev else now)
             c["expires"] = now + min(cfg.wait_minutes, 2 * c["minutes"]) * 60
             cands.append(c)
-        for key, w in list(self._waiting.items()):
+        for key, w in ([] if first_pass else list(self._waiting.items())):
             if key in fresh:
                 continue  # the same signal again on a newer bar: the fresh one replaces it
             if now >= w["expires"]:
@@ -2056,6 +2242,11 @@ class Trader:
             if rk["ev"] is not None and rk["ev"] < 0 and rk["src"] != "the models":
                 await self._reject(d, f"expected {rk['ev']:+.2f}R after charges ({rk['src']}): not worth a slot", "selection")
                 continue
+            if first_pass and (free <= 0 or (cfg.patience and not (rk["value"] >= planner.STRONG_EV or rk.get("grade") == "A")
+                                             and c["seen"] == 0 and free <= planner.PATIENT_SLOTS)):
+                d.pop("selection", None)
+                carry.append(c)  # judged again with the stocks' signals in the final choice
+                continue
             if free <= 0:
                 c["why_waiting"] = f"no free slot: ranked {i + 1} of {n} ({rk['value']:+.2f}R expected)"
                 c["seen"] += 1
@@ -2078,7 +2269,10 @@ class Trader:
             if done:
                 free -= 1
                 held.add(c["sym"])
+        if first_pass:
+            return carry
         self._waiting = waiting
+        return []
 
     async def _place_limit(self, plan: dict, limit: float, now: float) -> Optional[str]:
         """Rests a limit entry: worked at every monitor tick until it fills, its bars run out, or trading stops."""
@@ -2289,6 +2483,7 @@ class Trader:
             await s.commit()
 
     async def monitor(self, now: float, close_ts: float, force: Optional[str] = None) -> None:
+        self._monitored_at = time.monotonic()
         if self.pending:
             await self._work_pending(now, force)
         if not self.positions:
@@ -2962,12 +3157,19 @@ class Trader:
                 return None
         return self._real_brk
 
+    def governance(self, row) -> dict:
+        """What this strategy version may do here (discovery.permission): paper-trade on its own, or shadow only."""
+        return discovery.permission(row, self._approved, bool(config.REQUIRE_VALIDATED_STRATEGY), self.replay)
+
     def needs_validation(self, row) -> bool:
-        """On a single-strategy server, a trader (not a replay) opens new trades only with a strategy version that passed
-        the strategy research, the shadow paper test and the owner's approval (discovery.py), or with one the owner
-        switched on on the Strategies page (switching on an unvalidated strategy asks first: it paper-trades at half size)."""
-        return bool(config.SINGLE_STRATEGY and config.REQUIRE_VALIDATED_STRATEGY and not self.replay and not store.is_on(row)
-                    and not discovery.validated(self._approved, row.id, row.version))
+        """With the validated-strategy gate (config.REQUIRE_VALIDATED_STRATEGY, on by default), a trader (not a replay)
+        opens paper trades on its own only with an approved version of the master strategy: one that passed the strategy
+        research, the shadow paper test and the owner's approval (discovery.py). Every other switched-on strategy, and
+        every unapproved version, is watched in shadow only: its signals go through every check and their would-be
+        outcomes are recorded, nothing is traded (the owner's review of 22 Dec 2026; the switch alone is no approval)."""
+        if not config.REQUIRE_VALIDATED_STRATEGY or self.replay:
+            return False
+        return self.governance(row)["status"] != "approved"
 
     def _slip_bps(self) -> float:
         """The slippage of a simulated fill: the risk settings', plus (a replay, which has no order book) the backtest's
@@ -3853,7 +4055,9 @@ class Trader:
         shadow outcomes go into the learning record with less weight, so the agent does not learn only from the trades
         it chose (and can see what its filters cost or saved)."""
         todo, self._shadows = self._shadows, []
-        if not todo or not self.learn:
+        if not self.learn:  # the shadow-only strategies' would-be trades are still recorded (governance), nothing is learnt
+            todo = [sh for sh in todo if sh.get("stage") == "shadow"]
+        if not todo:
             return {"signals": 0}
         bars_by: Dict[str, Any] = {}
         for key in {sh["key"] for sh in todo}:
@@ -3876,11 +4080,15 @@ class Trader:
                 "symbol": sh["symbol"], "sector": sh.get("sector"), "r": round(r, 4), "label_target_first": label, "exit_reason": reason,
                 "day": ist_date(sh["entry_ts"]).isoformat(),
                 "timeframe": sh.get("timeframe"), "entry_minute": sh.get("entry_minute"), "rr": sh.get("rr"), "cost_r": sh.get("cost_r"),
-                "moved": moved, "rejected_at": sh["stage"], "rejected_why": str(sh.get("reason"))[:200],
+                "moved": moved, "rejected_at": sh["stage"], "rejected_why": str(sh.get("reason"))[:200], "version": sh.get("version"), "stop_check": sh.get("stop_check"),
                 "mode": self.mode,  # a replay's shadows are replaced when the same day is replayed again
             })
         for sid, rows in out.items():
-            await store.add_samples(rows, "shadow", sid, self.agent_id)
+            if self.learn:
+                await store.add_samples(rows, "shadow", sid, self.agent_id)
+            watched = [r for r in rows if r["rejected_at"] == "shadow"]
+            if watched and not self.replay:
+                await store.add_shadow_trades(self.cache, sid, self.agent_id, watched)
         n = sum(len(v) for v in out.values())
         if n:
             await self.event("learn", f"Followed {n} signal(s) it did not take to their outcome: {stats['target first']} reached the target first, "

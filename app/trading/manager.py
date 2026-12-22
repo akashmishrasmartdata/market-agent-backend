@@ -25,6 +25,7 @@ from .optimize import Optimizer
 from .discovery import Discovery
 from .pipelines import RUN_FROM
 from .versus import Comparisons
+from ..intelligence.research import Studies
 from .pipelines import Pipelines
 from .views import IST, LiveView, ReplayView
 
@@ -84,6 +85,8 @@ class TradingManager:
         # Strategy research (ATPS v1.1): research runs, each candidate's shadow paper test after the close, the owner's
         # approval and rollback; a trader trades only a validated version (discovery.py).
         self.discovery = Discovery(services, self.cache, shadow_day=self.shadow_day)
+        # Market intelligence studies: each engine's contribution to a strategy, each pattern's performance (studies only).
+        self.intel_studies = Studies(services, self.cache)
 
     def strategies_in_use(self) -> List[str]:
         """The strategies the live traders use (the optimizer works through these)."""
@@ -301,6 +304,7 @@ class TradingManager:
         await self.versus.stop()
         await self.optimizer.stop()
         await self.discovery.stop()
+        await self.intel_studies.stop()
         if self._pipeline_task is not None:
             self._pipeline_task.cancel()
             await asyncio.gather(self._pipeline_task, return_exceptions=True)

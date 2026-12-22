@@ -61,6 +61,7 @@ def _side(o: dict) -> dict:
         "key": (o or {}).get("instrument_key"), "ltp": _num(md.get("ltp")), "close": _num(md.get("close_price")),
         "change": round(_num(md.get("ltp")) - _num(md.get("close_price")), 2) if md.get("close_price") else None,
         "oi": oi, "chg_oi": oi - prev, "volume": _num(md.get("volume")), "bid": _num(md.get("bid_price")), "ask": _num(md.get("ask_price")),
+        "bid_qty": _num(md.get("bid_qty")), "ask_qty": _num(md.get("ask_qty")),
         "iv": _num(g.get("iv")), "delta": _num(g.get("delta")), "gamma": _num(g.get("gamma")), "theta": _num(g.get("theta")), "vega": _num(g.get("vega")),
     }
 

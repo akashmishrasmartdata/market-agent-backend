@@ -394,26 +394,36 @@ def test_a_live_trader_trades_only_a_switched_on_strategy(monkeypatch):
         tg = {"kind": "stock", "symbol": "AAA", "underlying": "AAA", "sector": STOCK.industry, "row": None, "member": STOCK}
         args = (row, sd, STOCK.key, tg, f, "long", None, d0["signal_bar"])
         out0 = await tr2.decide(*args, now=d0["at"], minute=ist_minute(d0["at"]))
-        dec0 = tr2.decisions[-1]
-        row.trading = True  # the owner switches it on (Strategies page): that is the approval, no research version needed
+        dec0 = tr2.decisions[0]  # the newest first
+        row.trading = True  # the owner switches it on (Strategies page): no approval, so it is watched in shadow only
         out1 = await tr2.decide(*args, now=d0["at"], minute=ist_minute(d0["at"]))
-        dec1 = tr2.decisions[-1]
-        return out0, dec0, out1, dec1, tr2, row
+        dec1 = tr2.decisions[0]  # the newest first
+        shadows = list(tr2._shadows)
+        tr2._approved = {row.id: {"version": row.version, "label": "1.1"}}  # the owner approved this version
+        out2 = await tr2.decide(*args, now=d0["at"], minute=ist_minute(d0["at"]))
+        dec2 = tr2.decisions[0]  # the newest first
+        return out0, dec0, out1, dec1, out2, dec2, shadows, tr2, row
 
-    out0, dec0, out1, dec1, tr2, row = run(go())
+    out0, dec0, out1, dec1, out2, dec2, shadows, tr2, row = run(go())
     assert out0 is None and dec0["stage"] == "settings" and "switched off on the Strategies page" in dec0["reason"]
-    assert out1 is not None and dec1.get("stage") != "validation"  # checked, then placed by the best-signal selection
+    # Switched on without approval: every check ran, no trade, the would-be trade is followed as a shadow.
+    assert out1 is None and dec1["stage"] == "shadow" and "shadow monitoring only" in dec1["reason"] and dec1["checks"]
+    assert dec1["governance"]["mode"] == "shadow" and dec1["governance"]["status"] == "unvalidated" and dec1["size_factor"] == 1.0
+    assert [sh["stage"] for sh in shadows] == ["shadow"] and shadows[0]["version"] == row.version
+    # Approved: every check passed and the plan goes to the best-signal selection (which notes the decision then).
+    assert out2 is not None and out2["d"]["governance"] == {"status": "approved", "mode": "paper", "why": D.GOVERNANCE_TEXT["approved"]}
+    assert dec2 is dec1
     off = SimpleNamespace(id=row.id, version=row.version, trading=None)
-    assert tr2.needs_validation(off) and not tr2.needs_validation(row)  # switched on: no research gate
-    tr2._approved = {row.id: {"version": row.version, "label": "1.1"}}
-    assert not tr2.needs_validation(off) and tr2.needs_validation(SimpleNamespace(id=row.id, version=(row.version or 0) + 1, trading=None))
+    assert not tr2.needs_validation(row) and not tr2.needs_validation(off)
+    assert tr2.needs_validation(SimpleNamespace(id=row.id, version=(row.version or 0) + 1, trading=True))  # another version: not approved
     tr2.replay = True
     assert not tr2.needs_validation(SimpleNamespace(id=row.id, version=999, trading=None))  # replays (and the shadow paper test) trade
 
 
-def test_the_gate_is_off_without_the_single_strategy_or_when_switched_off(monkeypatch):
+def test_the_gate_is_off_only_when_switched_off_in_the_settings(monkeypatch):
     tr = SimpleNamespace(replay=False, _approved={})
-    row = SimpleNamespace(id="atps-stocks", version=3)
+    tr.governance = lambda r: Trader.governance(tr, r)
+    row = SimpleNamespace(id="atps-stocks", version=3, trading=True)
     monkeypatch.setattr(app_config, "SINGLE_STRATEGY", True)
     monkeypatch.setattr(app_config, "REQUIRE_VALIDATED_STRATEGY", True)
     assert Trader.needs_validation(tr, row)
@@ -421,6 +431,8 @@ def test_the_gate_is_off_without_the_single_strategy_or_when_switched_off(monkey
     assert not Trader.needs_validation(tr, row)
     monkeypatch.setattr(app_config, "REQUIRE_VALIDATED_STRATEGY", True)
     monkeypatch.setattr(app_config, "SINGLE_STRATEGY", False)
+    assert Trader.needs_validation(tr, row)  # the gate no longer depends on the single-strategy setting
+    tr._approved = {"atps-stocks": {"version": 3}}
     assert not Trader.needs_validation(tr, row)
 
 

@@ -144,6 +144,10 @@ SINGLE_STRATEGY = _on("SINGLE_STRATEGY")
 # trade. On unless set to 0 / off / false / no.
 REQUIRE_VALIDATED_STRATEGY = _on("REQUIRE_VALIDATED_STRATEGY")
 
+# The option chain recorder (app/intelligence/options_recorder.py): NIFTY and BANKNIFTY near-the-money chains, IV,
+# futures OI and India VIX recorded every 5 minutes in market hours (with the scheduler). On unless set to 0 / off.
+OPTIONS_RECORDER = _on("OPTIONS_RECORDER")
+
 # On first start, with no agent in the database, create the Stock Market Intelligence agent (app/agent/defaults.py).
 SEED_DEFAULT_AGENT = _on("SEED_DEFAULT_AGENT")
 

@@ -45,6 +45,7 @@ class Quote:
     lower_circuit: Optional[float] = None
     upper_circuit: Optional[float] = None
     oi: Optional[float] = None
+    received: Optional[float] = None  # when the bid and ask were read (epoch seconds; the feed's message or the REST answer)
 
     @property
     def spread_bps(self) -> Optional[float]:

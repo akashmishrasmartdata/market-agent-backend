@@ -1061,6 +1061,51 @@ def validated(approved: Optional[dict], sid: str, version: Optional[int]) -> boo
     return version is not None and a.get("version") == version
 
 
+# The execution governance (the owner's review of 22 Dec 2026): one approved master strategy trades on paper on its own,
+# with its instrument-specific configurations (ATPS for stocks, ATPS for the index); every other strategy, and every
+# version of the master that has not passed the research, the shadow paper test and the owner's approval, is watched in
+# shadow only (each signal goes through every check and its would-be outcome is recorded, no paper trade). Real orders
+# stay off (config.LIVE_TRADING_ENABLED).
+FAILED_VERDICTS = ("losing", "unproven")
+
+GOVERNANCE_TEXT = {
+    "approved": "Approved: passed the research, the shadow paper test and your approval. Switched on, it paper-trades on its own.",
+    "failed": "Validation failed: it is watched in shadow only when switched on (every signal is checked and its would-be outcome "
+              "recorded, no paper trade).",
+    "unvalidated": "Not validated: research and backtests only. Switched on, it is watched in shadow only (no paper trade).",
+    "not_master": "Only the master strategy (ATPS) can be approved to trade on its own; this one is watched in shadow only when switched on.",
+}
+
+
+def permission(row: Any, approved: Optional[dict], gate: bool = True, replay: bool = False) -> dict:
+    """What this strategy version may do: {"status": approved | failed | unvalidated | not_master, "mode": paper | shadow
+    | off, "why"}. `gate` is config.REQUIRE_VALIDATED_STRATEGY: with it off (a test or research server) every switched-on
+    strategy paper-trades as before. A replay (research) trades every strategy it replays."""
+    sid, version = getattr(row, "id", None), getattr(row, "version", None)
+    on = bool(getattr(row, "trading", None))
+    verdict = (getattr(row, "backtest", None) or {}).get("verdict")
+    master = tuple(atps.IDS)
+    if validated(approved, sid, version) and sid in master:
+        status = "approved"
+    elif sid not in master:
+        status = "failed" if verdict in FAILED_VERDICTS else "not_master" if verdict == "validated" else "unvalidated"
+    else:
+        status = "failed" if verdict in FAILED_VERDICTS else "unvalidated"
+    if replay:
+        mode = "paper"
+    elif not on:
+        mode = "off"
+    else:
+        mode = "paper" if status == "approved" or not gate else "shadow"
+    why = GOVERNANCE_TEXT[status]
+    if status == "failed" and verdict:
+        why += f" (backtest verdict: {verdict})"
+    other = ((approved or {}).get(sid) or {}).get("version")
+    if status != "approved" and other is not None:
+        why += f" (version {version} is not the approved version {other})"
+    return {"status": status, "mode": mode, "why": why}
+
+
 class Discovery:
     """The research runs and the candidate's way to trading: shadow paper each evening, the owner's approval, rollback.
     Nothing here changes a strategy without the owner's approval, and nothing trades."""

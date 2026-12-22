@@ -75,7 +75,7 @@ MIN_DAYS = 20  # sessions before a layer is judged
 MIN_SHADOWS = 20  # refused signals of one check before the live record says anything about it
 AI_STAGES = {"learning": "the learner or the trade-outcome model", "models": "the direction models", "plan": "the trade plan"}
 STAGE_TEXT = {"regime": "the market filter", "risk": "the risk checks", "levels": "reward to risk", "strategy": "an unvalidated strategy",
-              "settings": "the settings", "data": "no data", **AI_STAGES}
+              "settings": "the settings", "data": "no data", "intelligence": "a mandatory market intelligence engine", **AI_STAGES}
 
 
 class VersusError(Exception):
@@ -593,7 +593,7 @@ class Comparisons:
         if quiet_hours(self.clock()):
             raise VersusError("it backtests every strategy twice: run it after 15:45 or before 08:45 IST, or at the weekend, so the live "
                               "traders keep the server", 409)
-        ids = list(dict.fromkeys(strategy_ids or default_ids or strategies.INTRADAY_BUILTINS))
+        ids = list(dict.fromkeys(strategy_ids or default_ids or strategies.DEFAULT_INTRADAY))
         rows = await store.load_strategies(ids)
         sds: Dict[str, strategies.StrategyDef] = {}
         skipped = []

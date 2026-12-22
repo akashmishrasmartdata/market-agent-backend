@@ -229,7 +229,15 @@ def test_matches_the_reference_calculations(bars, minutes):
 
 # Shapes, not formulas: checked on drawn head-and-shoulders, triangles, wedges, ranges, flags and zones in test_patterns.py.
 SCENARIO_TESTED = {"head_shoulders", "triangle", "wedge", "rectangle", "flag", "supply_demand"}
-PATTERNS = sorted(k for k, s in REGISTRY.items() if s.category == "patterns")
+# The market intelligence engines' detectors (22 Dec): rules, not textbook formulas, checked on exact inputs in
+# tests/test_intelligence.py (two-sided sweeps, conflicting events, regime precedence, the chart pattern life with its
+# frozen ATR, overlapping candles, support / resistance against the trade's levels, warm-up) and for no look-ahead here
+# and there. Its five new candle patterns are textbook-checked below with the others.
+from app.intelligence.registry import DETECTORS  # noqa: E402
+
+ENGINE_TESTED = {d for d in DETECTORS if REGISTRY[d].category != "patterns" or d == "candle_bias"}
+# A pattern is one bar shape with one "signal" output (candle_bias sums them: an engine detector, tested with the engines).
+PATTERNS = sorted(k for k, s in REGISTRY.items() if s.category == "patterns" and k not in ENGINE_TESTED)
 _REF_IDS = {"supertrend", "ichimoku", "hma", "zlema", "vortex", "aroon", "adx", "rsi", "macd", "tsi", "cmo", "uo", "trix", "squeeze", "atr", "keltner",
             "chop", "bbands", "ao", "elder_ray", "prev_day", "session", "price", "orb", "day", "gap", "donchian", "ma_dist", "ema_slope", "ema_ribbon",
             "swing", "fib", "sweep", "fvg", "order_block", "structure", "double_top_bottom", "hv", "divergence", "pivots", "vwma", "mfi", "cmf",
@@ -243,8 +251,8 @@ def test_the_flag_list_names_real_outputs():
 
 def test_every_indicator_is_checked_against_something():
     talib = {v[0] for v in TALIB.values()}
-    checked = talib | _REF_IDS | set(PATTERNS) | SCENARIO_TESTED
-    assert len(REGISTRY) == 104
+    checked = talib | _REF_IDS | set(PATTERNS) | SCENARIO_TESTED | ENGINE_TESTED
+    assert len(REGISTRY) == 104 + len(DETECTORS) == 121
     assert set(REGISTRY) - checked == set(), "an indicator without a reference check"
     assert checked - set(REGISTRY) == set()
 
@@ -361,6 +369,12 @@ TEXTBOOK = {  # pattern: (the pattern, the trend before it; a near miss, its tre
     "marubozu_bear": (([102.0, 102.05, 99.95, 100.0],), 0, ([102.0, 102.6, 99.4, 100.0],), 0),
     "tweezer_bottom": (([101.0, 101.1, 99.0, 99.5], [99.5, 100.8, 99.02, 100.6]), 0, ([101.0, 101.1, 99.0, 99.5], [99.5, 100.8, 99.3, 100.6]), 0),
     "tweezer_top": (([99.0, 101.0, 98.9, 100.5], [100.5, 100.98, 99.4, 99.6]), 0, ([99.0, 101.0, 98.9, 100.5], [100.5, 100.7, 99.4, 99.6]), 0),
+    # 22 Dec (app/intelligence/candlestick.py)
+    "pin_bar_bull": (([100.0, 100.3, 98.0, 100.2],), 0, ([100.0, 100.8, 99.2, 100.2],), 0),  # lower wick 87% of the range / 50%
+    "pin_bar_bear": (([100.0, 102.0, 99.7, 99.8],), 0, ([100.0, 100.8, 99.2, 99.8],), 0),
+    "spinning_top": (([100.0, 101.0, 99.0, 100.4],), 0, ([100.0, 101.0, 99.0, 100.1],), 0),  # body 20% of the range / 5% (a doji)
+    "dragonfly_doji": (([100.0, 100.1, 98.0, 100.05],), 0, ([100.0, 101.0, 98.5, 100.05],), 0),  # lower wick 95% / 60%
+    "gravestone_doji": (([100.0, 102.0, 99.9, 99.95],), 0, ([100.0, 101.5, 99.0, 99.95],), 0),
 }
 
 
@@ -476,7 +490,9 @@ def test_indicators_say_how_many_bars_they_need():
     assert m15.bars_needed() == 4 * 25
     from app.trading.engine import keep_bars
 
-    assert keep_bars(strategies.builtin("opening-range-breakout")) == 750  # live keeps its 10 sessions (600 bars held 8)
+    # Live keeps at least the review's minimum history of its chart (22 Dec 2026: 20 sessions of 5-minute bars), more than
+    # its own 10 sessions of RVOL (600 bars held 8).
+    assert keep_bars(strategies.builtin("opening-range-breakout")) == 20 * 75
 
 
 def test_a_backtest_warms_up_before_its_own_days():

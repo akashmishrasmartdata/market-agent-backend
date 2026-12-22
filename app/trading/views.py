@@ -168,14 +168,17 @@ class LiveView:
                 if q is None:
                     rest.append(k)
                 else:
+                    q.received = hit[0]
                     out[k] = q
             self.served["feed"] += len(out)
         if rest:
             raw = await self.market.full_quotes(rest)
+            got = time.time()
             self.served["rest"] += len(rest)
             for k, e in raw.items():
                 q = quote_from_upstox(k, e)
                 if q is not None:
+                    q.received = got
                     out[k] = q
                     self._rest[k] = q
         return out
@@ -302,8 +305,12 @@ class LiveView:
         if not leg.get("key") or not leg.get("ltp"):
             return None
         kind = "CE" if side == "long" else "PE"
+        strikes = sorted(r["strike"] for r in ch["rows"])
+        steps = [b - a for a, b in zip(strikes, strikes[1:]) if b > a]
         return {"key": leg["key"], "symbol": f"{underlying} {exps[0]['date']} {atm:g} {kind}", "lot": int(ch["lot_size"]), "premium": leg["ltp"],
-                "delta": abs(leg.get("delta") or 0.5) or 0.5, "iv": leg.get("iv"), "expiry": exps[0]["date"], "strike": atm}
+                "delta": abs(leg.get("delta") or 0.5) or 0.5, "iv": leg.get("iv"), "expiry": exps[0]["date"], "strike": atm,
+                "oi": leg.get("oi"), "chain_volume": leg.get("volume"), "theta": leg.get("theta"), "kind": kind,
+                "spot": ch["summary"].get("spot"), "step": min(steps) if steps else None, "chain_as_of": ch.get("as_of")}
 
 
 # --- replay ------------------------------------------------------------------------------------------------------------------

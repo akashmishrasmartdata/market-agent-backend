@@ -19,7 +19,7 @@ from app import db
 from app.market.upstox import BARS_CACHE_SECONDS, TODAY_KEEP_SECONDS
 from app.trading import strategy as strategies
 from app.trading.broker import PaperBroker
-from app.trading.engine import keep_bars
+from app.trading.engine import MAX_KEEP_BARS, keep_bars
 from app.trading.governance import LIVE_PHRASE, Governance
 from app.trading.manager import TradingManager
 from app.trading.views import IST, days_for, history_bars
@@ -191,7 +191,8 @@ MTF = {
 def test_a_strategy_knows_how_many_bars_its_indicators_need():
     sd = strategies.parse(MTF)
     assert sd.bars_needed() == 3 * 50 * 12 == 1800  # an hourly EMA of 50, in 5-minute bars
-    assert keep_bars(sd) == 1800 > history_bars(5)
+    # The review of 22 Dec 2026: an hourly chart holds 90 sessions (6,750 five-minute bars), at most MAX_KEEP_BARS.
+    assert keep_bars(sd) == MAX_KEEP_BARS > history_bars(5)
     assert strategies.parse({**MTF, "long_entry": {"left": "close", "op": "gt", "right": {"ind": "ema", "params": {"period": 20}}}}).bars_needed() == 60
     assert days_for(5, 1800) >= 26 * 7 // 5  # some 26 sessions of 5-minute bars
 
@@ -201,8 +202,8 @@ def test_earlier_bars_from_the_broker_fill_what_the_one_minute_history_lacks():
 
     async def earlier_bars(key, name, minutes, days):
         asked.append((key, minutes, days))
-        start = datetime(DAY.year, DAY.month, DAY.day, 9, 15, tzinfo=IST).timestamp() - 40 * 86400
-        return np.asarray([[start + i * 300, 1000, 1001, 999, 1000, 10] for i in range(2000)], dtype=float)
+        start = datetime(DAY.year, DAY.month, DAY.day, 9, 15, tzinfo=IST).timestamp() - 60 * 86400
+        return np.asarray([[start + i * 300, 1000, 1001, 999, 1000, 10] for i in range(5000)], dtype=float)  # more than the frame keeps
 
     async def go():
         sid = await _strategy(MTF, sid="mtf")

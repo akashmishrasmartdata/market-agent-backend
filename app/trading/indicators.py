@@ -995,7 +995,16 @@ def _swing(f, strength):
 
 def _swings(f: Frame, k: int):
     """Confirmed swing points in order: (confirmed at bar t, at bar i, price, +1 high / -1 low). A swing high at i is
-    the highest of the k bars on each side, so it is known only at t = i + k."""
+    the highest of the k bars on each side, so it is known only at t = i + k. Computed once per frame and size (many
+    engines read the same swings); a tuple, so no reader can change another's."""
+    cache = f.__dict__.setdefault("_swing_points", {})
+    hit = cache.get(int(k))
+    if hit is None:
+        hit = cache[int(k)] = tuple(_swing_points(f, int(k)))
+    return hit
+
+
+def _swing_points(f: Frame, k: int):
     w = 2 * k + 1
     hi = pd.Series(f.high).rolling(w, center=True, min_periods=w).max().to_numpy()
     lo = pd.Series(f.low).rolling(w, center=True, min_periods=w).min().to_numpy()
@@ -1016,38 +1025,48 @@ def _swings(f: Frame, k: int):
      description="Swing structure: higher highs and higher lows (+1) or lower highs and lower lows (-1). A close through the last swing "
                  "in the trend's direction is a break of structure (BOS); against it, a change of character (CHoCH), the first sign of a turn.")
 def _structure(f, strength):
-    n = f.n
-    trend = np.zeros(n)
-    bos_u, bos_d, ch_u, ch_d = (np.zeros(n) for _ in range(4))
-    lh, ll = np.full(n, np.nan), np.full(n, np.nan)
-    sw = _swings(f, strength)
+    from ..intelligence import incremental  # imported here: incremental imports this module
+
+    fills = {k: 0.0 for k in ("trend", "bos_up", "bos_down", "choch_up", "choch_down")} | {"last_high": np.nan, "last_low": np.nan}
+    o, _ = incremental.run(f, ("structure", int(strength)), lambda src, out: _structure_walk(src, out, int(strength)), fills)
+    return o
+
+
+def _structure_walk(src, o, strength):
+    """_structure bar by bar (a generator a longer frame of the same bars continues: intelligence/incremental.py)."""
     j = 0
     highs, lows = [], []
     state = 0.0
     broken_h = broken_l = None
-    for t in range(n):
-        while j < len(sw) and sw[j][0] <= t:
-            (highs if sw[j][3] == 1 else lows).append(sw[j][2])
-            j += 1
-        if len(highs) >= 2 and len(lows) >= 2:
-            if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
-                state = 1.0
-            elif highs[-1] < highs[-2] and lows[-1] < lows[-2]:
-                state = -1.0
-        if highs and t and np.isfinite(f.close[t]):
-            h = highs[-1]
-            if f.close[t] > h >= f.close[t - 1] and broken_h != h:
-                (ch_u if state < 0 else bos_u)[t] = 1
-                broken_h = h
-        if lows and t and np.isfinite(f.close[t]):
-            lo = lows[-1]
-            if f.close[t] < lo <= f.close[t - 1] and broken_l != lo:
-                (ch_d if state > 0 else bos_d)[t] = 1
-                broken_l = lo
-        trend[t] = state
-        lh[t] = highs[-1] if highs else np.nan
-        ll[t] = lows[-1] if lows else np.nan
-    return {"trend": trend, "bos_up": bos_u, "bos_down": bos_d, "choch_up": ch_u, "choch_down": ch_d, "last_high": lh, "last_low": ll}
+    t = 0
+    while True:
+        sw = src.swings(strength)
+        close = src.close
+        trend, bos_u, bos_d, ch_u, ch_d, lh, ll = (o[k] for k in ("trend", "bos_up", "bos_down", "choch_up", "choch_down", "last_high", "last_low"))
+        while t < src.n:
+            while j < len(sw) and sw[j][0] <= t:
+                (highs if sw[j][3] == 1 else lows).append(sw[j][2])
+                j += 1
+            if len(highs) >= 2 and len(lows) >= 2:
+                if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
+                    state = 1.0
+                elif highs[-1] < highs[-2] and lows[-1] < lows[-2]:
+                    state = -1.0
+            if highs and t and np.isfinite(close[t]):
+                h = highs[-1]
+                if close[t] > h >= close[t - 1] and broken_h != h:
+                    (ch_u if state < 0 else bos_u)[t] = 1
+                    broken_h = h
+            if lows and t and np.isfinite(close[t]):
+                lo = lows[-1]
+                if close[t] < lo <= close[t - 1] and broken_l != lo:
+                    (ch_d if state > 0 else bos_d)[t] = 1
+                    broken_l = lo
+            trend[t] = state
+            lh[t] = highs[-1] if highs else np.nan
+            ll[t] = lows[-1] if lows else np.nan
+            t += 1
+        yield
 
 
 @reg("fvg", "Fair value gap", "structure", [P("min_atr", 0.1, 0, 5, "Least gap, in ATR")],
@@ -1856,3 +1875,8 @@ def snapshot(f: Frame, at: int = -1) -> Dict[str, Optional[float]]:
             v = v / c * 100 if c else None
         out[name] = None if v is None else round(float(v), 4)
     return out
+
+
+# The market intelligence engines' detectors (app/intelligence) register here too, so a rule, a backtest and the
+# snapshot read the same numbers. Imported last: they build on the indicators above.
+from .. import intelligence as _intelligence  # noqa: E402,F401

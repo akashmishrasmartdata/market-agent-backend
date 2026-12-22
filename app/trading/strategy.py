@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import formula as formulas
 from .indicators import DAY_MINUTES, REGISTRY, Frame
+from ..intelligence import registry as intel
 
 TIMEFRAMES = {"1m": 1, "3m": 3, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "1h": 60}
 # Charts an operand may be read from (multi-timeframe rules): the strategy's own, or a longer one it divides into.
@@ -43,7 +44,7 @@ REGIMES = ("bullish", "bearish", "sideways", "volatile", "uncertain")
 LENGTH_PARAMS = {"period", "slow", "slowest", "fast", "signal", "lookback", "long", "short", "mid", "smooth", "senkou", "kijun", "tenkan",
                  "k", "d", "strength", "pole_bars", "flag_bars"}
 # Indicators that read the previous session (its high, low or close), and the minutes of an NSE session.
-SESSION_INDICATORS = {"prev_day": 1, "day": 1, "gap": 1, "pivots": 1}
+SESSION_INDICATORS = {"prev_day": 1, "day": 1, "gap": 1, "pivots": 1, "vp": 6}  # vp: up to the previous week
 SESSION_MINUTES = 375
 TICK = 0.05  # NSE's price step for most stocks and the index futures
 PRICE_FIELDS = ("close", "open", "high", "low", "volume", "hl2", "hlc3", "ohlc4")
@@ -511,6 +512,11 @@ class StrategyDef(BaseModel):
     entry: EntryOrder = Field(default_factory=EntryOrder)
     scale_out: ScaleOut = Field(default_factory=ScaleOut)
     quality: Optional[QualityGate] = Field(default=None, description="A trade quality score before each entry (the single strategy, ATPS)")
+    # How it uses each market intelligence engine (app/intelligence): context, confirmation, mandatory or research_only
+    # (the default, not stored). Mandatory engines' conditions join the entry rules, read on intelligence_tf.
+    intelligence: Dict[str, str] = Field(default_factory=dict, description="Market intelligence engine -> context | confirmation | mandatory | research_only")
+    intelligence_tf: Optional[Literal["1m", "3m", "5m", "10m", "15m", "30m", "1h", "1d"]] = Field(
+        default=None, description="The chart the mandatory engines are read on (its own, or a longer one it divides into); none = its own")
 
     @field_validator("session_start", "session_end")
     @classmethod
@@ -557,6 +563,16 @@ class StrategyDef(BaseModel):
         if self.scale_out.enabled and self.target.type == "rr" and self.scale_out.at_r >= self.target.value:
             raise ValueError(f"the scale-out ({self.scale_out.at_r:g}R) must come before the target ({self.target.value:g}R)")
         own = OPERAND_TFS[self.timeframe]
+        try:
+            self.intelligence = intel.check_modes(self.intelligence)
+        except intel.IntelError as exc:
+            raise ValueError(str(exc)) from None
+        if self.intelligence_tf is not None:
+            m = OPERAND_TFS[self.intelligence_tf]
+            if m == own:
+                self.intelligence_tf = None
+            elif m < own or (self.intelligence_tf != "1d" and m % own):
+                raise ValueError(f"intelligence_tf: a {self.timeframe} strategy reads the engines on its own chart or a longer one it divides into")
         for o in self.all_operands():
             tf = o.get("tf")
             if not tf:
@@ -595,6 +611,10 @@ class StrategyDef(BaseModel):
         out: List[dict] = []
         for k in ("long_entry", "short_entry", "long_exit", "short_exit"):
             out += operands(getattr(self, k))
+        for side in self.sides():
+            r = self.mandatory_rule(side)
+            if r is not None:
+                out += operands(r)
         for lev in (self.stop, self.target, self.trailing):
             out += [o for o in (lev.operand, lev.short_operand) if isinstance(o, dict)]
         return out
@@ -645,8 +665,73 @@ class StrategyDef(BaseModel):
     def sides(self) -> List[str]:
         return ["long", "short"] if self.direction == "both" else [self.direction]
 
-    def signals(self, f: Frame, ctx: Optional[dict] = None) -> Dict[str, np.ndarray]:
-        """Entry signals at each bar's close, inside the session window."""
+    @property
+    def mandatory(self) -> List[str]:
+        """The intelligence engines whose conditions every entry must meet."""
+        return [k for k, v in self.intelligence.items() if v == intel.MANDATORY]
+
+    def mandatory_rule(self, side: str, only: Optional[str] = None) -> Optional[dict]:
+        """The mandatory engines' conditions for `side`, as one rule (None: no mandatory engine)."""
+        names = [only] if only else self.mandatory
+        if not names:
+            return None
+        parts = [norm_cond(intel.rule(k, side, self.intelligence_tf), f"intelligence.{k}") for k in names]
+        return parts[0] if len(parts) == 1 else {"all": parts}
+
+    def _intel_frame(self, f: Frame) -> Tuple[Frame, np.ndarray]:
+        """The frame the engines are read on (intelligence_tf, built from this one) and, for each of this frame's bars,
+        the index of that frame's last finished bar (-1: none yet)."""
+        if not self.intelligence_tf:
+            return f, np.arange(f.n)
+        return f.higher(OPERAND_TFS[self.intelligence_tf])
+
+    def intel_known(self, f: Frame, module: str) -> np.ndarray:
+        """At each bar: whether the engine is warmed up and has its data there (else a mandatory engine fails closed)."""
+        m = intel.MODULES[module]
+        g, idx = self._intel_frame(f)
+        if not g.n:
+            return np.zeros(f.n, bool)
+        ok = np.arange(1, g.n + 1) >= m.warmup
+        if m.warmup_sessions:
+            ok &= np.cumsum(np.r_[True, g.day[1:] != g.day[:-1]]) > m.warmup_sessions
+        if m.needs_volume and not g.has_volume:
+            ok[:] = False
+        return np.where(idx >= 0, ok[np.maximum(idx, 0)], False)
+
+    def mandatory_failed(self, f: Frame, side: str, i: int = -1) -> List[str]:
+        """The mandatory engines that do not allow this entry at bar i, and why: unknown (warming up, no data) fails
+        closed, as a condition that does not hold does."""
+        out = []
+        on = f" on the {self.intelligence_tf} chart" if self.intelligence_tf else ""
+        for k in self.mandatory:
+            m = intel.MODULES[k]
+            if not bool(self.intel_known(f, k)[i]):
+                g, idx = self._intel_frame(f)
+                j = int(idx[i]) if len(idx) else -1
+                why = (m.warm(g, j) if j >= 0 else "no finished bar yet") or "no data"
+                out.append(f"{m.label} (mandatory) unavailable{on}: {why}")
+            elif not bool(evaluate(self.mandatory_rule(side, k), f)[i]):
+                out.append(f"{m.label} (mandatory) not met{on}: {m.rule_text.get(side, 'its condition')}")
+        return out
+
+    def level_block(self, f: Frame, i: int, side: str, entry: float, stop: float, target: float) -> List[str]:
+        """Mandatory engines that judge the trade's own levels (support / resistance against the target): why they
+        reject these, read at bar i (backtest and live trader alike)."""
+        out = []
+        for k in self.mandatory:
+            m = intel.MODULES[k]
+            if m.level_check is None:
+                continue
+            g, idx = self._intel_frame(f)
+            j = int(idx[i]) if len(idx) else -1
+            why = "no finished bar yet" if j < 0 else m.level_check(g, j, side, entry, stop, target)
+            if why:
+                out.append(f"{m.label} (mandatory): {why}")
+        return out
+
+    def signals(self, f: Frame, ctx: Optional[dict] = None, mandatory: bool = True) -> Dict[str, np.ndarray]:
+        """Entry signals at each bar's close, inside the session window, meeting the mandatory intelligence engines'
+        conditions (mandatory=False: the rules alone, so the live trader can record what an engine rejected)."""
         if self.swing:
             inside = np.ones(f.n, bool)  # daily bars: no time-of-day window
         else:
@@ -657,6 +742,11 @@ class StrategyDef(BaseModel):
         for side in self.sides():
             rule = self.long_entry if side == "long" else self.short_entry
             out[side] = evaluate(rule, f, ctx) & inside
+            m = self.mandatory_rule(side) if mandatory else None
+            if m is not None:
+                out[side] &= evaluate(m, f, ctx)
+                for k in self.mandatory:  # warming up / no data: no signal (fails closed), as decide() rejects it live
+                    out[side] &= self.intel_known(f, k)
         return out
 
     def exit_signal(self, f: Frame, side: str, ctx: Optional[dict] = None) -> Optional[np.ndarray]:
@@ -754,6 +844,9 @@ class StrategyDef(BaseModel):
             if self.scale_out.enabled else None,
             "tags": ("needs " + ", ".join(self.require_tags) if self.require_tags else "") + ("; " if self.require_tags and self.avoid_tags else "")
             + ("not when " + ", ".join(self.avoid_tags) if self.avoid_tags else "") or None,
+            "intelligence": intel.modes_text(self.intelligence, self.intelligence_tf),
+            "must_also": "; ".join(f"{lab}: {lg if self.direction != 'short' else sh}" + (f" (short: {sh})" if self.direction == "both" else "")
+                                   for lab, lg, sh in intel.mandatory_text(self.intelligence)) or None,
         }
 
     def entry_trigger(self, f: Frame, i: int, side: str) -> Optional[float]:
@@ -1093,7 +1186,14 @@ BUILTINS: Dict[str, dict] = {
 }
 
 # The intraday trader's default strategies (swing ones run in the swing runner).
+# The predefined strategy library's templates (app/intelligence/library.py): built-ins like the others, switched off
+# until their owner switches them on, and not in a trader's default set.
+from ..intelligence.library import TEMPLATES as _LIBRARY  # noqa: E402
+
+LIBRARY_IDS = [k for k in _LIBRARY if k not in BUILTINS]
+BUILTINS.update({k: v for k, v in _LIBRARY.items() if k in LIBRARY_IDS})
 INTRADAY_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding", "intraday") == "intraday"]
+DEFAULT_INTRADAY = [k for k in INTRADAY_BUILTINS if k not in LIBRARY_IDS]  # a trader's strategies unless chosen otherwise
 SWING_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding") == "swing"]
 
 
