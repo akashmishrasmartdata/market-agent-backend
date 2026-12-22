@@ -52,7 +52,8 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+asyncpg://market_agent:${POSTGRES_PASSWORD}@market-agent-db:5432/market_agent
-      MONGODB_URL: ${MONGODB_URL:-mongodb://market_agent:${MONGO_PASSWORD}@market-agent-mongo:27017/market_agent?authSource=admin}
+      # .env's MONGODB_URL, else its MONGODB_URI (e.g. Atlas), else the MongoDB container below.
+      MONGODB_URL: ${MONGODB_URL:-${MONGODB_URI:-mongodb://market_agent:${MONGO_PASSWORD}@market-agent-mongo:27017/market_agent?authSource=admin}}
     ports:
       - "${BACKEND_BIND:-127.0.0.1}:${BACKEND_PORT:-9400}:9400"
     extra_hosts:

@@ -63,11 +63,12 @@ DATABASE_URL = database_url(os.getenv("DATABASE_URL", "") or "sqlite+aiosqlite:/
 # MongoDB (e.g. Atlas): when set, every table is kept there instead of DATABASE_URL (app/mongo.py), e.g.
 # mongodb+srv://user:password@cluster0.abcde.mongodb.net/?retryWrites=true&w=majority. The database is the one named
 # in the URL, else MONGODB_DB.
-MONGODB_URL = os.getenv("MONGODB_URL", "").strip()
+# MONGODB_URI / MONGODB_DB_NAME (the names many hosts and guides use) are read too when the usual ones are not set.
+MONGODB_URL = (os.getenv("MONGODB_URL", "") or os.getenv("MONGODB_URI", "")).strip()
 # A disk that is erased on every deploy and restart (Render's free web services; Render sets RENDER=true): a SQLite file
 # there loses every trader, trade and setting each time, so /health and the dashboard warn about it.
 EPHEMERAL_DISK = _on("EPHEMERAL_DISK", "on" if os.getenv("RENDER", "").strip() else "off")
-MONGODB_DB = os.getenv("MONGODB_DB", "").strip() or "market_agent"
+MONGODB_DB = (os.getenv("MONGODB_DB", "") or os.getenv("MONGODB_DB_NAME", "")).strip() or "market_agent"
 
 # The SmartAgentic ML Server: its /v1/finance routes (Kronos, FinBERT, LightGBM / XGBoost direction, Chronos-2 on
 # prices). No token while the ML server has no ML_FINANCE_TOKEN; if it sets one, ML_FINANCE_TOKEN here must match.
