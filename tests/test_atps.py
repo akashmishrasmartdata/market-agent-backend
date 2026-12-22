@@ -446,6 +446,26 @@ def test_only_the_switched_on_strategies_trade_one_or_several(single, client):
     assert ("strategy_on", "atps-stocks") in acts and ("strategy_off", "atps-stocks") in acts and ("strategy_on", "ema-crossover") in acts
 
 
+def test_a_traders_settings_show_the_switched_on_strategies(single, client):
+    a = client.post("/v1/trading/agents", json={"name": "Desk", "settings": {"strategies": ["momentum", "breakout"]}}, headers=KEY)
+    assert a.status_code == 201 and a.json()["settings"]["strategies"] == []  # its saved list is not what trades
+    client.post("/v1/trading/strategies/atps-index/trading", json={"on": True, "confirm": True}, headers=KEY)
+    aid = a.json()["id"]
+    assert client.get(f"/v1/trading/agents/{aid}", headers=KEY).json()["settings"]["strategies"] == ["atps-index"]
+    assert [x["settings"]["strategies"] for x in client.get("/v1/trading/agents", headers=KEY).json()["agents"]] == [["atps-index"]]
+
+
+def test_new_settings_on_a_running_trader_keep_the_switched_strategies(single):
+    async def go():
+        tr = _trader()
+        tr.replay = False
+        tr.cfg.strategies = ["atps-stocks"]  # as read from the switches
+        tr.apply_config(TraderConfig.model_validate({"strategies": ["momentum"]}))
+        return tr.cfg.strategies
+
+    assert run(go()) == ["atps-stocks"]
+
+
 def test_the_switch_is_for_single_strategy_servers_only(client):
     r = client.post("/v1/trading/strategies/atps-stocks/trading", json={"on": True, "confirm": True}, headers=KEY)
     assert r.status_code == 409 and "Pause / Activate" in r.json()["detail"]

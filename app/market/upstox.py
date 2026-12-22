@@ -46,7 +46,14 @@ QUOTES_PER_CALL = 500  # Upstox's limit for a market quote request
 AT_ONCE = 4  # requests in flight (Upstox allows 50 a second, 500 a minute)
 
 INDEX_KEYS = {sym: key for sym, (key, _) in symbols.INDICES.items()}
-INDEX_FUTURES = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}  # index futures the trading agent can paper-trade
+# Index futures the trading agent reads (their volume and VWAP) and can paper-trade: name -> the dashboard's spot symbol.
+INDEX_FUTURES = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "^CNXFIN", "MIDCPNIFTY": None, "NIFTYNXT50": None, "SENSEX": "^BSESN",
+                 "BANKEX": "^BSEBANKEX"}
+INDEX_FUTURES_BOOK = {"SENSEX": "BSE", "BANKEX": "BSE"}  # in BSE's instrument file (BSE_FO); the rest in NSE's (NSE_FO)
+# A futures line names its index by underlying_symbol, and by underlying_key (the index's own instrument key).
+INDEX_FUTURE_KEYS = {"NSE_INDEX|Nifty 50": "NIFTY", "NSE_INDEX|Nifty Bank": "BANKNIFTY", "NSE_INDEX|Nifty Fin Service": "FINNIFTY",
+                     "NSE_INDEX|NIFTY MID SELECT": "MIDCPNIFTY", "NSE_INDEX|Nifty Next 50": "NIFTYNXT50", "BSE_INDEX|SENSEX": "SENSEX",
+                     "BSE_INDEX|BANKEX": "BANKEX"}
 
 # Regular hours in IST, (open, close). MCX's evening close follows US daylight saving (23:30 or 23:55): the later one.
 # CDS = NSE currency derivatives.
@@ -134,10 +141,12 @@ def parse_book(rows: List[dict]) -> dict:
         seg, key = r.get("segment"), r.get("instrument_key")
         if not key:
             continue
-        if seg == "NSE_FO" and r.get("instrument_type") == "FUT" and r.get("underlying_symbol") in INDEX_FUTURES:
-            last = int(r.get("last_trading_date") or r.get("expiry") or 0)
-            idx.setdefault(r["underlying_symbol"], []).append((last, key, str(r.get("trading_symbol") or key), int(r.get("lot_size") or 1)))
-            continue
+        if seg in ("NSE_FO", "BSE_FO") and r.get("instrument_type") == "FUT":
+            u = r.get("underlying_symbol") if r.get("underlying_symbol") in INDEX_FUTURES else INDEX_FUTURE_KEYS.get(str(r.get("underlying_key") or ""))
+            if u and seg == ("BSE_FO" if INDEX_FUTURES_BOOK.get(u) == "BSE" else "NSE_FO"):
+                last = int(r.get("last_trading_date") or r.get("expiry") or 0)
+                idx.setdefault(u, []).append((last, key, str(r.get("trading_symbol") or key), int(r.get("lot_size") or 1)))
+                continue
         if seg in ("NSE_EQ", "BSE_EQ"):
             name = str(r.get("short_name") or r.get("name") or "")
             names = [str(r.get("trading_symbol") or "").upper()]
@@ -520,8 +529,10 @@ class UpstoxMarketData:
         return hit[0] if hit else None
 
     async def index_future(self, underlying: str, now: Optional[datetime] = None) -> Optional[dict]:
-        """The front-month futures contract of NIFTY or BANKNIFTY: key, contract, lot size and last trading time."""
-        contracts = (await self._book("NSE")).get("idx_fut", {}).get(underlying.upper(), [])
+        """The front-month futures contract of an index (INDEX_FUTURES: NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50
+        on NSE; SENSEX, BANKEX on BSE): key, contract, lot size and last trading time."""
+        u = underlying.upper()
+        contracts = (await self._book(INDEX_FUTURES_BOOK.get(u, "NSE"))).get("idx_fut", {}).get(u, [])
         ms = (now or datetime.now(timezone.utc)).timestamp() * 1000
         c = next((x for x in contracts if x[0] > ms), None)
         if c is None:

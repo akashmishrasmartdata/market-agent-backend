@@ -53,6 +53,7 @@ from ..llm import LlmError
 from ..llm.pricing import cost_usd
 from ..ml_server import MlServerError
 from . import allocation, atps, costs, discovery, execution, gaps, learning, regime as regimes, scanner, store
+from . import markets as markets_mod
 from . import plan as planner
 from . import strategy as strategies
 from .broker import BrokerError, OrderRequest, OrderResult, PaperBroker, ShutBroker, UpstoxBroker
@@ -103,7 +104,8 @@ def _r(x: Optional[float], d: int = 2) -> Optional[float]:
 
 class IndexSettings(BaseModel):
     enabled: bool = True
-    underlyings: List[Literal["NIFTY", "BANKNIFTY"]] = Field(default_factory=lambda: ["NIFTY", "BANKNIFTY"])
+    # On a single-strategy server the strategies' own choices (Strategies page) set these (Trader._load_strategies).
+    underlyings: List[Literal["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"]] = Field(default_factory=lambda: ["NIFTY", "BANKNIFTY"])
     instrument: Literal["options", "futures"] = Field(default="options", description="options: buy the at-the-money call/put; futures: needs leverage on")
 
 
@@ -376,6 +378,7 @@ class Trader:
         self._alloc: Dict[str, dict] = {}
         self._samples: List[dict] = []
         self._strats: Dict[str, Tuple[db.TradingStrategy, Optional[strategies.StrategyDef]]] = {}
+        self._mk: Dict[str, dict] = {}  # where each strategy trades (markets.py), a live trader only
         self._strats_at = 0.0
         self._frames: Dict[Tuple[str, int], Tuple[int, Frame]] = {}
         self._bars: Dict[str, Any] = {}
@@ -482,9 +485,42 @@ class Trader:
                 out[sid] = (r, None)
                 self.counts[f"bad strategy {sid}"] += 1
                 logger.warning("strategy %s does not parse: %s", sid, exc)
+        # Where each one trades (Strategies page): a live trader only; replays and backtests keep their own instruments.
+        self._mk = {} if self.replay else {sid: markets_mod.of(r) for sid, r in rows.items()}
+        if config.SINGLE_STRATEGY and not self.replay:
+            on = [(markets_mod.of(r), sd) for r, sd in out.values() if sd is not None and not sd.swing]
+            idx = {u for m, sd in on if sd.instruments != "stocks" for u in markets_mod.indices(m)}
+            self.cfg.index.underlyings = [u for u in markets_mod.INDEX_IDS if u in idx]
+            self.cfg.index.enabled = bool(idx)
+            self.cfg.trade_stocks = any(sd.instruments != "index" for _, sd in on)
         # Strategies of open positions that were since removed from the list still manage their positions.
         self._strats = out
         self._strats_at = time.time()
+
+    def _may_trade(self, sid: str, tg: dict) -> bool:
+        """Whether a strategy may trade this stock or index: its owner's choice (Strategies page; live traders only)."""
+        m = self._mk.get(sid)
+        if m is None:
+            return True
+        if tg["kind"] == "stock":
+            return m["stocks"] == "all" or tg["symbol"] in m["stocks"]
+        if tg["kind"] == "index":
+            return tg["underlying"] in markets_mod.indices(m)
+        return True
+
+    def _stock_choice(self) -> Tuple[bool, List[str]]:
+        """What the scan reads for the active stock strategies: the shortlist (some trade every Nifty 500 stock) and the
+        stocks picked by the others."""
+        every, picked = not self._mk, []
+        for sid, (row, sd) in self._strats.items():
+            if sd is None or sd.swing or row.status != "active" or sd.instruments == "index":
+                continue
+            m = self._mk.get(sid)
+            if m is None or m["stocks"] == "all":
+                every = True
+            else:
+                picked += [x for x in m["stocks"] if x not in picked]
+        return every, picked
 
     async def _defs_of(self, ids: List[str]) -> Dict[str, strategies.StrategyDef]:
         """The rules of these strategies, also of one taken off this trader's list since its position opened: the
@@ -571,6 +607,10 @@ class Trader:
         """New settings on a running trader. A different capital moves the day's start and the peak with it,
         as a deposit or a withdrawal would, so that it is not counted as a profit or a loss."""
         delta = cfg.risk.capital - self.cfg.risk.capital
+        if config.SINGLE_STRATEGY and not self.replay:
+            # The switches and the strategies' own choices decide what trades, not the saved settings (_load_strategies).
+            cfg.strategies = list(self.cfg.strategies)
+            cfg.index.underlyings, cfg.index.enabled, cfg.trade_stocks = list(self.cfg.index.underlyings), self.cfg.index.enabled, self.cfg.trade_stocks
         self.cfg = cfg
         if delta:
             for k in ("day_start_equity", "peak_equity", "loss_from"):
@@ -615,9 +655,10 @@ class Trader:
         """The index futures of the day, looked up once a day. One that failed to look up (the instrument file not
         downloaded yet, say) is tried again after FUTS_RETRY seconds, not left out for the rest of the day."""
         retry = bool(self._futs_failed) and time.time() - self._futs_tried >= FUTS_RETRY
-        if self._futs_day != day or retry:
+        wanted = set(self.cfg.index.underlyings if self.cfg.index.enabled else []) | {"NIFTY"}  # NIFTY futures also give the regime
+        new = self._futs_day == day and bool(wanted - set(self._futs) - set(self._futs_failed))  # an index chosen today
+        if self._futs_day != day or retry or new:
             futs = dict(self._futs) if self._futs_day == day else {}
-            wanted = set(self.cfg.index.underlyings if self.cfg.index.enabled else []) | {"NIFTY"}  # NIFTY futures also give the regime
             failed = []
             for u in sorted(wanted - set(futs)):
                 try:
@@ -808,10 +849,15 @@ class Trader:
         targets: Dict[str, dict] = {}
         member_by_sym = {m.symbol: m for m in members}
         if self.cfg.trade_stocks:
-            for sym in res["shortlist"]:
-                m = member_by_sym[sym]
+            every, picked = self._stock_choice()
+            for sym in (list(res["shortlist"]) if every else []) + [x for x in picked if not every or x not in res["shortlist"]]:
+                m = member_by_sym.get(sym)
+                if m is None:
+                    continue  # a picked stock no longer in the Nifty 500
                 targets[m.key] = {"kind": "stock", "symbol": sym, "underlying": sym, "sector": m.industry, "row": by_sym.get(sym), "member": m}
         for u, f in futs.items():
+            if u != "NIFTY" and u not in self.cfg.index.underlyings:
+                continue  # looked up earlier today, no longer chosen
             targets.setdefault(f["key"], {"kind": "index", "symbol": f["contract"], "underlying": u, "sector": SECTOR_INDEX, "row": None, "future": f})
         for p in self.positions.values():
             targets.setdefault(p.watch_key, {"kind": "position", "symbol": p.underlying, "underlying": p.underlying, "sector": p.sector, "row": by_sym.get(p.underlying)})
@@ -911,6 +957,8 @@ class Trader:
                 if tg["kind"] == "index" and (sd.instruments == "stocks" or not self.cfg.index.enabled or tg["underlying"] not in self.cfg.index.underlyings
                                               or (tg.get("future") or {}).get("regime_only")):
                     continue  # a replay reading the market from a later month's contract does not trade it
+                if not self._may_trade(sid, tg):
+                    continue  # not where its owner chose (Strategies page)
                 f = self._frame(key, sd.minutes, now, keep_bars(sd))
                 if f is None or f.n < 60:
                     continue

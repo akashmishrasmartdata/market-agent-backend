@@ -260,6 +260,9 @@ class TradingStrategy(Base):
     # Switched on for the auto traders by the owner (Strategies page): on a single-strategy server only these trade.
     # None or False = off (every strategy starts off).
     trading: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    # Where it trades (Strategies page, app/trading/markets.py): {"index": "all" | [ids], "stocks": "all" | [symbols]};
+    # None = NIFTY and BANKNIFTY, and every Nifty 500 stock.
+    markets: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     backtest: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)  # the last backtest's score (verdict, trades, avg R...)
     version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # the TradingStrategyVersion its rules are
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

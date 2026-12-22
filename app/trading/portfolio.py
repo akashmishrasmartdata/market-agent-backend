@@ -14,7 +14,7 @@ import numpy as np
 
 from . import allocation, store
 
-SPOT = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}
+SPOT = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "^CNXFIN", "SENSEX": "^BSESN", "BANKEX": "^BSEBANKEX"}
 CORR_DAYS = 60
 
 

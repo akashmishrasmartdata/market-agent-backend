@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from sqlalchemy import delete, func, select
 
 from .. import db
+from . import markets as markets_mod
 from . import strategy as strategies
 
 logger = logging.getLogger("trading.store")
@@ -202,6 +203,7 @@ def strategy_out(r: db.TradingStrategy, live: Optional[dict] = None) -> dict:
         # The owner's switch (Strategies page): on a single-strategy server only switched-on strategies trade.
         "trading": is_on(r), "switch_refusal": switch_refusal(r, sd) if sd is not None else (f"its rules do not read ({err})" if err else None),
         "validated": is_validated(r),
+        "markets": markets_mod.of(r),  # where it trades: {"index": "all" | [ids], "stocks": "all" | [symbols]}
         "timeframe": r.definition.get("timeframe"), "instruments": r.definition.get("instruments", "stocks"), "direction": r.definition.get("direction"),
         "description": r.definition.get("description", ""), "rules": sd.rules_text() if sd else None, "live_only": bool(sd and sd.live_only),
         "error": err, "backtest": bt or None, "verdict": bt.get("verdict") if bt else ("live only" if sd and sd.live_only else "not tested"),

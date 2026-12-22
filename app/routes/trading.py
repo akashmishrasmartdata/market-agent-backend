@@ -10,8 +10,9 @@ live gate is open (see /governance); nothing here places a real order by itself.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ from ..llm import LlmError
 from ..llm.pricing import cost_usd
 from ..security import require_api_key
 from ..trading import allocation, atps, compare, engines as engines_mod, history, lab, learning, portfolio as portfolio_mod, store
+from ..trading import markets as markets_mod
 from ..trading import strategy as strategies
 from ..trading.engine import TraderConfig
 from ..trading.governance import Breakers, Governance, Limits
@@ -73,12 +75,38 @@ class AgentUpdate(BaseModel):
     settings: Optional[TraderConfig] = None
 
 
-def agent_out(a: db.TradingAgent, snap: Optional[dict] = None) -> dict:
+async def _switched_on() -> Optional[dict]:
+    """What a trader runs on a single-strategy server, not its saved settings: the strategies switched on (Strategies
+    page) and the indices and stocks they chose (Trader._load_strategies does the same)."""
+    if not config.SINGLE_STRATEGY:
+        return None
+    ids = await store.switched_on()
+    rows = await store.load_strategies(ids) if ids else {}
+    idx, stocks = set(), False
+    for sid in ids:
+        r = rows.get(sid)
+        try:
+            sd = strategies.parse(r.definition) if r is not None else None
+        except strategies.StrategyError:
+            sd = None
+        if sd is None or sd.swing:
+            continue
+        stocks = stocks or sd.instruments != "index"
+        if sd.instruments != "stocks":
+            idx |= set(markets_mod.indices(markets_mod.of(r)))
+    return {"strategies": ids, "underlyings": [u for u in markets_mod.INDEX_IDS if u in idx], "trade_stocks": stocks}
+
+
+def agent_out(a: db.TradingAgent, snap: Optional[dict] = None, on: Optional[dict] = None) -> dict:
     st = a.state or {}
     try:
         settings = TraderConfig.model_validate(a.settings or {}).model_dump()  # every field, new ones with their defaults
     except Exception:  # noqa: BLE001 - settings saved by an older build that no longer validate are shown as stored
         settings = a.settings
+    if on is not None and isinstance(settings, dict):
+        # the switches and the strategies' choices decide what trades (Trader._load_strategies)
+        settings = {**settings, "strategies": list(on["strategies"]), "trade_stocks": on["trade_stocks"],
+                    "index": {**(settings.get("index") or {}), "underlyings": list(on["underlyings"]), "enabled": bool(on["underlyings"])}}
     return {"id": a.id, "name": a.name, "status": a.status, "settings": settings, "created_at": _iso(a.created_at), "updated_at": _iso(a.updated_at),
             "running": snap is not None, "live": snap, "state": {k: st.get(k) for k in ("day", "suspended", "outlook", "llm", "killed", "day_start_equity", "peak_equity")},
             "real_orders_enabled": config.LIVE_TRADING_ENABLED, "single_strategy": config.SINGLE_STRATEGY}
@@ -96,9 +124,10 @@ async def agents(request: Request) -> dict:
         rows = (await s.execute(select(db.TradingAgent).order_by(db.TradingAgent.created_at))).scalars().all()
         stats = dict((await s.execute(select(db.TradingTrade.agent_id, func.count()).where(db.TradingTrade.mode == "live").group_by(db.TradingTrade.agent_id))).all())
     out = []
+    on = await _switched_on()
     for a in rows:
         snap = _mgr(request).snapshot(a.id)
-        d = agent_out(a, None)
+        d = agent_out(a, None, on)
         d["running"] = snap is not None
         d["summary"] = None if snap is None else {k: snap.get(k) for k in ("equity", "day_pnl", "realized")} | {"open": len(snap["positions"])}
         d["trades"] = stats.get(a.id, 0)
@@ -114,7 +143,7 @@ async def create_agent(body: AgentIn) -> dict:
         a = db.TradingAgent(name=body.name.strip(), settings=body.settings.model_dump(mode="json"), state={})
         s.add(a)
         await s.commit()
-    return agent_out(a)
+    return agent_out(a, None, await _switched_on())
 
 
 @router.get("/agents/{agent_id}")
@@ -126,7 +155,7 @@ async def agent(agent_id: str, request: Request) -> dict:
         day_rows = (await s.execute(select(db.TradingDay).where(db.TradingDay.agent_id == agent_id, db.TradingDay.mode == "live").order_by(desc(db.TradingDay.day)).limit(1))).scalars().all()
         tot = (await s.execute(select(func.count(), func.coalesce(func.sum(db.TradingTrade.net), 0.0), func.sum(case((db.TradingTrade.net > 0, 1), else_=0)))
                                .where(db.TradingTrade.agent_id == agent_id, db.TradingTrade.mode == "live", db.TradingTrade.status == "closed"))).one()
-    out = agent_out(a, _mgr(request).snapshot(agent_id))
+    out = agent_out(a, _mgr(request).snapshot(agent_id), await _switched_on())
     out["totals"] = {"trades": tot[0], "net": round(float(tot[1] or 0), 2), "wins": int(tot[2] or 0)}
     out["last_day"] = day_out(day_rows[0]) if day_rows else None
     out["live_problem"] = _mgr(request).live_problem()
@@ -741,6 +770,81 @@ async def switch_strategy(sid: str, body: SwitchIn, request: Request) -> dict:
     verdict = (row.backtest or {}).get("verdict") or "never backtested"
     await m.gov.audit("strategy_on" if body.on else "strategy_off", sid,
                       f"{row.name} switched {'on' if body.on else 'off'} for trading" + (f" (not validated: {verdict}; half-size paper test)" if body.on and not store.is_validated(row) else ""))
+    return store.strategy_out(row, (await _live_stats()).get(sid))
+
+
+_UNIVERSE: Dict[int, Any] = {}
+
+
+async def _nifty500(request: Request) -> List[Any]:
+    """The Nifty 500 members (the trader's universe), as the running trader reads them, else from the same cache."""
+    from ..trading.universe import Universe
+    tr = next(iter(getattr(_mgr(request), "live", {}).values()), None)
+    uni = getattr(getattr(tr, "view", None), "universe", None)
+    if uni is None:
+        mk = _market(request)
+        uni = _UNIVERSE.get(id(mk))
+        if uni is None:
+            uni = _UNIVERSE[id(mk)] = Universe(mk, store.Cache())
+    return await uni.members()
+
+
+@router.get("/markets")
+async def tradable_markets(request: Request) -> dict:
+    """Where a strategy may trade (Strategies page): the indices with options and futures, each with today's futures
+    contract (None: not found today, so it cannot trade today), and the Nifty 500 stocks."""
+    mk = _market(request)
+
+    async def fut(u: str) -> Optional[dict]:
+        if not hasattr(mk, "index_future"):
+            return None
+        try:
+            f = await asyncio.wait_for(mk.index_future(u), 20)
+        except Exception:  # noqa: BLE001 - shown as not found today
+            return None
+        return {"contract": f["contract"], "lot_size": f["lot_size"]} if f else None
+
+    futs = await asyncio.gather(*(fut(u) for u in markets_mod.INDEX_IDS))
+    members = await _nifty500(request)
+    return {"indices": [{"id": u, "name": n, "exchange": ex, "options": o, "future": f}
+                        for (u, (n, ex, o)), f in zip(markets_mod.INDICES.items(), futs)],
+            "default_index": markets_mod.DEFAULT_INDEX, "max_stocks": markets_mod.MAX_STOCKS,
+            "stocks": [{"symbol": m.symbol, "name": m.name, "industry": m.industry} for m in members],
+            "not_tradable": "Sector indices such as Nifty IT or Nifty Pharma have no options or futures, so they cannot be traded."}
+
+
+class MarketsIn(BaseModel):
+    index: Optional[Union[Literal["all"], List[str]]] = None
+    stocks: Optional[Union[Literal["all"], List[str]]] = None
+
+
+@router.put("/strategies/{sid}/markets")
+async def strategy_markets(sid: str, body: MarketsIn, request: Request) -> dict:
+    """Where a strategy trades: one index or several (or all), and every Nifty 500 stock or only the ones picked."""
+    members = None
+    if body.stocks not in (None, "all"):
+        try:
+            members = {m.symbol for m in await _nifty500(request)}
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(503, f"The Nifty 500 list could not be read ({exc}); try again in a minute.") from exc
+    try:
+        change = markets_mod.check(body.index, body.stocks, members)
+    except markets_mod.MarketsError as exc:
+        _fail(exc)
+    async with db.sessions()() as s:
+        row = await s.get(db.TradingStrategy, sid)
+        if row is None:
+            raise HTTPException(404, "That strategy does not exist (deleted?).")
+        row.markets = {**markets_mod.of(row), **change}
+        await s.commit()
+    m = _mgr(request)
+    for tr in m.live.values():
+        tr._strats_at = 0.0  # read again at the next scan
+    try:
+        instruments = strategies.parse(row.definition).instruments
+    except strategies.StrategyError:
+        instruments = "both"
+    await m.gov.audit("strategy_markets", sid, f"{row.name} trades {markets_mod.text(markets_mod.of(row), instruments)}")
     return store.strategy_out(row, (await _live_stats()).get(sid))
 
 

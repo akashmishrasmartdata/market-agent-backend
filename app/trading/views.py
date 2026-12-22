@@ -512,7 +512,7 @@ def front_month_then(expires_ms: float, day: date) -> bool:
 
 
 def spot_of(underlying: str) -> str:
-    return INDEX_FUTURES.get(underlying.upper(), underlying)
+    return INDEX_FUTURES.get(underlying.upper()) or underlying
 
 
 def utc(ts: float) -> datetime:
