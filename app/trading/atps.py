@@ -12,8 +12,9 @@ AI Adaptive Trend Pullback Strategy (ATPS): the single strategy the agent trades
   80 and up is traded (90 and up first), 70-79 goes on the watchlist only, under 70 is rejected. The score is a
   measure of how cleanly the setup matches the strategy, not a chance of profit.
 * enforce() holds a trader's settings to the strategy on a single-strategy server (config.SINGLE_STRATEGY, on unless set
-  off): only these two strategies, the spec's risk limits as the most it may take, paper only, no swing (overnight)
-  positions, no plan that moves the target or extends the hold, the models only validating.
+  off): the spec's risk limits as the most it may take, paper only, no swing (overnight) positions, no plan that moves
+  the target or extends the hold, the models only validating. What trades is what the owner switches on on the
+  Strategies page (TradingStrategy.trading: one strategy or several, ATPS or not; none on = no new trades).
 """
 
 from __future__ import annotations
@@ -226,7 +227,7 @@ def text(q: dict) -> str:
 # --- the trader's settings held to the strategy --------------------------------------------------------------------------
 
 LOCKS = [
-    ("strategies", "only the ATPS strategies (stocks and NIFTY / BANKNIFTY)"),
+    ("strategies", "only the strategies you switch on on the Strategies page (one or several; none on = no new trades)"),
     ("risk.risk_per_trade_pct", f"at most {RULES['risk_per_trade_pct']}% of capital at risk a trade"),
     ("risk.max_daily_loss_pct", f"new trades stop for the day at a {RULES['maximum_daily_loss_pct']}% loss"),
     ("risk.max_trades_per_day", f"at most {RULES['maximum_daily_trades']} trades a day"),
@@ -238,7 +239,7 @@ LOCKS = [
     ("plan", "the target stays 2R and the hold is not extended (no adaptive plan); the best signals by quality score get the slots"),
     ("use_models", "the AI models validate every signal (they never trade on their own)"),
     ("llm_mode", "no LLM note on every trade (the morning outlook and evening review stay)"),
-    ("unvalidated", "until its backtest validates it, ATPS paper-trades at half size"),
+    ("unvalidated", "until its backtest validates it, a strategy paper-trades at half size"),
 ]
 
 
@@ -252,7 +253,6 @@ def enforce(cfg: Any) -> List[str]:
             out.append(f"{what}: {getattr(obj, attr)!r} → {value!r}")
             setattr(obj, attr, value)
 
-    put(cfg, "strategies", list(IDS), "strategies")
     r = cfg.risk
     put(r, "risk_per_trade_pct", min(r.risk_per_trade_pct, float(RULES["risk_per_trade_pct"])), "risk per trade %")
     put(r, "max_daily_loss_pct", min(r.max_daily_loss_pct, float(RULES["maximum_daily_loss_pct"])), "daily loss limit %")

@@ -1280,10 +1280,15 @@ class Discovery:
                           "label": (ap.get(sid) or {}).get("label") if ok else ("1.0" if r is not None and is_v1_0(sid, r.definition) else None),
                           "validated": ok, "pipeline": await self.pipeline(sid)})
         on = bool(config.SINGLE_STRATEGY and config.REQUIRE_VALIDATED_STRATEGY)
+        # What trades is what the owner switched on (Strategies page); switching one on is the owner's approval.
+        switched = await store.switched_on() if config.SINGLE_STRATEGY else []
+        names = {**{sid: r.name for sid, r in rows.items()}, **{sid: r.name for sid, r in (await store.load_strategies([x for x in switched if x not in rows])).items()}}
         return {"status": self.status, "strategies": strat, "runs": await self.runs(), "audit": (await self.audit())[:50],
                 "autonomous": {"gate_on": on, "any_validated": any(s["validated"] for s in strat),
-                               "note": ("autonomous trading is off: no strategy version has passed the research, the shadow paper test and the owner's approval"
-                                        if on and not any(s["validated"] for s in strat) else
+                               "switched_on": [{"id": x, "name": names.get(x, x)} for x in switched],
+                               "note": (("no strategy is switched on (Strategies page): no new trades" if not switched else
+                                         "only the strategies switched on on the Strategies page trade: " + ", ".join(names.get(x, x) for x in switched))
+                                        if config.SINGLE_STRATEGY else
                                         "only the validated version trades" if on else "the validation gate is off on this server (REQUIRE_VALIDATED_STRATEGY=0)")},
                 "acceptance": {**ACCEPT, "min_oos_trades": MIN_OOS_TRADES, "stable_share": STABLE_SHARE, "dsr": DSR_MIN,
                                "shadow_sessions": SHADOW_MIN_SESSIONS, "shadow_trades": SHADOW_MIN_TRADES}}

@@ -553,8 +553,9 @@ async def list_strategies() -> dict:
     order = list(strategies.BUILTINS)
     items = sorted(rows.values(), key=lambda r: (r.source == "builtin", order.index(r.id) if r.id in order else 0, r.created_at or datetime.min))
     return {"strategies": [store.strategy_out(r, live.get(r.id)) for r in items],
-            # On a single-strategy server only these trade; the others stay for research (backtests, the lab).
-            "single_strategy": config.SINGLE_STRATEGY, "trades_with": list(atps.IDS) if config.SINGLE_STRATEGY else None}
+            # On a single-strategy server only the switched-on ones trade (one or several; none = no new trades); the
+            # others stay for research (backtests, the lab).
+            "single_strategy": config.SINGLE_STRATEGY, "trades_with": [r.id for r in items if store.is_on(r)] if config.SINGLE_STRATEGY else None}
 
 
 @router.get("/atps")
@@ -705,6 +706,42 @@ async def backtest_strategy(sid: str, body: BacktestIn, request: Request) -> dic
                                     "which updates the verdict.")
     res.pop("_trades", None)
     return res
+
+
+class SwitchIn(BaseModel):
+    on: bool
+    # Switching on a strategy whose backtest has not validated it: the owner saw that it paper-trades at half size.
+    confirm: bool = False
+
+
+@router.post("/strategies/{sid}/trading")
+async def switch_strategy(sid: str, body: SwitchIn, request: Request) -> dict:
+    """The owner's On / Off switch (single-strategy server): only switched-on strategies trade, one or several. Switching
+    one off stops its new trades; a position it holds is still managed and closed by its own exit rules."""
+    if not config.SINGLE_STRATEGY:
+        raise HTTPException(409, "This server trades every active strategy: use Pause / Activate instead of the switch.")
+    async with db.sessions()() as s:
+        row = await s.get(db.TradingStrategy, sid)
+        if row is None:
+            raise HTTPException(404, "That strategy does not exist (deleted?).")
+        if body.on:
+            why = store.switch_refusal(row)
+            if why:
+                raise HTTPException(409, f"{row.name} cannot trade: {why}.")
+            if not store.is_validated(row) and not body.confirm:
+                verdict = (row.backtest or {}).get("verdict") or "never backtested"
+                raise HTTPException(409, f"{row.name} is not validated ({verdict}): it would paper-trade at half size. Confirm to switch it on anyway.")
+            row.trading, row.status, row.status_note = True, "active", ""
+        else:
+            row.trading = False
+        await s.commit()
+    m = _mgr(request)
+    for tr in m.live.values():
+        tr._strats_at = 0.0  # the traders read the switches again on their next scan, not in 30 s
+    verdict = (row.backtest or {}).get("verdict") or "never backtested"
+    await m.gov.audit("strategy_on" if body.on else "strategy_off", sid,
+                      f"{row.name} switched {'on' if body.on else 'off'} for trading" + (f" (not validated: {verdict}; half-size paper test)" if body.on and not store.is_validated(row) else ""))
+    return store.strategy_out(row, (await _live_stats()).get(sid))
 
 
 @router.post("/strategies/{sid}/{action}")

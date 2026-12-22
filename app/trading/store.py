@@ -158,6 +158,37 @@ async def load_strategies(ids: Optional[List[str]] = None) -> Dict[str, db.Tradi
         return {r.id: r for r in (await s.execute(q)).scalars().all()}
 
 
+def is_on(r: Any) -> bool:
+    """Whether the owner switched this strategy on for the auto traders (Strategies page). Every strategy starts off."""
+    return bool(getattr(r, "trading", None))
+
+
+def is_validated(r: Any) -> bool:
+    """Whether its last backtest validated it (unvalidated ones paper-trade at half size, TraderConfig.unvalidated)."""
+    return (getattr(r, "backtest", None) or {}).get("verdict") == "validated"
+
+
+def switch_refusal(r: Any, sd: Optional[strategies.StrategyDef] = None) -> Optional[str]:
+    """Why this strategy may not be switched on (None: it may)."""
+    if sd is None:
+        try:
+            sd = strategies.parse(r.definition)
+        except strategies.StrategyError as exc:
+            return f"its rules do not read ({exc})"
+    if sd.swing:
+        return "it holds overnight (a swing strategy), and the risk rules allow no overnight positions"
+    return None
+
+
+async def switched_on() -> List[str]:
+    """The strategies the owner switched on, built-ins first in their usual order."""
+    rows = await load_strategies()
+    order = list(strategies.BUILTINS)
+    on = [r for r in rows.values() if is_on(r)]
+    on.sort(key=lambda r: (r.id not in order, order.index(r.id) if r.id in order else 0, str(r.created_at or "")))
+    return [r.id for r in on]
+
+
 def strategy_out(r: db.TradingStrategy, live: Optional[dict] = None) -> dict:
     sd = None
     err = None
@@ -168,6 +199,9 @@ def strategy_out(r: db.TradingStrategy, live: Optional[dict] = None) -> dict:
     bt = r.backtest or {}
     return {
         "id": r.id, "name": r.name, "source": r.source, "status": r.status, "status_note": r.status_note, "definition": r.definition,
+        # The owner's switch (Strategies page): on a single-strategy server only switched-on strategies trade.
+        "trading": is_on(r), "switch_refusal": switch_refusal(r, sd) if sd is not None else (f"its rules do not read ({err})" if err else None),
+        "validated": is_validated(r),
         "timeframe": r.definition.get("timeframe"), "instruments": r.definition.get("instruments", "stocks"), "direction": r.definition.get("direction"),
         "description": r.definition.get("description", ""), "rules": sd.rules_text() if sd else None, "live_only": bool(sd and sd.live_only),
         "error": err, "backtest": bt or None, "verdict": bt.get("verdict") if bt else ("live only" if sd and sd.live_only else "not tested"),

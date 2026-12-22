@@ -148,8 +148,9 @@ class TraderConfig(BaseModel):
 
     @model_validator(mode="after")
     def single_strategy(self) -> "TraderConfig":
-        """A single-strategy server (config.SINGLE_STRATEGY): every trader runs ATPS only, within its risk rules, on
-        paper (atps.enforce). Whatever was saved or sent, these settings are what runs."""
+        """A single-strategy server (config.SINGLE_STRATEGY): every trader runs only the strategies the owner switched on
+        (Strategies page; Trader._load_strategies), within ATPS's risk rules, on paper (atps.enforce). Whatever was saved
+        or sent, these settings are what runs."""
         if config.SINGLE_STRATEGY:
             atps.enforce(self)
         return self
@@ -467,6 +468,9 @@ class Trader:
     async def _load_strategies(self, force: bool = False) -> None:
         if not force and time.time() - self._strats_at < 30:
             return
+        if config.SINGLE_STRATEGY and not self.replay:
+            # The owner's switches (Strategies page) say what trades: one strategy or several, none = no new trades.
+            self.cfg.strategies = await store.switched_on()
         rows = await store.load_strategies(self.cfg.strategies)
         if config.SINGLE_STRATEGY and config.REQUIRE_VALIDATED_STRATEGY and not self.replay:
             self._approved = await self.cache.get(discovery.APPROVED_KEY) or {}
@@ -1513,8 +1517,8 @@ class Trader:
         factor, size_notes = 1.0, []
         if self.cfg.direction != "both" and side != self.cfg.direction:
             return await self._reject(d, f"the agent trades {self.cfg.direction} only", "settings")
-        if config.SINGLE_STRATEGY and row.id not in atps.IDS:
-            return await self._reject(d, f"single-strategy mode: only the {atps.NAME} trades", "settings")
+        if config.SINGLE_STRATEGY and not self.replay and not store.is_on(row):
+            return await self._reject(d, f"{row.name} is switched off on the Strategies page: only switched-on strategies trade", "settings")
 
         # What is traded, and its live quote (read again live when the scan's is more than a few seconds old).
         if not self.replay and self.view.now() - (self.scan_info.get("at") or 0) > 5:
@@ -1706,7 +1710,7 @@ class Trader:
             size_notes.append(est["why"])
         af, an = allocation.factor(self._alloc, row.id, reg)
         d["allocation"] = (self._alloc.get(reg) or {}).get(row.id)
-        if an and not config.SINGLE_STRATEGY:  # one strategy: nothing to weigh against another
+        if an and len(self.cfg.strategies) > 1:  # one strategy: nothing to weigh against another
             factor *= af
             size_notes.append(an)
         p_win = await self.meta.win_chance(self._samples, cand)
@@ -2865,10 +2869,11 @@ class Trader:
         for prop in learning.proposals({sid: mine}):
             if prop["kind"] != "pause":
                 continue
-            if config.SINGLE_STRATEGY:  # the learning proposes; stopping the one strategy is the owner's decision
+            if config.SINGLE_STRATEGY:  # the learning proposes; switching a strategy off is the owner's decision
                 if self.state.get("pause_proposed") != prop["text"]:
                     self.state["pause_proposed"] = prop["text"]
-                    await self.event("learn", f"Proposal (not applied): pause {atps.NAME}: {prop['text']}. Pause it on the Strategies page if you agree.")
+                    name = getattr((self._strats.get(sid) or (None, None))[0], "name", None) or sid
+                    await self.event("learn", f"Proposal (not applied): switch off {name}: {prop['text']}. Switch it off on the Strategies page if you agree.")
                 continue
             async with db.sessions()() as s:
                 row = await s.get(db.TradingStrategy, sid)
@@ -2911,8 +2916,9 @@ class Trader:
 
     def needs_validation(self, row) -> bool:
         """On a single-strategy server, a trader (not a replay) opens new trades only with a strategy version that passed
-        the strategy research, the shadow paper test and the owner's approval (discovery.py)."""
-        return bool(config.SINGLE_STRATEGY and config.REQUIRE_VALIDATED_STRATEGY and not self.replay
+        the strategy research, the shadow paper test and the owner's approval (discovery.py), or with one the owner
+        switched on on the Strategies page (switching on an unvalidated strategy asks first: it paper-trades at half size)."""
+        return bool(config.SINGLE_STRATEGY and config.REQUIRE_VALIDATED_STRATEGY and not self.replay and not store.is_on(row)
                     and not discovery.validated(self._approved, row.id, row.version))
 
     def _slip_bps(self) -> float:

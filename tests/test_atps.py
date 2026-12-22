@@ -46,7 +46,8 @@ def test_enforce_holds_a_traders_settings_to_the_strategy():
                                        "execution": {"broker": "upstox"}, "swing": {"enabled": True}, "plan": {"adaptive": True, "patience": True}})
     changed = atps.enforce(cfg)
     r = cfg.risk
-    assert cfg.strategies == list(atps.IDS) and cfg.execution.broker == "paper" and cfg.swing.enabled is False
+    # What trades is the owner's switches (Strategies page), read by the trader: the saved list is left as it is.
+    assert cfg.strategies == ["ema-crossover", "momentum"] and cfg.execution.broker == "paper" and cfg.swing.enabled is False
     assert (r.risk_per_trade_pct, r.max_daily_loss_pct, r.max_trades_per_day, r.max_open_positions, r.max_consecutive_losses) == (0.5, 1.5, 5, 3, 3)
     assert r.min_rr == 2 and r.rr_floor >= 2
     assert cfg.plan.adaptive is False and cfg.plan.patience is False and cfg.plan.select_best is True
@@ -60,9 +61,9 @@ def test_a_stricter_setting_the_owner_chose_stays():
     assert (cfg.risk.risk_per_trade_pct, cfg.risk.max_trades_per_day, cfg.risk.max_open_positions, cfg.risk.min_rr) == (0.25, 2, 1, 3)
 
 
-def test_on_a_single_strategy_server_every_saved_setting_runs_atps(single):
+def test_on_a_single_strategy_server_every_saved_setting_is_held_to_the_rules(single):
     cfg = TraderConfig.model_validate({"strategies": ["ema-crossover"], "execution": {"broker": "upstox"}, "risk": {"risk_per_trade_pct": 2}})
-    assert cfg.strategies == list(atps.IDS) and cfg.execution.broker == "paper" and cfg.risk.risk_per_trade_pct == 0.5
+    assert cfg.execution.broker == "paper" and cfg.risk.risk_per_trade_pct == 0.5
 
 
 def test_off_the_settings_are_as_saved():
@@ -349,16 +350,17 @@ def test_a_stop_entry_is_cancelled_but_never_moved():
 # --- what a single-strategy server refuses ---------------------------------------------------------------------------------------
 
 
-def test_another_strategys_signal_is_turned_down(single):
+def test_a_switched_off_strategys_signal_is_turned_down(single):
     async def go():
         tr = _trader()
+        tr.replay = False  # a live paper trader (a replay trades the strategies it is given)
         tr.cfg.strategies = ["test-breakout"]  # as an old saved trader might still list
-        row = SimpleNamespace(id="test-breakout", name="Test breakout", version=1, updated_at=None)
+        row = SimpleNamespace(id="test-breakout", name="Test breakout", version=1, updated_at=None, trading=None)
         out = await tr.decide(row, strategies.parse(BREAKOUT), STOCK.key, {"underlying": "AAA"}, None, "long", None, int(_open(DAY)), _open(DAY) + 600, 600)
-        return out, tr.decisions[-1] if getattr(tr, "decisions", None) else None, await _events("reject")
+        return out, await _events("reject")
 
-    out, _, events = run(go())
-    assert out is None and any("single-strategy mode: only the AI Adaptive Trend Pullback Strategy trades" in e for e in events)
+    out, events = run(go())
+    assert out is None and any("Test breakout is switched off on the Strategies page: only switched-on strategies trade" in e for e in events)
 
 
 def test_the_stop_is_never_moved_further_away(single):
@@ -391,7 +393,7 @@ def test_a_losing_streak_is_proposed_not_paused(single):
         return (await store.load_strategies([sid]))[sid].status, await _events("learn"), tr.state.get("pause_proposed")
 
     status, events, proposed = run(go())
-    assert status == "active" and proposed and len([e for e in events if e.startswith("Proposal (not applied): pause")]) == 1
+    assert status == "active" and proposed and len([e for e in events if e.startswith("Proposal (not applied): switch off")]) == 1
 
 
 def test_the_optimizer_never_applies_by_itself(single, client):
@@ -408,10 +410,84 @@ def test_the_api_shows_the_strategy(single, client):
     assert body["on"] is True and body["id"] == list(atps.IDS) and body["version"] == "1.0"
     assert [s["id"] for s in body["strategies"]] == list(atps.IDS) and sum(w["max"] for w in body["weights"]) == 100
     lst = client.get("/v1/trading/strategies", headers=KEY).json()
-    assert lst["single_strategy"] is True and lst["trades_with"] == list(atps.IDS)
+    assert lst["single_strategy"] is True and lst["trades_with"] == []  # every strategy starts switched off
     a = client.post("/v1/trading/agents", json={"name": "Desk", "settings": {"strategies": ["momentum"], "execution": {"broker": "upstox"}}}, headers=KEY)
-    assert a.status_code == 201 and a.json()["settings"]["strategies"] == list(atps.IDS) and a.json()["settings"]["execution"]["broker"] == "paper"
+    assert a.status_code == 201 and a.json()["settings"]["execution"]["broker"] == "paper"
     assert client.get("/v1/trading/atps").status_code == 401
+
+
+# --- the owner's On / Off switch (Strategies page) ------------------------------------------------------------------------------
+
+
+def _audits() -> list:
+    async def go():
+        async with db.sessions()() as s:
+            return [(a.action, a.target, a.detail) for a in (await s.execute(select(db.TradingAudit))).scalars().all()]
+    return run(go())
+
+
+def test_only_the_switched_on_strategies_trade_one_or_several(single, client):
+    on = lambda: client.get("/v1/trading/strategies", headers=KEY).json()["trades_with"]  # noqa: E731
+    sw = lambda sid, v, **kw: client.post(f"/v1/trading/strategies/{sid}/trading", json={"on": v, **kw}, headers=KEY)  # noqa: E731
+    assert on() == []  # every strategy starts off: nothing trades until the owner switches one on
+    r = sw("atps-stocks", True)
+    assert r.status_code == 409 and "not validated (never backtested)" in r.json()["detail"] and "half size" in r.json()["detail"] and on() == []
+    r = sw("atps-stocks", True, confirm=True)
+    assert r.status_code == 200 and r.json()["trading"] is True and r.json()["status"] == "active" and on() == ["atps-stocks"]
+    assert sw("ema-crossover", True, confirm=True).status_code == 200 and on() == ["atps-stocks", "ema-crossover"]  # several at once
+    swing = strategies.SWING_BUILTINS[0]
+    r = sw(swing, True, confirm=True)
+    assert r.status_code == 409 and "holds overnight" in r.json()["detail"] and swing not in on()
+    lst = {x["id"]: x for x in client.get("/v1/trading/strategies", headers=KEY).json()["strategies"]}
+    assert lst[swing]["switch_refusal"] and lst["atps-stocks"]["switch_refusal"] is None and lst["atps-stocks"]["validated"] is False
+    assert sw("atps-stocks", False).status_code == 200 and on() == ["ema-crossover"]
+    assert sw("no-such-strategy", True, confirm=True).status_code == 404
+    acts = [(a, t) for a, t, _ in _audits()]
+    assert ("strategy_on", "atps-stocks") in acts and ("strategy_off", "atps-stocks") in acts and ("strategy_on", "ema-crossover") in acts
+
+
+def test_the_switch_is_for_single_strategy_servers_only(client):
+    r = client.post("/v1/trading/strategies/atps-stocks/trading", json={"on": True, "confirm": True}, headers=KEY)
+    assert r.status_code == 409 and "Pause / Activate" in r.json()["detail"]
+
+
+def test_a_live_trader_reads_the_switches(single):
+    async def go():
+        await store.ensure_builtins()
+        tr = _trader()
+        tr.replay = False  # a live paper trader
+        await tr._load_strategies(force=True)
+        before = (list(tr.cfg.strategies), sorted(tr._strats))
+        async with db.sessions()() as s:
+            for sid in ("ema-crossover", atps.IDS[1]):
+                (await s.get(db.TradingStrategy, sid)).trading = True
+            await s.commit()
+        await tr._load_strategies(force=True)
+        after = (list(tr.cfg.strategies), sorted(tr._strats))
+        rep = _trader()  # a replay (a backtest, the shadow paper test) trades the strategies it is given
+        await rep._load_strategies(force=True)
+        return before, after, list(rep.cfg.strategies)
+
+    before, after, rep = run(go())
+    assert before == ([], [])  # none on: no new trades
+    assert after == ([atps.IDS[1], "ema-crossover"], sorted([atps.IDS[1], "ema-crossover"]))  # built-ins in their usual order
+    assert rep == ["test-breakout"]
+
+
+def test_a_single_strategy_server_makes_no_signals_portfolio(single, client):
+    r = client.post("/v1/portfolios", json={"name": "Signals", "starting_cash": 1_000_000, "kind": "signals"}, headers=KEY)
+    assert r.status_code == 409 and "switched on on the Strategies page" in r.json()["detail"]
+    assert client.get("/v1/portfolios", headers=KEY).json()["single_strategy"] is True
+    r = client.post("/v1/portfolios", json={"name": "Mine", "starting_cash": 1_000_000, "kind": "manual"}, headers=KEY)
+    assert r.status_code == 201
+
+
+def test_the_research_page_says_what_trades(single, client):
+    a = client.get("/v1/trading/research", headers=KEY).json()["autonomous"]
+    assert a["switched_on"] == [] and "no strategy is switched on" in a["note"]
+    client.post("/v1/trading/strategies/atps-index/trading", json={"on": True, "confirm": True}, headers=KEY)
+    a = client.get("/v1/trading/research", headers=KEY).json()["autonomous"]
+    assert [x["id"] for x in a["switched_on"]] == ["atps-index"] and "only the strategies switched on" in a["note"]
 
 
 # --- a day on a single-strategy server ---------------------------------------------------------------------------------------------
@@ -444,7 +520,7 @@ def test_a_replayed_day_on_a_single_strategy_server(single, monkeypatch, score, 
         await _strategy(BREAKOUT, "test-breakout")
         view = make_view()
         cache = store.Cache()
-        tr = Trader("agent-1", "Test", config("test-breakout"), view, fakes.services(), cache, MetaModel(fakes.FakeML(), cache), state={})
+        tr = Trader("agent-1", "Test", config(atps.IDS[0]), view, fakes.services(), cache, MetaModel(fakes.FakeML(), cache), state={})
         await tr.load()
         await replay_day(tr, view)
         async with db.sessions()() as s:
@@ -454,10 +530,10 @@ def test_a_replayed_day_on_a_single_strategy_server(single, monkeypatch, score, 
         return tr, trades, orders, evs
 
     tr, trades, orders, evs = run(go())
-    assert tr.cfg.strategies == list(atps.IDS) and tr.cfg.execution.broker == "paper"
+    assert tr.cfg.strategies == [atps.IDS[0]] and tr.cfg.execution.broker == "paper"
     assert not [e.message for e in evs if e.kind == "error"]
     rejects = [e for e in evs if e.kind == "reject"]
-    assert not any("single-strategy mode" in e.message for e in rejects)  # the breakout is not even scanned
+    assert not any("switched off" in e.message for e in rejects)  # a replay trades the strategies it is given
     if stage is None:
         assert trades and {t.strategy_id for t in trades} == {atps.IDS[0]}
         stops = [o for o in orders if o.purpose == "entry"]

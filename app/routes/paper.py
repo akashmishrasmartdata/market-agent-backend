@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 
-from .. import db, paper
+from .. import config, db, paper
 from ..market.data import MarketDataError, resolve
 from ..security import require_api_key
 
@@ -66,7 +66,8 @@ async def portfolios(request: Request) -> dict:
     for pid in ids:
         snap = await paper.snapshot(_market(request), pid, orders=0)
         out.append({k: v for k, v in snap.items() if k not in ("holdings", "orders", "signal_log")} | {"holdings": len(snap["holdings"])})
-    return {"portfolios": out}
+    # single_strategy: every trade comes from a switched-on strategy, so no portfolio may follow the prediction signals (paper.SIGNALS_OFF)
+    return {"portfolios": out, "single_strategy": config.SINGLE_STRATEGY}
 
 
 @router.post("", status_code=201)
@@ -76,7 +77,10 @@ async def create(body: PortfolioIn, request: Request) -> dict:
         async with db.sessions()() as s:
             if await s.get(db.Agent, settings["agent_id"]) is None:
                 raise HTTPException(404, "No agent with this id to follow.")
-    p = await paper.create(_market(request), body.name, body.starting_cash, body.kind, settings)
+    try:
+        p = await paper.create(_market(request), body.name, body.starting_cash, body.kind, settings)
+    except paper.PaperError as exc:
+        _raise(exc)
     return await paper.snapshot(_market(request), p.id)
 
 

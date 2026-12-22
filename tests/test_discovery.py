@@ -368,7 +368,7 @@ def test_atps_rules_change_only_through_the_research_on_a_single_strategy_server
 # --- the trader: only a validated version trades ----------------------------------------------------------------------------
 
 
-def test_a_trader_trades_only_a_validated_version(monkeypatch):
+def test_a_live_trader_trades_only_a_switched_on_strategy(monkeypatch):
     async def go():
         sid = await _strategy()
         view = make_view()
@@ -393,19 +393,22 @@ def test_a_trader_trades_only_a_validated_version(monkeypatch):
         f = tr2._frame(STOCK.key, 1, d0["at"])
         tg = {"kind": "stock", "symbol": "AAA", "underlying": "AAA", "sector": STOCK.industry, "row": None, "member": STOCK}
         args = (row, sd, STOCK.key, tg, f, "long", None, d0["signal_bar"])
+        out0 = await tr2.decide(*args, now=d0["at"], minute=ist_minute(d0["at"]))
+        dec0 = tr2.decisions[-1]
+        row.trading = True  # the owner switches it on (Strategies page): that is the approval, no research version needed
         out1 = await tr2.decide(*args, now=d0["at"], minute=ist_minute(d0["at"]))
         dec1 = tr2.decisions[-1]
-        tr2._approved = {sid: {"version": row.version, "label": "1.1"}}
-        out2 = await tr2.decide(*args, now=d0["at"], minute=ist_minute(d0["at"]))
-        return out1, dec1, out2, tr2, row
+        return out0, dec0, out1, dec1, tr2, row
 
-    out1, dec1, out2, tr2, row = run(go())
-    assert out1 is None and dec1["stage"] == "validation" and "not passed the strategy research" in dec1["reason"]
-    assert all(c["ok"] for c in dec1["checks"])  # every other check ran first (the decision keeps them)
-    assert out2 is not None  # the approved version passes (checked, then placed by the best-signal selection)
-    assert not tr2.needs_validation(row) and tr2.needs_validation(SimpleNamespace(id=row.id, version=(row.version or 0) + 1))
+    out0, dec0, out1, dec1, tr2, row = run(go())
+    assert out0 is None and dec0["stage"] == "settings" and "switched off on the Strategies page" in dec0["reason"]
+    assert out1 is not None and dec1.get("stage") != "validation"  # checked, then placed by the best-signal selection
+    off = SimpleNamespace(id=row.id, version=row.version, trading=None)
+    assert tr2.needs_validation(off) and not tr2.needs_validation(row)  # switched on: no research gate
+    tr2._approved = {row.id: {"version": row.version, "label": "1.1"}}
+    assert not tr2.needs_validation(off) and tr2.needs_validation(SimpleNamespace(id=row.id, version=(row.version or 0) + 1, trading=None))
     tr2.replay = True
-    assert not tr2.needs_validation(SimpleNamespace(id=row.id, version=999))  # replays (and the shadow paper test) trade
+    assert not tr2.needs_validation(SimpleNamespace(id=row.id, version=999, trading=None))  # replays (and the shadow paper test) trade
 
 
 def test_the_gate_is_off_without_the_single_strategy_or_when_switched_off(monkeypatch):

@@ -114,7 +114,13 @@ async def _position(s, portfolio_id: str, symbol: str) -> Optional[db.Position]:
 # --- portfolios -----------------------------------------------------------------------------------------------------
 
 
+SIGNALS_OFF = ("On this server only the strategies switched on on the Strategies page trade, so no portfolio may trade the "
+               "prediction signals by itself. Make a manual portfolio instead; the strategies' trades are on the Auto trader page")
+
+
 async def create(market, name: str, starting_cash: float, kind: str = "manual", settings: Optional[dict] = None) -> db.Portfolio:
+    if kind == "signals" and config.SINGLE_STRATEGY:
+        raise PaperError(SIGNALS_OFF, 409)
     bench = None
     try:
         q = (await market.live(["^NSEI"])).get("^NSEI")
@@ -311,7 +317,11 @@ def _log(st: dict, when: datetime, symbol: str, decision: str, why: str) -> None
 
 
 async def follow_signals(market, now: Optional[datetime] = None) -> int:
-    """Each signals portfolio takes the predictions made since it last looked, in order."""
+    """Each signals portfolio takes the predictions made since it last looked, in order. Not on a single-strategy server
+    (config.SINGLE_STRATEGY): every trade there comes from a strategy switched on on the Strategies page, so a signals
+    portfolio buys nothing new (what it holds still closes at its signal's horizon, work_exits)."""
+    if config.SINGLE_STRATEGY:
+        return 0
     now = now or db.now()
     async with db.sessions()() as s:
         ports = (await s.execute(select(db.Portfolio).where(db.Portfolio.kind == "signals"))).scalars().all()

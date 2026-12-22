@@ -257,6 +257,9 @@ class TradingStrategy(Base):
     definition: Mapped[dict] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(12), default="active")  # active | paused
     status_note: Mapped[str] = mapped_column(Text, default="")
+    # Switched on for the auto traders by the owner (Strategies page): on a single-strategy server only these trade.
+    # None or False = off (every strategy starts off).
+    trading: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     backtest: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)  # the last backtest's score (verdict, trades, avg R...)
     version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # the TradingStrategyVersion its rules are
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
