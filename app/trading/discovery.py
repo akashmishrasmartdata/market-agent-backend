@@ -1083,6 +1083,9 @@ GOVERNANCE_TEXT = {
               "recorded, no paper trade).",
     "unvalidated": "Not validated: research and backtests only. Switched on, it is watched in shadow only (no paper trade).",
     "not_master": "Only the master strategy (ATPS) and NIFTY Options 5-Layer can be approved to trade on their own; this one is watched in shadow only when switched on.",
+    # The owner turned the validation gate off on this server (REQUIRE_VALIDATED_STRATEGY=off): no approval needed.
+    "gate_off": "Not validated, and the validation gate is off on this server: switched on, it paper-trades (the trader's setting "
+                "for unvalidated strategies says at what size). Real orders stay off.",
 }
 
 
@@ -1106,7 +1109,7 @@ def permission(row: Any, approved: Optional[dict], gate: bool = True, replay: bo
         mode = "off"
     else:
         mode = "paper" if status == "approved" or not gate else "shadow"
-    why = GOVERNANCE_TEXT[status]
+    why = GOVERNANCE_TEXT["gate_off" if status != "approved" and not gate and not replay else status]
     if status == "failed" and verdict:
         why += f" (backtest verdict: {verdict})"
     other = ((approved or {}).get(sid) or {}).get("version")

@@ -48,6 +48,7 @@ def test_the_permission_of_each_status():
     assert p(_row("ema-crossover", 1), {})["status"] == "unvalidated" and p(_row("ema-crossover", 1), {})["mode"] == "shadow"
     # The gate off (a test or research server) and a replay: every switched-on strategy trades, as before.
     assert p(_row("ema-crossover", 1), {}, gate=False)["mode"] == "paper"
+    assert p(_row("ema-crossover", 1), {}, gate=False)["why"] == discovery.GOVERNANCE_TEXT["gate_off"]  # says it paper-trades, not "shadow only"
     assert p(_row("ema-crossover", 1), {}, replay=True)["mode"] == "paper"
 
 
