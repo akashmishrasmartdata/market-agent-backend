@@ -317,7 +317,7 @@ def test_earlier_days_bars_are_fetched_once_a_day():
     m, seen = market()
     asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))
     slot = next(iter(m._bars))
-    m._bars[slot] = (m._bars[slot][0], time.time() - 3000, m._bars[slot][2])  # 50 minutes ago
+    m._bars[slot] = (m._bars[slot][0], time.time() - 480, m._bars[slot][2])  # fetched 8 minutes ago, asked for since
     m._today.clear()
     n = len([r for r in seen if "/intraday/" not in r.url.path and "historical-candle" in r.url.path])
     asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))

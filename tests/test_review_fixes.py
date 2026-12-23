@@ -228,6 +228,25 @@ def test_earlier_bars_from_the_broker_fill_what_the_one_minute_history_lacks():
     assert np.all(np.diff(both.t) > 0)  # in time order, no bar twice
 
 
+def test_a_strategy_read_without_its_earlier_bars_is_counted_and_shown():
+    async def go():
+        sid = await _strategy(MTF, sid="mtf")
+        tr = _trader(sid=sid)
+        tr.replay = False  # as a live trader
+        await tr.load()
+        await tr._load_strategies(force=True)
+        now = _open(DAY) + 3 * 3600
+        tr.view.advance(now)
+        tr._bars[STOCK.key] = await tr.view.bars(STOCK.key)
+        tr.scan_info = {}
+        await tr._signals_in({STOCK.key: {"kind": "stock", "symbol": STOCK.symbol, "underlying": STOCK.symbol}}, now, (None, None))
+        return tr
+
+    tr = run(go())
+    name = tr._strats["mtf"][0].name
+    assert tr.scan_info["history_missing"] == {name: 1} and tr.counts["rules read without the earlier days' bars"] == 1
+
+
 def test_a_daily_rule_in_an_intraday_strategy_counts_whole_sessions():
     sd = strategies.parse({**MTF, "long_entry": {"left": "close", "op": "gt", "right": {"ind": "sma", "params": {"period": 20}, "tf": "1d"}}})
     assert sd.bars_needed() == 3 * 20 * 75  # 75 five-minute bars a session

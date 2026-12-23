@@ -1062,9 +1062,13 @@ class Trader:
     async def _signals_in(self, targets: Dict[str, dict], now: float, ctx_in: tuple) -> list:
         nifty_change, breadth = ctx_in
         cands = []
+        missing = self.scan_info.setdefault("history_missing", {})  # strategy name -> instruments read without the earlier days' bars
         for sid, (row, sd) in self._strats.items():
             if sd is None or row.status != "active" or sd.swing:
                 continue
+            # Needs more of its own bars than the 1-minute history gives (an hourly EMA of 200): without the earlier
+            # days' bars (_fetch_earlier, refused or not yet in) its longer charts cannot be read and it cannot signal.
+            needs_early = sd.minutes in TF_OF and min(MAX_KEEP_BARS, max(sd.bars_needed(), warmup.own_bars(sd))) > history_bars(sd.minutes)
             for key, tg in targets.items():
                 if tg["kind"] == "position":
                     continue
@@ -1084,6 +1088,11 @@ class Trader:
                 self._seen[(sid, key)] = lt
                 if now - (lt + sd.minutes * 60) > max(180, sd.minutes * 60 + 60):
                     continue  # the last finished bar is old (data stopped): no signal from it
+                if needs_early and not self.replay:
+                    early = self._earlier.get((key, sd.minutes))
+                    if early is None or not len(early[2]):
+                        missing[row.name] = missing.get(row.name, 0) + 1
+                        self.counts["rules read without the earlier days' bars"] += 1
                 if not self.replay and self.wants_models(sd):
                     await self.prefetch(key, tg["symbol"], sd, f)  # in the background: ready for the next bar's decision
                 ctx = None

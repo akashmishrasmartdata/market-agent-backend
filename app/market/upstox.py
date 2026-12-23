@@ -77,7 +77,7 @@ INTERVALS = {
     "1m": ("minutes", 1, 7), "3m": ("minutes", 3, 20), "5m": ("minutes", 5, 30), "10m": ("minutes", 10, 60),
     "15m": ("minutes", 15, 60), "30m": ("minutes", 30, 120), "1h": ("hours", 1, 365),
 }
-BARS_KEEP_SECONDS = 3600  # earlier days' bars (they do not change during the day): kept all day, dropped when not asked for in an hour
+BARS_KEEP_SECONDS = 600  # earlier days' bars (they do not change during the day): kept while asked for, dropped 10 minutes after the last ask (memory: the shortlist changes all day)
 TODAY_CACHE_SECONDS = 15  # today's bars
 TODAY_KEEP_SECONDS = 3600  # today's bars not asked for in an hour are dropped (the trader's shortlist changes all day)
 PRUNE_SECONDS = 600  # how often the bar caches are pruned
