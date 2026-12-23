@@ -584,12 +584,15 @@ def _out(r, live: Optional[dict], approved: dict) -> dict:
     """A strategy as the pages show it, with what it may do (discovery.permission): paper-trade on its own, or shadow only."""
     out = store.strategy_out(r, live)
     out["governance"] = discovery.permission(r, approved, bool(config.REQUIRE_VALIDATED_STRATEGY))
+    if out.get("own_book"):  # the strategy trial (trial.py): its own paper book, not the auto trader's paper or shadow
+        out["governance"] = {"status": "trial", "mode": "trial", "why": "Trades only in its own paper book in the strategy trial (Rs 10 lakh, the "
+                             "Nifty 50, at the close after 15:45 IST, out on its exit rule): never in the auto trader, never a real order."}
     return out
 
 
 @router.get("/strategies")
 async def list_strategies() -> dict:
-    rows = await store.load_strategies()
+    rows = {k: r for k, r in (await store.load_strategies()).items() if not store.is_retired(r)}  # retired: out of the page (23 Dec 2026)
     live = await _live_stats()
     approved = await _approved()
     order = list(strategies.BUILTINS)
@@ -747,6 +750,9 @@ async def backtest_strategy(sid: str, body: BacktestIn, request: Request) -> dic
         if saved is None:
             raise HTTPException(404, "That strategy does not exist (deleted?).")
     sd = _parse(body.definition or (saved.definition if saved else {}))
+    if sd.own_book:
+        raise HTTPException(409, f"{sd.name} trades in its own paper book in the strategy trial: its backtest (the last year and 2021-25, "
+                                 "on the Nifty 50) and its live book are on the Strategy trial page.")
     try:
         res = await lab.backtest(_market(request), sd, body.symbols or None, body.days, _plan(request))
     except lab.LabError as exc:
@@ -788,11 +794,14 @@ async def switch_strategy(sid: str, body: SwitchIn, request: Request) -> dict:
             why = store.switch_refusal(row)
             if why:
                 raise HTTPException(409, f"{row.name} cannot trade: {why}.")
+            own_book = bool((row.definition or {}).get("own_book"))  # the strategy trial's paper book (trial.py): no gate, no half size
             perm = discovery.permission(SimpleNamespace(id=row.id, version=row.version, trading=True, backtest=row.backtest), approved, gate)
-            if perm["mode"] != "paper" and not body.confirm:
+            if own_book:
+                pass
+            elif perm["mode"] != "paper" and not body.confirm:
                 raise HTTPException(409, f"{row.name} may not paper-trade on its own ({perm['why']}) It would be watched in shadow only. "
                                          "Confirm to switch it on for shadow monitoring.")
-            if perm["mode"] == "paper" and not store.is_validated(row) and not gate and not body.confirm:
+            elif perm["mode"] == "paper" and not store.is_validated(row) and not gate and not body.confirm:
                 verdict = (row.backtest or {}).get("verdict") or "never backtested"
                 raise HTTPException(409, f"{row.name} is not validated ({verdict}): it would paper-trade at half size. Confirm to switch it on anyway.")
             row.trading, row.status, row.status_note = True, "active", ""
@@ -803,8 +812,10 @@ async def switch_strategy(sid: str, body: SwitchIn, request: Request) -> dict:
     for tr in m.live.values():
         tr._strats_at = 0.0  # the traders read the switches again on their next scan, not in 30 s
     perm = discovery.permission(row, approved, gate)
+    trial = bool((row.definition or {}).get("own_book"))
     await m.gov.audit("strategy_on" if body.on else "strategy_off", sid,
-                      f"{row.name} switched {'on' if body.on else 'off'} for trading" + (f" ({perm['status'].replace('_', ' ')}: {perm['mode']})" if body.on else ""))
+                      f"{row.name} switched {'on' if body.on else 'off'} " + ("for the strategy trial (its own paper book)" if trial else "for trading")
+                      + (f" ({perm['status'].replace('_', ' ')}: {perm['mode']})" if body.on and not trial else ""))
     return _out(row, (await _live_stats()).get(sid), approved)
 
 
@@ -900,6 +911,8 @@ async def strategy_status(sid: str, action: Literal["pause", "activate", "reset"
                 row.definition, row.name, row.backtest = sd.model_dump(mode="json"), sd.name, None
                 await store.add_version(s, row, "reset to the built-in rules")
         else:
+            if store.is_retired(row):
+                raise HTTPException(409, f"{row.name} is retired (23 Dec 2026): only ATPS, NIFTY Options 5-Layer and the strategy trial's eleven are kept.")
             row.status = "paused" if action == "pause" else "active"
             row.status_note = "paused by you" if action == "pause" else ""
         await s.commit()

@@ -29,6 +29,7 @@ os.environ.update(
         "LLM_PROVIDER": "anthropic",
         "SINGLE_STRATEGY": "off",  # the tests of the other strategies; tests/test_atps.py switches it on
         "REQUIRE_VALIDATED_STRATEGY": "off",  # the validated-version gate: tests/test_discovery.py switches it on
+        "RETIRE_OLD_STRATEGIES": "off",  # the 23 Dec 2026 retiring of the old strategies: tests/test_trial.py switches it on
     }
 )
 

@@ -148,6 +148,14 @@ REQUIRE_VALIDATED_STRATEGY = _on("REQUIRE_VALIDATED_STRATEGY")
 # futures OI and India VIX recorded every 5 minutes in market hours (with the scheduler). On unless set to 0 / off.
 OPTIONS_RECORDER = _on("OPTIONS_RECORDER")
 
+# The owner's decision of 23 Dec 2026: the Strategies page keeps ATPS (stocks, NIFTY / BANKNIFTY), NIFTY Options 5-Layer
+# and the strategy trial's eleven; every other strategy is retired at start (off, out of the list, kept in the database
+# and restorable: store.ensure_builtins). On unless set to 0 / off.
+RETIRE_OLD_STRATEGIES = _on("RETIRE_OLD_STRATEGIES")
+# The strategy trial (app/trading/trial.py): each switched-on trial strategy's paper book, run after each close (with the
+# scheduler). On unless set to 0 / off.
+STRATEGY_TRIAL = _on("STRATEGY_TRIAL")
+
 # On first start, with no agent in the database, create the Stock Market Intelligence agent (app/agent/defaults.py).
 SEED_DEFAULT_AGENT = _on("SEED_DEFAULT_AGENT")
 

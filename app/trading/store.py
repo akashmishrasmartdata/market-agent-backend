@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy import delete, func, select
 
-from .. import db
+from .. import config, db
 from . import markets as markets_mod
 from . import strategy as strategies
 
@@ -93,12 +93,53 @@ async def ensure_builtins() -> None:
                 row = db.TradingStrategy(id=key, name=sd.name, source="builtin", definition=sd.model_dump(mode="json"))
                 s.add(row)
                 await add_version(s, row, "the built-in rules")
+        trial_ids = set(strategies.TRIAL_IDS)
         for row in (await s.execute(select(db.TradingStrategy).where(db.TradingStrategy.source == "builtin"))).scalars().all():
+            if row.id in trial_ids and row.id in have:
+                # The strategy trial's rules live in the code (trial.py, improved to the published rules on 23 Dec
+                # 2026): a stored one that differs takes the code's as its next version (its switch stays as it is).
+                code = strategies.builtin(row.id).model_dump(mode="json")
+                if row.definition != code:
+                    row.definition, row.name = code, code["name"]
+                    await add_version(s, row, "the strategy trial's rules, brought to the published rules (23 Dec 2026)")
+                continue
             if row.id in strategies.BUILTINS and row.id in have:
                 text = stale_description(row.id, row.definition)
                 if text is not None:
                     row.definition = {**row.definition, "description": text}
+        if config.RETIRE_OLD_STRATEGIES:
+            await _retire_old(s)
         await s.commit()
+
+
+RETIRED = "retired"
+RETIRED_NOTE = ("retired on 23 Dec 2026: the Strategies page keeps ATPS (stocks, NIFTY / BANKNIFTY), NIFTY Options 5-Layer and the "
+                "strategy trial's eleven")
+RETIRE_MARK = "strategies:retired:2026-12-23"  # the owner's own strategies retired once (their ids, to restore them)
+
+
+async def _retire_old(s) -> None:
+    """The owner's decision of 23 Dec 2026 (config.RETIRE_OLD_STRATEGIES): every built-in but the kept ones is retired
+    (off, out of the list, never traded), at every start, so a new database does the same; the owner's own strategies
+    of before that day are retired once (later ones are not touched). Nothing is deleted: a retired strategy keeps its
+    rules, versions and trades (RETIRE_MARK lists the owner's own ones and how they were, to set them back)."""
+    keep = set(strategies.KEPT_IDS)
+    for row in (await s.execute(select(db.TradingStrategy).where(db.TradingStrategy.source == "builtin"))).scalars().all():
+        if row.id not in keep and row.status != RETIRED:
+            row.status, row.status_note, row.trading = RETIRED, RETIRED_NOTE, False
+    mark = await s.get(db.TradingCache, RETIRE_MARK)
+    if mark is None:
+        mine = (await s.execute(select(db.TradingStrategy).where(db.TradingStrategy.source != "builtin"))).scalars().all()
+        ids = []
+        for row in mine:
+            if row.status != RETIRED:
+                ids.append({"id": row.id, "status": row.status, "trading": row.trading})
+                row.status, row.status_note, row.trading = RETIRED, RETIRED_NOTE, False
+        s.add(db.TradingCache(key=RETIRE_MARK, value={"at": db.now().isoformat(), "own": ids}))
+
+
+def is_retired(r: Any) -> bool:
+    return getattr(r, "status", None) == RETIRED
 
 
 def stale_description(key: str, stored) -> Optional[str]:
@@ -218,16 +259,21 @@ def switch_refusal(r: Any, sd: Optional[strategies.StrategyDef] = None) -> Optio
             sd = strategies.parse(r.definition)
         except strategies.StrategyError as exc:
             return f"its rules do not read ({exc})"
+    if is_retired(r):
+        return "it is retired (23 Dec 2026: only ATPS, NIFTY Options 5-Layer and the strategy trial's eleven are kept)"
+    if sd.own_book:
+        return None  # the strategy trial's own paper book, not the auto trader's (app/trading/trial.py)
     if sd.swing:
         return "it holds overnight (a swing strategy), and the risk rules allow no overnight positions"
     return None
 
 
 async def switched_on() -> List[str]:
-    """The strategies the owner switched on, built-ins first in their usual order."""
+    """The strategies the owner switched on for the auto traders, built-ins first in their usual order. The strategy
+    trial's (own_book) are not theirs: they trade in their own paper books (trial.py)."""
     rows = await load_strategies()
     order = list(strategies.BUILTINS)
-    on = [r for r in rows.values() if is_on(r)]
+    on = [r for r in rows.values() if is_on(r) and not (r.definition or {}).get("own_book")]
     on.sort(key=lambda r: (r.id not in order, order.index(r.id) if r.id in order else 0, str(r.created_at or "")))
     return [r.id for r in on]
 
@@ -252,6 +298,9 @@ def strategy_out(r: db.TradingStrategy, live: Optional[dict] = None) -> dict:
         "live": live, "updated_at": r.updated_at.isoformat() if r.updated_at else None, "version": r.version,
         # The predefined library's code and concept (app/intelligence/library.py), and how it uses each intelligence engine.
         "library": _library().get(r.id), "intelligence": dict(sd.intelligence) if sd else {}, "intelligence_tf": sd.intelligence_tf if sd else None,
+        # The strategy trial's (app/trading/trial.py): it trades in its own paper book, not in the auto trader.
+        "own_book": bool(sd and sd.own_book), "rotation": sd.rotation.model_dump() if sd and sd.rotation else None,
+        "trial": sd.trial.model_dump() if sd and sd.trial else None,  # its kind, category, source check and pending items
     }
 
 

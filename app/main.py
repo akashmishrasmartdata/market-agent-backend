@@ -56,6 +56,7 @@ from .routes import research as research_routes
 from .routes import intelligence as intelligence_routes
 from .routes import trading as trading_routes
 from .routes import nifty_options as nifty_options_routes
+from .routes import trial as trial_routes
 from .routes import validation as validation_routes
 from .routes.agents import new_schedule
 from .scheduler import Scheduler
@@ -118,6 +119,13 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             recorder.start()
         app.state.options_recorder = recorder
         await trading_store.ensure_builtins()
+        trial = None
+        if run_scheduler and config.STRATEGY_TRIAL:
+            from .trading.trial import Trial
+
+            trial = Trial(services.market, trading_store.Cache())
+            trial.start()  # the strategy trial's books, after each close (app/trading/trial.py)
+        app.state.trial = trial
         await services.events.seed_official()  # the verified RBI / CPI / GDP dates
         if run_scheduler:
             services.events.start()  # Yahoo, Upstox expiries and holidays: now and every morning
@@ -136,6 +144,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
                 await awake.stop()
             if recorder:
                 await recorder.stop()
+            if trial:
+                await trial.stop()
             await trading.shutdown()
             await services.events.stop()
             for w in (engine, worker):
@@ -155,7 +165,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.state.background = set()  # validation runs
     notifier = services.notifier or Notifier()
     app.state.notifier = notifier
-    app.state.alerts = app.state.paper = app.state.keep_awake = None
+    app.state.alerts = app.state.paper = app.state.keep_awake = app.state.trial = None
     trading = TradingManager(services)
     app.state.trading = trading
     if config.CORS_ORIGINS:
@@ -215,6 +225,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.include_router(research_routes.router)
     app.include_router(intelligence_routes.router)
     app.include_router(nifty_options_routes.router)  # before /v1/trading's own routes (its paths are longer)
+    app.include_router(trial_routes.router)
     app.include_router(trading_routes.router)
     app.include_router(events_routes.router)
     app.include_router(insights_routes.router)

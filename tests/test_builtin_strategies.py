@@ -320,6 +320,14 @@ def SPEC(sid: str, r: Refs) -> dict:
         last = lambda x: A([NAN] * (len(c) - 1) + [x])  # noqa: E731
         ch = R.day_so_far(r.t, o, h, l, c, R.prev_day(r.t, o, h, l, c))["change_pct"]
         return {"long": [gt(last(0.5), 0.3), gt(r.rvol(), 2), gt(c, r.vwap), gt(ch, 1)], "short": [lt(last(0.5), -0.3), gt(r.rvol(), 2), lt(c, r.vwap), lt(ch, -1)]}
+    # The strategy trial's two with rules at the close (app/trading/trial.py; the others are written out in trial.py and
+    # checked in tests/test_trial.py).
+    if sid == "web-ema-20-50":
+        return {"long": [xa(e20, e50)], "long_exit": lt(e20, e50)}
+    if sid == "web-williams-r2":
+        hh, ll = R.highest(h, 2), R.lowest(l, 2)
+        wr = [-100 * (a - x) / (a - b) if R.ok(a, b) and a > b else NAN for a, b, x in zip(hh, ll, c)]
+        return {"long": [lt(wr, -90)], "long_exit": gt(c, _prev(h)) | gt(wr, -30)}
     raise KeyError(sid)
 
 
@@ -379,7 +387,8 @@ def _clauses(rule: dict) -> list:
 from app.intelligence.library import TEMPLATES as _LIBRARY  # noqa: E402
 
 # NIFTY Options 5-Layer also reads the detectors: its own tests are in tests/test_nifty_options.py.
-ORIGINAL = [k for k in strategies.BUILTINS if k not in _LIBRARY and k not in strategies.OPTIONS_IDS]
+ORIGINAL = [k for k in strategies.BUILTINS if k not in _LIBRARY and k not in strategies.OPTIONS_IDS and not strategies.builtin(k).rotation
+            and not strategies.builtin(k).coded]  # the trial's coded ones (trial.py): tests/test_trial.py
 
 
 @pytest.mark.parametrize("sid", ORIGINAL)
@@ -546,7 +555,8 @@ def _same(a, b) -> bool:
     return a == b
 
 
-BOTH = [k for k, v in strategies.BUILTINS.items() if v.get("direction") == "both"]
+# The strategy trial's coded ones (web-bollinger) have their short side in code: tests/test_trial.py checks it.
+BOTH = [k for k, v in strategies.BUILTINS.items() if v.get("direction") == "both" and not strategies.builtin(k).coded]
 
 
 @pytest.mark.parametrize("sid", BOTH)
@@ -595,7 +605,8 @@ def test_the_mirror_finds_a_lopsided_rule():
 
 # --- every built-in runs ---------------------------------------------------------------------------------------------------------
 
-BACKTESTED = [k for k in strategies.BUILTINS if not strategies.builtin(k).live_only]
+# The strategy trial's own_book ones trade in their own books: trial.backtest, tests/test_trial.py.
+BACKTESTED = [k for k in strategies.BUILTINS if not strategies.builtin(k).live_only and not strategies.builtin(k).own_book]
 
 
 @pytest.mark.parametrize("sid", BACKTESTED)
@@ -620,9 +631,9 @@ def test_each_builtin_runs_without_look_ahead_and_with_sound_levels(sid):
 
 
 def test_every_builtin_is_counted():
-    assert len(strategies.BUILTINS) == 27 + len(_LIBRARY) + len(strategies.OPTIONS_IDS) == 47
+    assert len(strategies.BUILTINS) == 27 + len(_LIBRARY) + len(strategies.OPTIONS_IDS) + len(strategies.TRIAL_IDS) == 58
     assert list(strategies.BUILTINS)[:2] == list(strategies.ATPS_IDS) and set(strategies.ATPS_IDS) <= set(strategies.INTRADAY_BUILTINS)
-    assert set(strategies.INTRADAY_BUILTINS) | set(strategies.SWING_BUILTINS) == set(strategies.BUILTINS)
+    assert set(strategies.INTRADAY_BUILTINS) | set(strategies.SWING_BUILTINS) | set(strategies.TRIAL_IDS) == set(strategies.BUILTINS)
     assert {k for k in strategies.BUILTINS if strategies.builtin(k).live_only} == {"ai-prediction", "news-momentum"}
 
 

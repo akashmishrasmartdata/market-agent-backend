@@ -534,6 +534,10 @@ class Trader:
                 out[sid] = (r, None)
                 self.counts[f"bad strategy {sid}"] += 1
                 logger.warning("strategy %s does not parse: %s", sid, exc)
+        # The strategy trial's (own_book, app/trading/trial.py) trade in their own paper books, never here, even when a
+        # saved list names one.
+        out = {sid: v for sid, v in out.items() if v[1] is None or not v[1].own_book}
+        rows = {sid: r for sid, r in rows.items() if sid in out}
         # Where each one trades (Strategies page): a live trader only; replays and backtests keep their own instruments.
         self._mk = {} if self.replay else {sid: markets_mod.of(r) for sid, r in rows.items()}
         if config.SINGLE_STRATEGY and not self.replay:

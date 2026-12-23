@@ -485,6 +485,47 @@ class ScaleOut(BaseModel):
     move_stop: Literal["entry", "none"] = "entry"
 
 
+ROTATION_TEXT = {
+    "momentum_12_1": "with the highest 12-month return leaving out the last month (momentum 12-1)",
+    "nse_momentum": "with the highest momentum score (6- and 12-month returns, each divided by the 1-year volatility, normalised and averaged, as the Nifty200 Momentum 30)",
+    "low_volatility": "with the lowest volatility of daily returns over the last year",
+    "momentum_6m": "with the highest 6-month return, of those up over 6 months",
+    "below_sma20": "furthest below their 20-day average (buy the dip)",
+}
+
+
+class Rotation(BaseModel):
+    """A rotation strategy (the strategy trial, app/trading/trial.py): on each rebalance day it holds the `top` stocks of
+    its universe by `score` (equal amounts), selling the ones that dropped out and buying the newcomers, at the day's
+    close. `gate`: hold nothing while it is shut (dual momentum: the Nifty 50 under its 200-day average)."""
+
+    score: Literal["momentum_12_1", "nse_momentum", "low_volatility", "momentum_6m", "below_sma20"]
+    top: int = Field(default=10, ge=1, le=30)
+    rebalance: Literal["weekly", "monthly", "half_yearly"] = "monthly"
+    gate: Optional[Literal["nifty_above_sma200"]] = None
+
+
+RULE_TEXT_KEYS = ("buy_when", "sell_short_when", "exit_long_when", "exit_short_when", "stop", "target", "trailing", "entry", "hold", "book")
+TRIAL_KINDS = ("close_rules", "sar", "adx_di", "ichimoku", "supertrend_weekly", "bollinger_5m", "gem", "low_vol_30", "momentum_30", "rotation")
+TRIAL_CATEGORIES = {"swing": "Swing", "positional": "Positional", "allocation": "Portfolio allocation", "intraday": "Intraday", "experimental": "Experimental"}
+
+
+class TrialSpec(BaseModel):
+    """How the strategy trial (app/trading/trial.py) trades a published strategy: `kind` names the code that follows
+    its published rules (close_rules = the long_entry / long_exit rules at the close; rotation = `rotation`; the others
+    are written out in trial.py), `rules` says them in words for the Strategies page, `verified` and `pending` say how
+    far the published source could be checked (pending: SOURCE VERIFICATION PENDING or DATA PENDING items)."""
+
+    kind: Literal["close_rules", "sar", "adx_di", "ichimoku", "supertrend_weekly", "bollinger_5m", "gem", "low_vol_30", "momentum_30", "rotation"]
+    category: Literal["swing", "positional", "allocation", "intraday", "experimental"]
+    universe: Literal["nifty50", "nifty100", "nifty200", "gem"] = "nifty50"
+    source: str = Field(default="", max_length=600)
+    verified: Literal["verified", "partly", "pending"] = "verified"
+    pending: List[str] = Field(default_factory=list, max_length=12)
+    rules: Dict[str, str] = Field(default_factory=dict, description="buy_when, sell_short_when, exit_long_when, exit_short_when, stop, target, "
+                                                                     "trailing, entry, hold, book: the rules in words, as the trial trades them")
+
+
 class StrategyDef(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=2000)
@@ -517,6 +558,19 @@ class StrategyDef(BaseModel):
     intelligence: Dict[str, str] = Field(default_factory=dict, description="Market intelligence engine -> context | confirmation | mandatory | research_only")
     intelligence_tf: Optional[Literal["1m", "3m", "5m", "10m", "15m", "30m", "1h", "1d"]] = Field(
         default=None, description="The chart the mandatory engines are read on (its own, or a longer one it divides into); none = its own")
+    # The strategy trial (app/trading/trial.py, the owner's request of 23 Dec 2026): a published strategy kept as it is
+    # published, in a paper book of its own (Rs 10 lakh, 10 positions of Rs 1 lakh), in and out at the day's close, out
+    # on its exit rule or its rotation only (its stop and target are not used), never in the auto trader.
+    own_book: bool = Field(default=False, description="Trades in its own paper book in the strategy trial (daily bars, at the close, exit rule only), not in the auto trader")
+    rotation: Optional[Rotation] = Field(default=None, description="A rotation strategy (own_book): holds the top stocks by a score, rebalanced weekly, monthly or half-yearly")
+    rank_by: Optional[dict] = Field(default=None, description="own_book: with more signals than free positions, the higher value first (rank_low_first: the lower)")
+    rank_low_first: bool = False
+    trial: Optional[TrialSpec] = Field(default=None, description="own_book: how the strategy trial trades it (its published rules, in code)")
+
+    @property
+    def coded(self) -> bool:
+        """An own_book strategy whose rules are written out in the trial's code (not in long_entry / long_exit)."""
+        return self.trial is not None and self.trial.kind not in ("close_rules", "rotation")
 
     @field_validator("session_start", "session_end")
     @classmethod
@@ -531,9 +585,24 @@ class StrategyDef(BaseModel):
             v = getattr(self, k)
             if v is not None:
                 setattr(self, k, norm_cond(v, k))
-        if self.direction in ("long", "both") and not self.long_entry:
+        if self.rotation is not None and not self.own_book:
+            raise ValueError("a rotation strategy trades in its own book (own_book)")
+        if self.trial is not None and not self.own_book:
+            raise ValueError("a trial strategy trades in its own book (own_book)")
+        if self.own_book:
+            intraday = self.trial is not None and self.trial.kind == "bollinger_5m"
+            if self.holding != ("intraday" if intraday else "swing"):
+                raise ValueError("own_book strategies run on daily bars (holding swing, timeframe 1d)" if not intraday
+                                 else "the 5-minute trial strategy is intraday (holding intraday)")
+            if self.trial is not None and self.trial.kind == "rotation" and self.rotation is None:
+                raise ValueError("a rotation trial strategy needs its rotation")
+            if self.rotation is None and not self.coded and not self.long_exit:
+                raise ValueError("an own_book strategy without a rotation needs long_exit rules: it has no stop and no target")
+            if self.rank_by is not None:
+                self.rank_by = norm_operand(self.rank_by, "rank_by")
+        if self.direction in ("long", "both") and not self.long_entry and self.rotation is None and not self.coded:
             raise ValueError("a strategy that buys needs long_entry rules")
-        if self.direction in ("short", "both") and not self.short_entry:
+        if self.direction in ("short", "both") and not self.short_entry and not self.coded:
             raise ValueError("a strategy that sells short needs short_entry rules")
         for name, lev in (("stop", self.stop), ("target", self.target)):
             if name == "stop" and lev.type == "rr":
@@ -617,6 +686,8 @@ class StrategyDef(BaseModel):
                 out += operands(r)
         for lev in (self.stop, self.target, self.trailing):
             out += [o for o in (lev.operand, lev.short_operand) if isinstance(o, dict)]
+        if isinstance(self.rank_by, dict):
+            out.append(self.rank_by)
         return out
 
     def bars_needed(self) -> int:
@@ -741,6 +812,9 @@ class StrategyDef(BaseModel):
         out = {}
         for side in self.sides():
             rule = self.long_entry if side == "long" else self.short_entry
+            if rule is None:  # a rotation (own_book): its entries are its rebalances, not bars' signals
+                out[side] = np.zeros(f.n, bool)
+                continue
             out[side] = evaluate(rule, f, ctx) & inside
             m = self.mandatory_rule(side) if mandatory else None
             if m is not None:
@@ -847,7 +921,30 @@ class StrategyDef(BaseModel):
             "intelligence": intel.modes_text(self.intelligence, self.intelligence_tf),
             "must_also": "; ".join(f"{lab}: {lg if self.direction != 'short' else sh}" + (f" (short: {sh})" if self.direction == "both" else "")
                                    for lab, lg, sh in intel.mandatory_text(self.intelligence)) or None,
+            **(self._book_text() if self.own_book else {}),
         }
+
+    def _book_text(self) -> Dict[str, Optional[str]]:
+        """An own_book strategy's rules as the trial trades them: no stop, no target, at the close."""
+        out: Dict[str, Optional[str]] = {
+            "stop": "none: out on its exit rule only (as published)", "target": "none: out on its exit rule only (as published)", "trailing": "none",
+            "entry": "at the day's close (the trial checks after 15:45 IST on the day's finished bars; NSE's post-close session trades at the closing price)",
+            "hold": "until its exit rule says sell (no time limit), never sold short",
+            "book": "its own paper book in the strategy trial: Rs 10 lakh, at most 10 positions of Rs 1 lakh, the Nifty 50 stocks, delivery charges",
+        }
+        if self.rank_by is not None:
+            out["book"] += f"; more signals than free positions: the {'lowest' if self.rank_low_first else 'highest'} {operand_text(self.rank_by)} first"
+        if self.trial is not None and self.trial.rules:  # the trial's own words for its published rules (trial.py)
+            out.update({k: v for k, v in self.trial.rules.items() if k in RULE_TEXT_KEYS})
+            return out
+        r = self.rotation
+        if r is not None:
+            when = {"weekly": "each week", "monthly": "each month", "half_yearly": "every six months (January and July)"}[r.rebalance]
+            score = ROTATION_TEXT[r.score]
+            out["buy_when"] = f"{when}, on its first trading day: the {r.top} Nifty 50 stocks {score}, Rs 1 lakh each" + (
+                "; only while the Nifty 50 closes above its 200-day average (otherwise nothing is held)" if r.gate == "nifty_above_sma200" else "")
+            out["exit_long_when"] = f"at a rebalance, when it is no longer among the {r.top}" + (" (or the Nifty 50 fell under its 200-day average)" if r.gate else "")
+        return out
 
     def entry_trigger(self, f: Frame, i: int, side: str) -> Optional[float]:
         """A stop entry's price: beyond bar i's high (a buy) or low (a sell short) by offset_atr ATR, at least one tick
@@ -1198,9 +1295,20 @@ from .nifty_options import DEFINITION as _NIFTY_OPTIONS, SID as NIFTY_OPTIONS_ID
 
 BUILTINS[NIFTY_OPTIONS_ID] = _NIFTY_OPTIONS
 OPTIONS_IDS = [NIFTY_OPTIONS_ID]
-INTRADAY_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding", "intraday") == "intraday"]
+# The strategy trial (app/trading/trial.py, the owner's request of 23 Dec 2026): eleven published strategies, each in a
+# paper book of its own (own_book), off until switched on, never in the auto trader.
+from .trial import DEFINITIONS as _TRIAL  # noqa: E402
+
+BUILTINS.update(_TRIAL)
+TRIAL_IDS = list(_TRIAL)
+# What the Strategies page keeps (the owner's decision of 23 Dec 2026): ATPS (stocks, NIFTY / BANKNIFTY), NIFTY Options
+# 5-Layer and the trial's eleven. Every other built-in stays in the code (the research, the lab and the tests use them)
+# but is retired in the database: off, out of the list, never traded (store.ensure_builtins, config.RETIRE_OLD_STRATEGIES).
+KEPT_IDS = [ATPS_STOCKS, ATPS_INDEX, NIFTY_OPTIONS_ID] + TRIAL_IDS
+RETIRED_IDS = [k for k in BUILTINS if k not in KEPT_IDS]
+INTRADAY_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding", "intraday") == "intraday" and not v.get("own_book")]
 DEFAULT_INTRADAY = [k for k in INTRADAY_BUILTINS if k not in LIBRARY_IDS and k not in OPTIONS_IDS]  # a trader's strategies unless chosen otherwise
-SWING_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding") == "swing"]
+SWING_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding") == "swing" and not v.get("own_book")]
 
 
 def builtin(id_: str) -> StrategyDef:

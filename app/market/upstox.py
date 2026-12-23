@@ -143,8 +143,10 @@ def book_day(now: datetime) -> date:
 def parse_book(rows: List[dict]) -> dict:
     """An exchange's instrument file -> what the symbols need: equities by trading symbol (BSE also by its numeric
     code), as (key, name); and the monthly futures of symbols.FUTURES by underlying (MCX commodities, NSE currencies),
-    as [(last trading time ms, key, contract)] soonest first. Weekly contracts are left out (thinly traded)."""
+    as [(last trading time ms, key, contract)] soonest first. Weekly contracts are left out (thinly traded). fo: the
+    NSE stocks with futures (the F&O list of the day)."""
     eq: Dict[str, tuple] = {}
+    fo: set = set()
     fut: Dict[str, list] = {}
     idx: Dict[str, list] = {}
     wanted = {(seg, u) for seg, u, _, _ in symbols.FUTURES.values()}
@@ -158,6 +160,8 @@ def parse_book(rows: List[dict]) -> dict:
                 last = int(r.get("last_trading_date") or r.get("expiry") or 0)
                 idx.setdefault(u, []).append((last, key, str(r.get("trading_symbol") or key), int(r.get("lot_size") or 1)))
                 continue
+            if seg == "NSE_FO" and not u and r.get("underlying_type", "EQUITY") in ("EQUITY", "EQ") and r.get("underlying_symbol"):
+                fo.add(str(r["underlying_symbol"]).upper())
         if seg in ("NSE_EQ", "BSE_EQ"):
             name = str(r.get("short_name") or r.get("name") or "")
             names = [str(r.get("trading_symbol") or "").upper()]
@@ -172,7 +176,7 @@ def parse_book(rows: List[dict]) -> dict:
             fut.setdefault(r["underlying_symbol"], []).append((last, key, str(r.get("trading_symbol") or key)))
     for v in list(fut.values()) + list(idx.values()):
         v.sort()
-    return {"eq": eq, "fut": fut, "idx_fut": idx}
+    return {"eq": eq, "fut": fut, "idx_fut": idx, "fo": sorted(fo)}
 
 
 def front(contracts: List[tuple], now: datetime) -> Optional[tuple]:
@@ -594,6 +598,10 @@ class UpstoxMarketData:
                 if k:
                     out[k] = entry
         return out
+
+    async def fo_stocks(self) -> set:
+        """NSE trading symbols (RELIANCE) with stock futures today: the F&O list, from the day's instrument file."""
+        return set((await self._book("NSE")).get("fo") or ())
 
     async def equity_key(self, symbol: str) -> Optional[str]:
         """NSE trading symbol (RELIANCE) -> Upstox key, from the day's instrument file."""

@@ -147,7 +147,7 @@ class SwingDesk:
                 sd = strategies.parse(r.definition)
             except strategies.StrategyError:
                 continue
-            if sd.swing:
+            if sd.swing and not sd.own_book:  # own_book: the strategy trial's paper book (trial.py), not this desk
                 out[sid] = (r, sd)
         return out
 

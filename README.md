@@ -708,6 +708,72 @@ First results (replays of 10 and 11 Dec 2026, 50 Nifty stocks + index futures, t
 trades, −₹2,627 and −₹2,864 after charges; both days stopped early on losses in a row. No built-in strategy has a
 proven edge yet: backtest them before trusting any, and expect most to fail.
 
+### The strategy trial (23 Dec 2026)
+
+The owner's decision: the Strategies page keeps three of the earlier strategies, ATPS (stocks), ATPS (NIFTY /
+BANKNIFTY) and NIFTY Options 5-Layer, and adds eleven published strategies to compare side by side for a week or more.
+Every other strategy is retired at start (`RETIRE_OLD_STRATEGIES`, on unless 0). A retired strategy is switched off,
+left out of the list and refused by the switch, but it stays in the database with its rules, versions and trades. The
+owner's own strategies were retired once; `TradingCache` key `strategies:retired:2026-12-23` lists them and how they
+were, so they can be set back.
+
+- **The eleven** (`app/trading/trial.py`, built-ins `web-*`). They are the ten with the best last year of 53 tested on
+  the Nifty 50 (15 Dec 2025 – 22 Dec 2026), plus the Bollinger lower band. On 23 Dec 2026 each was brought to its
+  published rules, checked against its source. `trial.kind` names the code that trades it, and `trial.category` groups
+  them on the page (swing, positional, portfolio allocation, intraday, experimental).
+  - **Parabolic SAR** (`sar`): Wilder's stop and reverse, long side, as stop orders. It buys when the high touches the
+    falling SAR and sells when the low touches the rising SAR, at the SAR (or at the open past it).
+  - **ADX + DI** (`adx_di`, StockCharts): it buys at the close when +DI crosses above −DI with ADX(14) over 25. The
+    stop is the signal day's low, trailed by the SAR. +DI crossing back does not sell.
+  - **Ichimoku** (`ichimoku`, StockCharts): the bias is a close above the cloud's lower line. The pullback is a close
+    under the base line, and the buy is the next close above the conversion line. The stop is the pullback's low,
+    trailed by the SAR.
+  - **Supertrend 10, 3** (`supertrend_weekly`): on weekly bars, traded at the week's last close.
+  - **EMA 20/50** and **Williams %R(2)** (`close_rules`): their own entry and exit rules, at the close.
+  - **Below the 20-day average** (`rotation`, experimental): the 10 furthest below it, each week.
+  - **Bollinger mean reversion** (`bollinger_5m`, CrossTrade and its Pine Script). It runs on 5-minute bars of the
+    Nifty 50, long and short, and is skipped when ADX(14) is over 25 or the last 20 bars trend. A rejection bar at the
+    band enters at the next bar's open. The stop is 1 ATR beyond the bar, and the target is the middle band. Each trade
+    lasts at most 15 bars and is flat by 15:25. Each evening the day's bars are replayed, with intraday charges.
+  - **GEM** (`gem`, Antonacci). On the month's last US close: if IVV beat BIL (T-bills) over 12 months, the
+    stronger of IVV and VEU; otherwise BND. It is filled at the next US close, in rupees (Yahoo).
+  - **Nifty100 Low Volatility 30** and **Nifty200 Momentum 30** (`low_vol_30`, `momentum_30`): NSE's methodology
+    (November 2026, sections 17 and 18).
+    - Selection: Low Volatility 30 takes the 30 lowest-volatility stocks and keeps a held one while it ranks in the top
+      60. Momentum 30 takes the top 30 by normalised score: the top 15 always come in, and a held stock goes past 45.
+    - Weights: Low Volatility 30 weights by 1 / volatility, and stocks that trade less than the Nifty 50's least traded
+      are capped at 3%. Momentum 30 weights by its score, capped at 5%.
+    - Reviews: Low Volatility 30 is reviewed quarterly and Momentum 30 half-yearly, on the last trading day of the
+      month.
+    - A new book starts from the index's own members (`app/trading/trial_lists.py`, the September / June 2026
+      reviews).
+    - The F&O rule is checked live from Upstox's instrument file (`fo_stocks`), and the note says when it could not be.
+  - Rules that could not be checked are listed in `trial.pending` as SOURCE VERIFICATION PENDING (ADX's
+    extreme-point rule, GEM's test order, Supertrend's fill timing, the Williams %R(2) rules) or DATA PENDING
+    (free-float weights, past F&O lists, survivorship). None was made up.
+- **Each one's own paper book** (`own_book`). A book has ₹10 lakh with delivery charges (intraday ones for Bollinger)
+  and 3 bp slippage a side. The rule strategies hold at most 10 positions of ₹1 lakh; the portfolios hold their
+  weights.
+  - It steps once a day after 15:45 IST on the day's finished bars (`STRATEGY_TRIAL`, with the scheduler; or
+    `POST /v1/trading/trial/run`).
+  - A book starts on the first evening after its switch goes on. Switched off, it opens nothing new. What it holds
+    still leaves on its rules, or at the next rebalance or review.
+  - A book kept under earlier rules (`trial.VERSION`) starts again. At start, `store.ensure_builtins` gives a stored
+    trial strategy the code's rules as its next version, and its switch stays as it was.
+  - The auto trader and the swing desk never trade these, and no order is ever sent.
+- **Pages and routes.** The Strategy trial page shows a leaderboard with categories, verification, last year and 10-year
+  CAGR. For each strategy it shows its rules, pending items, backtests by period, positions (weights, stops) and
+  closed trades. It also shows ATPS and 5-Layer's paper record over the same days, and the daily runs.
+  - Routes: `GET /v1/trading/trial`, `GET /v1/trading/trial/{id}`, `POST /v1/trading/trial/run` and
+    `POST /v1/trading/trial/{id}/reset`. Each strategy's own switch is on the Strategies page.
+- **Reference figures** (`app/trading/trial_reference.json`). Each strategy was backtested with the same code over 10
+  years (Dec 2016 – Dec 2026), 2017–20, 2021–25 and the last year.
+  - Bollinger has the last year only: 5-minute bars of that year.
+  - Data: Yahoo daily total returns to 22 Dec 2026, against the Nifty 50 price index.
+  - Today's index lists flatter the older years (survivorship bias), most of all Momentum 30. NSE's own factsheet
+    figures are kept beside the two index strategies.
+  - The figures say what the rules did, not what they will do.
+
 ## The 17 engines
 
 `GET /v1/trading/engines` reports each engine's state (ok / warn / off) with the facts behind it; the dashboard's
