@@ -6,14 +6,15 @@ what could not be read, is named in its definition (trial.pending: SOURCE VERIFI
 
   - Rule strategies on the Nifty 50 stocks (Rs 10 lakh, at most 10 positions of Rs 1 lakh, long only: no short overnight
     in the cash market, delivery charges, SLIPPAGE_BPS a side):
-      Parabolic SAR      Wilder's stop and reverse as a stop order: bought when the day's high touches the falling SAR,
+      Parabolic SAR      Wilder's stop and reverse as a stop order, long side: bought when the day's high touches the falling SAR,
                          sold when the low touches the rising SAR, at the SAR (or the open, past it on a gap).
-      ADX + DI           StockCharts: +DI over -DI with ADX over 25, bought at the close; the stop is the signal day's
+      ADX + DI           StockCharts: +DI over -DI with ADX over 25 (signalled at the close); the stop is the signal day's
                          low (the DI crossing back does not sell), trailed by the Parabolic SAR.
       Ichimoku           StockCharts' pullback: above the cloud's lower line, a close under the base line, then a close
                          over the conversion line; the stop is the pullback's low, trailed by the Parabolic SAR.
-      Supertrend         10, 3 on weekly bars (Quantified Strategies' test), at the week's last close.
-      EMA 20/50, Williams %R(2): rules at the close (close_rules).
+      Supertrend         10, 3 on weekly bars (Quantified Strategies' test), signalled at the week's last close.
+      EMA 20/50, Williams %R(2): their rules on the day's close (close_rules).
+    Their signals at a close are filled at the next session's open (see Fills below).
   - Bollinger mean reversion (CrossTrade): 5-minute bars, long and short, intraday; replayed bar by bar after the close
     on the day's bars (a signal bar's close -> the next bar's open, the stop, the middle-band target, the 15-bar time
     stop, flat at 15:25).
@@ -23,8 +24,15 @@ what could not be read, is named in its definition (trial.pending: SOURCE VERIFI
 
 What trades is what the owner switches on on the Strategies page. A book starts on the first evening after its switch
 went on; switched off, it opens nothing new (its positions leave on their own rules, a portfolio at its next review).
-Paper only: no order is ever sent, and the auto trader never trades these. The same code runs the backtests
-(backtest(); the reference figures in trial_reference.json): what the rules did before the trial, not what they will do.
+Paper only: no order is ever sent, and the auto trader never trades these.
+
+Fills (FILL, per book): next_open, the realistic one: a signal at a close is an order filled at the next session's open
+(stops during the day, the SAR as a stop order); close: as the sources publish them, at the signal's close (kept for the
+backtests). The same code runs the backtests (backtest(); trial_reference.json): what the rules did, not what they will do.
+
+History: a book belongs to the engine (VERSION) and the strategy's rules version (rules_version); when either changes,
+or the owner resets it, the book is archived (ARCHIVE_KEY, never deleted) and a new one is started. New rules switch the
+strategy off (store.ensure_builtins): a new version never trades on an old switch.
 
 The books live in the trading cache (BOOKS_KEY); each evening's run is recorded (RUNS_KEY) and claimed once (DONE_KEY).
 """
@@ -32,6 +40,7 @@ The books live in the trading cache (BOOKS_KEY); each evening's run is recorded 
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import logging
 import math
@@ -78,7 +87,7 @@ def F(text: str) -> dict:
 
 logger = logging.getLogger("trading.trial")
 
-VERSION = "2026-12-23-published"  # a book kept under other rules starts again (new_book)
+VERSION = "2026-12-23-realistic"  # the engine's version: a book kept under another is archived and a new one started (never reset)
 CAPITAL = 1_000_000.0
 SLOTS = 10
 SLOT_RUPEES = 100_000.0
@@ -95,6 +104,13 @@ MIN_BARS = 260  # a year of daily bars and a little more
 KEEP_CLOSED = 2000
 KEEP_RUNS = 60
 BOOKS_KEY = "trial:books"
+ARCHIVE_KEY = "trial:archive:"  # + strategy id + ":" + when: a book of earlier rules (or engine), or reset; kept, never deleted
+ENGINE_NOTE = "a signal at a close is now filled at the next session's open; win rates count a whole position as one trade"
+FILL = "next_open"  # a signal at a close is filled at the next session's open; "close": as published, at the signal's close
+FILLS = ("next_open", "close")
+FILL_TEXT = ("a signal at a day's close is filled at the next session's open (plus slippage), as a real order would be; stops are "
+             "touched during the day (at the stop, or the open past it); the SAR as a stop order; the indices at their review day's "
+             "close; GEM at the next US close; Bollinger at the next 5-minute bar's open")
 RUNS_KEY = "trial:runs"
 DONE_KEY = "trial:done:"  # + day
 COMPARE = ("atps-stocks", "atps-index", "nifty-options-5layer")  # the owner's other strategies, shown beside the trial
@@ -122,6 +138,7 @@ _ON_CLOSE = dict(timeframe="1d", holding="swing", direction="long", instruments=
 ROC20 = I("roc", period=20)
 BOOK_50 = "its own paper book in the strategy trial: Rs 10 lakh, at most 10 positions of Rs 1 lakh, the Nifty 50 stocks, delivery charges"
 RANK_50 = "; more signals than free positions: the highest 20-day rate of change first (the trial's own rule)"
+FILL_RULE = "the signal at the day's close; filled at the next session's open, plus slippage (as published: at that close)"
 SAR_TRAIL = ("then the Parabolic SAR (0.02 step, 0.2 maximum) while it is below the price and above that low: sold at the stop "
              "(at the open, when the day opens below it)")
 
@@ -141,34 +158,48 @@ DEFINITIONS: Dict[str, dict] = {
         "Parabolic SAR (stop and reverse, long side)", "swing", "sar",
         "Wilder's Parabolic SAR as a stop order: buy when the day's high touches the falling SAR, sell when the day's low touches the rising SAR.",
         "J. Welles Wilder, New Concepts in Technical Trading Systems (1978); StockCharts ChartSchool, Parabolic SAR (0.02 step, 0.2 maximum, "
-        "never inside the last two bars' range)", "a trend-follower: few wins, larger ones",
-        "the long side only (Wilder's system goes short on each turn; the cash market holds no short overnight)",
+        "never inside the last two bars' range); eSignal's Parabolic SAR study ('whenever the market penetrates this stop and reverse point, "
+        "you liquidate your current position and take the opposite position')", "a trend-follower: few wins, larger ones",
+        "the long side only: Wilder's system is always in the market, reversing to a short at each touch; the cash market holds no short "
+        "overnight, so the short half is left out (a deviation from the source)", verified="partly",
+        pending=["Wilder's book could not be read (no copy online): the rules are from secondary sources that agree with each other "
+                 "(StockCharts, eSignal, Incredible Charts): SOURCE VERIFICATION PENDING",
+                 "long only: Wilder's stop and reverse goes short at each touch (left out in the cash market): a deviation from the source"],
         rules={"buy_when": "the day's high touches the falling SAR (0.02 step, 0.2 maximum): bought at the SAR, or at the open when the day "
                            "opens above it (a stop order resting from the evening before)",
                "exit_long_when": "the day's low touches the rising SAR: sold at the SAR, or at the open when the day opens below it",
                "stop": "the SAR itself: it rises each day by the acceleration factor (0.02 more for each new high, at most 0.2), never above "
                        "the last two days' lows", "target": "none (the SAR only)", "trailing": "the SAR",
-               "entry": "a stop order at the SAR", "hold": "until the SAR is touched", "book": BOOK_50 + RANK_50}),
+               "entry": "a stop order at the SAR (more touches than free positions: the highest 20-day rate of change of the evening "
+                        "before first)", "hold": "until the SAR is touched", "book": BOOK_50 + RANK_50}),
     "web-adx-di": _d(
         "ADX + DI cross with a low stop (daily)", "swing", "adx_di",
         "Buy when +DI crosses above -DI with ADX(14) over 25; the stop is the signal day's low, trailed by the Parabolic SAR.",
         "StockCharts ChartSchool, Average Directional Index (ADX): buy on +DI crossing above -DI with ADX above 25, stop at the signal "
         "day's low ('the signal remains in force as long as this low holds, even if +DI crosses back below -DI'), a Parabolic SAR "
         "trailing stop", "a trend-follower", verified="partly",
-        pending=["Wilder's extreme-point rule (in his 1978 book, not on the StockCharts page) is not used: SOURCE VERIFICATION PENDING"],
-        rules={"buy_when": "+DI(14) crosses above -DI(14) while ADX(14) is above 25: bought at the day's close",
+        pending=["Wilder's extreme-point rule (secondary sources: eSignal, Oxford Strat: after the cross, buy only when the price passes "
+                 "the cross day's high) is not used: the trial follows StockCharts (bought on the cross itself); the book's own wording "
+                 "could not be read: SOURCE VERIFICATION PENDING"],
+        rules={"buy_when": "+DI(14) crosses above -DI(14) while ADX(14) is above 25 at the day's close: bought at the next session's open "
+                           "(as published: at that close); not bought when it opens at or under the stop",
                "exit_long_when": "only at the stop: +DI crossing back below -DI does not sell",
-               "stop": "the signal day's low, " + SAR_TRAIL, "target": "none", "trailing": "the Parabolic SAR (above the first stop only)",
-               "entry": "at the day's close", "hold": "until the stop is touched", "book": BOOK_50 + RANK_50}),
+               "stop": "the signal day's low, " + SAR_TRAIL + "; from the day it is bought",
+               "target": "none", "trailing": "the Parabolic SAR (above the first stop only)",
+               "entry": FILL_RULE, "hold": "until the stop is touched", "book": BOOK_50 + RANK_50}),
     "web-dual-momentum": _d(
         "Dual momentum GEM (monthly)", "allocation", "gem",
         "Antonacci's Global Equities Momentum: each month, the S&P 500 if it beat T-bills over 12 months (or the world outside the US, "
         "if that did better still), otherwise US bonds.",
         "Gary Antonacci, Dual Momentum Investing (2014): S&P 500, MSCI ACWI ex-US and US aggregate bonds, 12-month total returns, "
-        "monthly; ETF stand-ins IVV, VEU and BND from his FAQ, T-bills as BIL; the absolute test first (Advisor Perspectives, 2019)",
+        "monthly; ETF stand-ins IVV, VEU and BND from his FAQ, T-bills as BIL; the absolute test first, as he uses it (his book's p. 98, "
+        "quoted from his email in the Quantopian forum and by Index Swing Trader, 2016); his paper Absolute Momentum (2014): excess "
+        "return over T-bills, monthly, total returns",
         "about 17% a year 1974-2013 in the book, with smaller falls than stocks", universe="gem", verified="partly",
-        pending=["Antonacci's site (optimalmomentum.com) refused to be read: the order of the tests (T-bills first, then US against the "
-                 "world) is from a secondary account: SOURCE VERIFICATION PENDING"],
+        pending=["Antonacci's own site (optimalmomentum.com) and book could not be read: the order of the tests (the S&P 500 against "
+                 "T-bills first, then against the world) is from two secondary accounts that quote him; the book's flowchart (p. 101) "
+                 "tests the world first, which differs in one case (the world ahead while the S&P 500 is under T-bills: bonds here, "
+                 "the world there): SOURCE VERIFICATION PENDING"],
         rules={"buy_when": "on the month's last US close: if IVV (the S&P 500) gained more than BIL (T-bills) over 12 months, the stronger "
                            "over 12 months of IVV and VEU (the world outside the US); otherwise BND (US bonds). All of the book in that "
                            "one fund (total returns, in rupees)",
@@ -180,13 +211,17 @@ DEFINITIONS: Dict[str, dict] = {
         "Ichimoku pullback (daily)", "swing", "ichimoku",
         "StockCharts' Ichimoku strategy: with prices above the cloud's lower line, a pullback below the base line, then a buy as the close "
         "moves back above the conversion line; the stop is the pullback's low, trailed by the Parabolic SAR.",
-        "StockCharts ChartSchool, Ichimoku Cloud (9, 26, 52): the bias, the pullback, the signal, the stop below the low just before the "
-        "signal, a Parabolic SAR or 2-ATR trailing stop", "a trend-follower",
-        "of StockCharts' two trailing stops the trial uses the Parabolic SAR (as for ADX)",
+        "StockCharts ChartSchool, Ichimoku Cloud Trading Strategies (published 18 Mar 2024; Ichimoku 9, 26, 52): 'price is above the "
+        "lowest line of the cloud (bullish bias) / price moves below the Base Line (pullback) / price moves above the Conversion Line "
+        "(upturn)'; 'the low just before a buy signal would be logical for an initial stop-loss'; a Parabolic SAR or 2-ATR trailing stop",
+        "a trend-follower",
+        "of StockCharts' two trailing stops the trial uses the Parabolic SAR (as for ADX); the article's own scan (close over Span B, "
+        "Span A over Span B, a close crossing the base line) does not match its text: the trial follows the text",
         rules={"buy_when": "the close is above the cloud's lower line (the bias), it closed under the base line (26) since (the pullback), "
-                           "and it now closes above the conversion line (9): bought at that close",
+                           "and it now closes above the conversion line (9): bought at the next session's open (as published: at that "
+                           "close); not bought when it opens at or under the stop",
                "exit_long_when": "only at the stop", "stop": "the pullback's lowest low (the low just before the signal), " + SAR_TRAIL,
-               "target": "none", "trailing": "the Parabolic SAR (above the first stop only)", "entry": "at the day's close",
+               "target": "none", "trailing": "the Parabolic SAR (above the first stop only)", "entry": FILL_RULE,
                "hold": "until the stop is touched", "book": BOOK_50 + RANK_50}),
     "web-low-volatility": _d(
         "Nifty100 Low Volatility 30 (quarterly)", "allocation", "low_vol_30",
@@ -194,8 +229,9 @@ DEFINITIONS: Dict[str, dict] = {
         "reviewed each quarter.",
         "NSE Indices, Nifty Indices Methodology Document (November 2026), section 17, Nifty100 Low Volatility 30", "index-like returns with "
         "smaller falls", universe="nifty100", verified="verified",
-        pending=["the F&O eligibility rule is not checked (no past F&O lists here): DATA PENDING",
-                 "today's Nifty 100 list stands for every past review: the backtest carries survivorship bias"],
+        pending=["the F&O eligibility rule is not checked in the backtests (no past F&O lists here): DATA PENDING",
+                 "today's Nifty 100 list stands for every past review: the trial's replication carries survivorship bias; the index's "
+                 "own total-return series (NSE) is the backtest result shown"],
         rules={"buy_when": "at each review, effective the last trading day of March, June, September and December: the 30 Nifty 100 "
                            "stocks with the lowest standard deviation of daily log returns over the year to the last trading day of "
                            "February, May, August or November (a year's listing needed); a stock already held stays while it ranks in "
@@ -211,11 +247,14 @@ DEFINITIONS: Dict[str, dict] = {
         "Buy when the weekly Supertrend (ATR 10, multiplier 3) turns up; sell when it turns down, at the week's last close.",
         "Olivier Seban's Supertrend, 10 and 3, as Quantified Strategies tested it on weekly S&P 500 bars", "68% of 41 trades won on weekly "
         "S&P 500 bars since 1960 (25% largest fall, 63% of the time invested)", verified="partly",
-        pending=["Quantified Strategies' exact rules and when it fills are behind a paywall: the trial trades at the week's last close, "
-                 "SOURCE VERIFICATION PENDING"],
-        rules={"buy_when": "the Supertrend (ATR 10, multiplier 3) of the finished weekly bars turns up: bought at the week's last close",
-               "exit_long_when": "it turns down: sold at the week's last close", "stop": "none (the weekly Supertrend only)",
-               "target": "none", "trailing": "none", "entry": "at the close of the week's last trading day",
+        pending=["Quantified Strategies' trading rules are behind a paywall: long or flat ('invested 63% of the time') and the week's "
+                 "close (its example's buy and sell prices are the S&P 500's Friday closes) are read from its free text, the rest is "
+                 "not: SOURCE VERIFICATION PENDING"],
+        rules={"buy_when": "the Supertrend (ATR 10, multiplier 3) of the finished weekly bars turns up: bought at the next week's first "
+                           "open (as published: at the week's last close)",
+               "exit_long_when": "it turns down: sold at the next week's first open (as published: at the week's last close)",
+               "stop": "none (the weekly Supertrend only)", "target": "none", "trailing": "none",
+               "entry": "the signal at the week's last close; filled at the next session's open (as published: at that close)",
                "hold": "until the weekly Supertrend turns down", "book": BOOK_50 + RANK_50}),
     "web-nse-momentum": _d(
         "Nifty200 Momentum 30 (half-yearly)", "allocation", "momentum_30",
@@ -226,8 +265,9 @@ DEFINITIONS: Dict[str, dict] = {
         verified="partly",
         pending=["free-float market value is not available here: the weights are the momentum score alone (capped at 5%), not free-float "
                  "value times the score, DATA PENDING",
-                 "the F&O eligibility rule is not checked (no past F&O lists here): DATA PENDING",
-                 "today's Nifty 200 list stands for every past review: the backtest carries survivorship bias"],
+                 "the F&O eligibility rule is not checked in the backtests (no past F&O lists here): DATA PENDING",
+                 "today's Nifty 200 list stands for every past review: the trial's replication carries survivorship bias (it made 28% a "
+                 "year over ten years against the index's 17%); the index's own total-return series (NSE) is the backtest result shown"],
         rules={"buy_when": "at each review, effective the last trading day of June and December: of the Nifty 200 stocks with a year's "
                            "listing, the 30 with the highest normalised momentum score. Score: the 12- and 6-month price returns to the "
                            "end of May or November, each divided by the stock's annualised volatility of daily log returns over a year, "
@@ -242,21 +282,25 @@ DEFINITIONS: Dict[str, dict] = {
         "EMA 20 / 50 crossover (daily)", "swing", "close_rules",
         "Buy when the 20-day EMA crosses above the 50-day EMA; sell when it is back under.",
         "the classic moving-average crossover", "a trend-follower (no single published test)",
+        "the signal at the close, filled at the next session's open (as published: at that close)",
         long_entry=C(I("ema", period=20), "cross_above", I("ema", period=50)), long_exit=C(I("ema", period=20), "lt", I("ema", period=50)), rank_by=ROC20),
     "web-williams-r2": _d(
         "Williams %R(2) under -90 (daily)", "swing", "close_rules",
         "Buy at the close when the 2-day Williams %R is under -90 (a sharp short-term drop); sell at the first close above the previous day's "
-        "high, or when the Williams %R closes above -30.", "Quantified Strategies' Williams %R strategy (SPY; the 2-day lookback tested best)",
-        "a 5-day version won 72% of its trades on the Nasdaq 100 (QQQ)", verified="pending",
-        pending=["the 2-day rules come from an earlier copy of Quantified Strategies' page (the page is gone; its free post uses a 5-day "
-                 "lookback, the rest behind a paywall): SOURCE VERIFICATION PENDING"],
+        "high, or when the Williams %R closes above -30.", "Quantified Strategies, Williams %R trading strategy (its Substack copy of 21 Aug "
+        "2024): 'Entry is at the close when the Williams %R is below -90 and exit ... when today's close is higher than yesterday's high or "
+        "when the Williams %R closes above -30'; 'the best result is by using a two-day lookback period' (tested on SPY)",
+        "a 5-day version won 72% of its trades on the Nasdaq 100 (QQQ)",
+        "Nifty 50 stocks instead of SPY (an index fund); the signal at the close, filled at the next session's open (as published: at "
+        "that close)",
         long_entry=C(I("willr", period=2), "lt", -90),
         long_exit=ANY(C("close", "gt", F("prev(high, 1)")), C(I("willr", period=2), "gt", -30)), rank_by=I("willr", period=2), rank_low_first=True),
     "web-below-sma20": _d(
         "Buy the 10 furthest below the 20-day average (weekly)", "experimental", "rotation",
         "Each week hold the 10 Nifty 50 stocks furthest below their 20-day average: large caps rarely stay down for long.",
         "a popular Indian buy-the-dip idea (asked for on Zerodha's TradingQnA; no published rules or backtest)",
-        "Nifty 50 leaders bounce back", "the weekly rebalance on the first trading day of each week", verified="pending",
+        "Nifty 50 leaders bounce back", "decided at the week's last close, filled at the next session's open (the earlier reading: at the "
+        "close of the week's first session)", verified="pending",
         pending=["no published rules: Experimental, the trial's own reading of the idea"],
         rotation={"score": "below_sma20", "top": 10, "rebalance": "weekly"}),
     "web-bollinger": _d(
@@ -269,9 +313,10 @@ DEFINITIONS: Dict[str, dict] = {
         "(CrossTrade's estimate, not a backtest)",
         "Nifty 50 stocks instead of ES futures; flat at 15:25 IST (the Pine Script flattens at 15:55 New York)",
         verified="partly",
-        pending=["'higher highs and higher lows over the last 20 bars' has no formula: the trial compares the last 10 bars' high and low "
-                 "with the 10 before (its own reading)",
-                 "'a long lower wick' has no number on the page: the trial takes the Pine Script's (the wick over 1.5 times the body)"],
+        pending=["'higher highs and higher lows over the last 20 bars' has no formula on the page or in its Pine Script: the trial "
+                 "compares the last 10 bars' high and low with the 10 before (its own reading): SOURCE VERIFICATION PENDING",
+                 "'a long lower wick' has no number on the page: the trial takes the Pine Script's (the wick over 1.5 times the body); "
+                 "where the page's description and its Pine Script differ, the Pine Script is followed: SOURCE VERIFICATION PENDING"],
         timeframe="5m", holding="intraday", direction="both", max_hold_minutes=80, session_start="09:15", session_end="15:25",
         rules={"buy_when": "a 5-minute bar touches or pierces the lower band (20, 2) and rejects it: a lower wick over 1.5 times the body, "
                            "or a bullish engulfing bar, closing back inside the band; not when ADX(14) is over 25 or the last 20 bars "
@@ -309,9 +354,11 @@ def _nifty50() -> List[str]:
 # --- the book ------------------------------------------------------------------------------------------------------------
 
 
-def new_book(sid: str, name: str, day: str) -> dict:
-    return {"sid": sid, "name": name, "version": VERSION, "started_day": day, "cash": CAPITAL, "positions": {}, "closed": [], "equity": [],
-            "last_period": None, "actions": [], "charges": 0.0, "traded": 0.0, "last_day": None}
+def new_book(sid: str, name: str, day: str, rules_version: Optional[int] = None, fill: str = FILL) -> dict:
+    """rules_version: the strategy's version (TradingStrategy.version) the book trades; another version gets a book of its own."""
+    return {"sid": sid, "name": name, "version": VERSION, "rules_version": rules_version, "fill": fill, "started_day": day, "cash": CAPITAL,
+            "positions": {}, "closed": [], "equity": [], "orders": [], "last_period": None, "actions": [], "charges": 0.0, "slippage": 0.0,
+            "traded": 0.0, "last_day": None}
 
 
 def period_key(d: date, rebalance: str) -> str:
@@ -345,17 +392,20 @@ def sell(book: dict, sym: str, price: float, day: str, why: str, qty: Optional[i
     val = px * q
     fee = _fee(segment, "sell", val)
     cost = p["cost"] * q / p["qty"]
+    full = q == p["qty"]
     book["cash"] += val - fee
     book["charges"] += fee
+    book["slippage"] = book.get("slippage", 0.0) + (price - px) * q
     book["traded"] = book.get("traded", 0.0) + val
-    if q == p["qty"]:
+    if full:
         book["positions"].pop(sym)
     else:
         p["qty"] -= q
         p["cost"] -= cost
     net = val - fee - cost
     row = {"symbol": sym, "side": "long", "qty": q, "entry_day": p["day"], "entry": round(p["price"], 4), "exit_day": day, "exit": round(px, 4),
-           "net": round(net, 2), "ret_pct": round(net / (p["price"] * q) * 100, 3), "why": why}
+           "net": round(net, 2), "ret_pct": round(net / (p["price"] * q) * 100, 3), "why": why, "full": full,
+           "rules_version": book.get("rules_version")}
     book["closed"] = (book["closed"] + [row])[-book.get("keep", KEEP_CLOSED):]
     return row
 
@@ -377,6 +427,7 @@ def buy(book: dict, sym: str, price: float, day: str, why: str, rupees: float = 
     fee = _fee(segment, "buy", val)
     book["cash"] -= val + fee
     book["charges"] += fee
+    book["slippage"] = book.get("slippage", 0.0) + (px - price) * q
     book["traded"] = book.get("traded", 0.0) + val
     if have is not None:
         n = have["qty"] + q
@@ -640,63 +691,157 @@ def picks(rot: strategies.Rotation, closes: Dict[str, Tuple[np.ndarray, int]], n
     return best, f"the top {rot.top} by its score ({len(sc)} stocks scored)"
 
 
+def _boundary(rebalance: str, day: date, week_end: bool, month_end: bool) -> bool:
+    """Is this session the last of a rotation's period (its decision is made at this close, filled at the next open)?"""
+    if rebalance == "weekly":
+        return week_end
+    if rebalance == "monthly":
+        return month_end
+    return month_end and day.month in (6, 12)
+
+
+def _fill_orders(book: dict, prep: Dict[str, Prepared], idx: Dict[str, int], ds: str, sells: List[dict], buys: List[dict]) -> List[str]:
+    """The orders placed at the last close, filled at this session's open (sells first, for their cash and slots; then
+    the buys, best first). A buy whose stock has no bar today is not made; a stock that opens at or under the buy's
+    stop is not bought (the signal is undone before the order fills); a sell waits for the stock's next bar."""
+    orders, keep, notes = book.get("orders") or [], [], []
+    for o in sorted(orders, key=lambda o: o["side"] != "sell"):
+        s, i = o["symbol"], idx.get(o["symbol"])
+        if i is None:
+            if o["side"] == "sell" and s in book["positions"]:
+                keep.append(o)
+            else:
+                notes.append(f"{s}: no price today, the buy of {o['placed']} was not made")
+            continue
+        px = float(prep[s].f.open[i])
+        why = f"{o['why']} (the {o['placed']} close's signal, at the next open)"
+        if o["side"] == "sell":
+            r = sell(book, s, px, ds, why)
+            if r:
+                sells.append(r)
+            continue
+        stop = o.get("init_stop")
+        if stop is not None and px <= stop:
+            notes.append(f"{s} opened at {px:.2f}, at or under its stop ({stop:.2f}): not bought")
+            continue
+        r = buy(book, s, px, ds, why, extra={"init_stop": stop} if stop is not None else None)
+        if r:
+            buys.append(r)
+    book["orders"] = keep
+    return notes
+
+
 def step(book: dict, sd: strategies.StrategyDef, prep: Dict[str, Prepared], idx: Dict[str, int], nifty: Optional[Tuple[np.ndarray, int]],
-         day: date, entries_allowed: bool = True, week_end: bool = False) -> dict:
-    """One day for a rule or rotation book, at the day's end: the exits (at the close, or at a stop touched during the
-    day), then the entries (or the rebalance). idx: each stock's bar of this day (a stock without one is left alone).
-    week_end: this is the week's last session (the weekly strategy acts only then). Records the day's value."""
+         day: date, entries_allowed: bool = True, week_end: bool = False, month_end: bool = False, members: Optional[set] = None) -> dict:
+    """One day for a rule or rotation book, at the day's end. idx: each stock's bar of this day (a stock without one is
+    left alone). week_end / month_end: this is the week's / month's last session. members: the stocks it may buy today
+    (the index's members that day; None: any); what it holds it sells on its own rules whether a member or not.
+
+    The book's fill (book["fill"]):
+      next_open (the realistic one, the default): a signal at a close becomes an order filled at the next session's open
+        (plus slippage); the stops (ADX, Ichimoku) are touched during the day, the entry day's too, at the stop or at
+        the open when the day opens past it; the SAR's entries and exits are stop orders resting from the evening
+        before, at the SAR or the open past it; a rotation decides at its period's last close, filled at the next open.
+      close (as the sources publish them): filled at the signal's own close; a rotation at the close of its period's
+        first session."""
     ds = day.isoformat()
     closes = {s: float(prep[s].close[i]) for s, i in idx.items()}
-    sells, buys, note = [], [], ""
+    sells, buys, notes = [], [], []
+    nxt = book.get("fill", "close") == "next_open"
+    if nxt and not entries_allowed and any(o["side"] == "buy" for o in book.get("orders") or []):
+        book["orders"] = [o for o in book["orders"] if o["side"] != "buy"]
+        notes.append("switched off: its buy orders were cancelled")
+    if nxt and book.get("orders"):
+        notes += _fill_orders(book, prep, idx, ds, sells, buys)
+    member = (lambda s: True) if members is None else (lambda s: s in members)
     if sd.rotation is not None:
         key = period_key(day, sd.rotation.rebalance)
-        if book["last_period"] != key and (entries_allowed or book["positions"]):
-            want, note = picks(sd.rotation, {s: (prep[s].close, i) for s, i in idx.items()}, nifty)
+        due = (_boundary(sd.rotation.rebalance, day, week_end, month_end) or bool(book.get("rebalance_due")) or book["last_period"] is None) \
+            if nxt else book["last_period"] != key  # next_open: at the period's last close (a new book: its first evening)
+        if due and (entries_allowed or book["positions"]):
+            want, note = picks(sd.rotation, {s: (prep[s].close, i) for s, i in idx.items() if member(s)}, nifty)
             if not entries_allowed:
                 want, note = [], "switched off: sold at the rebalance"
             if want is not None:
-                for s in list(book["positions"]):
-                    if s not in want and s in closes:
-                        r = sell(book, s, closes[s], ds, "rebalance: out of the top" if want else note)
-                        if r:
-                            sells.append(r)
-                for s in want:
-                    if s in closes and s not in book["positions"]:
-                        r = buy(book, s, closes[s], ds, "rebalance: in the top")
-                        if r:
-                            buys.append(r)
+                book.pop("rebalance_due", None)
+                if nxt:
+                    out = [s for s in book["positions"] if s not in want]
+                    book["orders"] = [{"symbol": s, "side": "sell", "why": "rebalance: out of the top" if want else note, "placed": ds} for s in out] + \
+                        [{"symbol": s, "side": "buy", "why": "rebalance: in the top", "placed": ds} for s in want if s not in book["positions"]]
+                    notes.append(f"{note}; orders for the next open: {len(out)} to sell, {len(want) - (len(book['positions']) - len(out))} to buy")
+                else:
+                    for s in list(book["positions"]):
+                        if s not in want and s in closes:
+                            r = sell(book, s, closes[s], ds, "rebalance: out of the top" if want else note)
+                            if r:
+                                sells.append(r)
+                    for s in want:
+                        if s in closes and s not in book["positions"]:
+                            r = buy(book, s, closes[s], ds, "rebalance: in the top")
+                            if r:
+                                buys.append(r)
+                    notes.append(note)
                 book["last_period"] = key
             else:
-                note = f"rebalance waits: {note}"
-        return _record(book, ds, closes, sells, buys, note)
+                book["rebalance_due"] = True if nxt else None
+                notes.append(f"rebalance waits: {note}")
+        return _record(book, ds, closes, sells, buys, "; ".join(n for n in notes if n))
+    kind = kind_of(sd)
+    at_open = nxt and kind in ("close_rules", "adx_di", "ichimoku", "supertrend_weekly")  # close signals -> the next open
+    orders = book.setdefault("orders", []) if nxt else []
     for s in list(book["positions"]):
         i = idx.get(s)
         pos = book["positions"][s]
-        if i is None or pos["day"] == ds:
+        if i is None or (not nxt and pos["day"] == ds):  # bought at today's close (at the open, it has had the day)
             continue
         out = prep[s].exit_at(i, pos, week_end)
-        if out:
-            r = sell(book, s, out[0], ds, out[1])
-            if r:
-                sells.append(r)
+        if not out:
+            continue
+        if at_open and kind in ("close_rules", "supertrend_weekly"):
+            if not any(o["symbol"] == s and o["side"] == "sell" for o in orders):
+                orders.append({"symbol": s, "side": "sell", "why": out[1], "placed": ds})
+            continue
+        r = sell(book, s, out[0], ds, out[1])
+        if r:
+            sells.append(r)
     if entries_allowed:
-        cands = [s for s, i in idx.items() if s not in book["positions"] and prep[s].entry_at(i, week_end)]
-        cands.sort(key=lambda s: -(float(prep[s].rank[idx[s]]) if np.isfinite(prep[s].rank[idx[s]]) else -1e18))
-        for s in cands:
-            if len(book["positions"]) >= SLOTS:
-                note = f"{len(cands) - len(buys)} signal(s) left: all {SLOTS} positions held"
-                break
-            p, i = prep[s], idx[s]
-            extra = {"init_stop": round(float(p.init_stop[i]), 4)} if p.init_stop is not None and np.isfinite(p.init_stop[i]) else None
-            r = buy(book, s, float(p.entry_px[i]), ds, "entry rule", extra=extra)
-            if r:
-                buys.append(r)
+        pending = {o["symbol"] for o in orders}
+        cands = [s for s, i in idx.items() if s not in book["positions"] and s not in pending and member(s) and prep[s].entry_at(i, week_end)]
+
+        def rank(s: str) -> float:
+            i = idx[s] - (1 if kind == "sar" else 0)  # a stop order fills during the day: ranked on the evening before
+            v = float(prep[s].rank[i]) if i >= 0 else math.nan
+            return v if np.isfinite(v) else -1e18
+
+        cands.sort(key=lambda s: -rank(s))
+        if at_open:
+            free = SLOTS - len(book["positions"]) + sum(o["side"] == "sell" for o in orders) - sum(o["side"] == "buy" for o in orders)
+            for s in cands[:max(free, 0)]:
+                p, i = prep[s], idx[s]
+                o = {"symbol": s, "side": "buy", "why": "entry rule", "placed": ds}
+                if p.init_stop is not None and np.isfinite(p.init_stop[i]):
+                    o["init_stop"] = round(float(p.init_stop[i]), 4)
+                orders.append(o)
+            if len(cands) > max(free, 0):
+                notes.append(f"{len(cands) - max(free, 0)} signal(s) left: all {SLOTS} positions held or ordered")
+        else:
+            for s in cands:
+                if len(book["positions"]) >= SLOTS:
+                    notes.append(f"{len(cands) - len([b for b in buys if b['why'] == 'entry rule'])} signal(s) left: all {SLOTS} positions held")
+                    break
+                p, i = prep[s], idx[s]
+                extra = {"init_stop": round(float(p.init_stop[i]), 4)} if p.init_stop is not None and np.isfinite(p.init_stop[i]) else None
+                r = buy(book, s, float(p.entry_px[i]), ds, "entry rule", extra=extra)
+                if r:
+                    buys.append(r)
     for s, pos in book["positions"].items():  # the stop for the next session (ADX, Ichimoku, SAR)
         i, p = idx.get(s), prep.get(s)
         if i is None or p is None or p.level is None:
             continue
         pos["stop"] = round(p.next_stop(i, pos), 2) if p.kind != "sar" else round(float(p.next_level if i + 1 >= p.f.n else p.level[i + 1]), 2)
-    return _record(book, ds, closes, sells, buys, note)
+    if orders:
+        notes.append(f"orders for the next open: {sum(o['side'] == 'buy' for o in orders)} to buy, {sum(o['side'] == 'sell' for o in orders)} to sell")
+    return _record(book, ds, closes, sells, buys, "; ".join(n for n in notes if n), orders=[dict(o) for o in orders] or None)
 
 
 # --- Bollinger mean reversion, 5-minute bars ----------------------------------------------------------------------------------
@@ -821,6 +966,7 @@ def step_intraday(book: dict, trades: List[dict], missed: int, day: date, note: 
         net = ((x - e) if long_ else (e - x)) * q - fee
         book["cash"] += net
         book["charges"] += fee
+        book["slippage"] = book.get("slippage", 0.0) + (abs(e - tr["entry"]) + abs(x - tr["exit"])) * q
         book["traded"] = book.get("traded", 0.0) + buy_v + sell_v
         rows.append({"symbol": tr["symbol"], "side": tr["side"], "qty": q, "entry_day": ds, "entry": round(e, 4), "exit_day": ds, "exit": round(x, 4),
                      "entry_time": tr["entry_time"], "exit_time": tr["exit_time"], "net": round(net, 2), "ret_pct": round(net / (e * q) * 100, 3),
@@ -1165,13 +1311,32 @@ def step_index(book: dict, sd: strategies.StrategyDef, hist: Dict[str, Hist], da
 # --- the record ------------------------------------------------------------------------------------------------------------
 
 
+def round_trips(closed: List[dict]) -> List[dict]:
+    """The closed rows put together by position: a portfolio's trims ("back to its weight") and its last sale are one
+    trade, from its first buy to its full exit. Each finished position: its net, what its shares cost, its return.
+    (A trim is a part sold, not a trade: counted as one, a portfolio that trims its winners shows a win rate near 100%.)"""
+    open_: Dict[Tuple[str, Any, str], dict] = {}
+    done: List[dict] = []
+    for c in closed:
+        k = (c["symbol"], c.get("entry_day"), c.get("side", "long"))
+        g = open_.setdefault(k, {"symbol": c["symbol"], "side": k[2], "entry_day": k[1], "net": 0.0, "cost": 0.0, "parts": 0})
+        g["net"] += float(c["net"])
+        g["cost"] += float(c["entry"]) * float(c["qty"])
+        g["parts"] += 1
+        if c.get("full", True):
+            g.update(exit_day=c.get("exit_day"), ret_pct=g["net"] / g["cost"] * 100 if g["cost"] else 0.0)
+            done.append(open_.pop(k))
+    return done
+
+
 def summary(book: dict, closes: Optional[Dict[str, float]] = None, nifty_change: Optional[float] = None) -> dict:
-    """A book's record: value, return, closed trades' win rate and payoff, open positions."""
+    """A book's record: value, return, its finished trades' win rate and payoff (by position, round_trips), open positions."""
     eq = book["equity"]
     last = eq[-1][1] if eq else CAPITAL
     curve = np.array([CAPITAL] + [e[1] for e in eq], float)
     dd = float((curve / np.maximum.accumulate(curve) - 1).min() * 100) if len(curve) else 0.0
-    rets = np.array([c["ret_pct"] for c in book["closed"]], float)
+    trips = round_trips(book["closed"])
+    rets = np.array([t["ret_pct"] for t in trips], float)
     w, l_ = rets[rets > 0], rets[rets <= 0]
     opens = []
     for s, p in book["positions"].items():
@@ -1182,10 +1347,13 @@ def summary(book: dict, closes: Optional[Dict[str, float]] = None, nifty_change:
     opens.sort(key=lambda x: -(x["weight_pct"] or 0))
     return {"sid": book["sid"], "name": book["name"], "started_day": book["started_day"], "days": len(eq), "value": round(last, 2),
             "return_pct": round((last / CAPITAL - 1) * 100, 3), "max_drawdown_pct": round(dd, 2), "cash": round(book["cash"], 2),
-            "open": len(book["positions"]), "positions": opens, "closed": len(rets), "win_rate": round(len(w) / len(rets) * 100, 1) if len(rets) else None,
+            "open": len(book["positions"]), "positions": opens, "closed": len(rets), "sells": len(book["closed"]),
+            "win_rate": round(len(w) / len(rets) * 100, 1) if len(rets) else None,
             "avg_win_pct": round(float(w.mean()), 2) if len(w) else None, "avg_loss_pct": round(float(l_.mean()), 2) if len(l_) else None,
             "payoff": round(float(w.mean() / -l_.mean()), 2) if len(w) and len(l_) and l_.mean() < 0 else None,
-            "charges": round(book["charges"], 2), "last_day": book["last_day"], "last_actions": book["actions"] or None,
+            "charges": round(book["charges"], 2), "slippage": round(book.get("slippage", 0.0), 2), "fill": book.get("fill", "close"),
+            "rules_version": book.get("rules_version"), "orders": book.get("orders") or [],
+            "last_day": book["last_day"], "last_actions": book["actions"] or None,
             "nifty_change_pct": None if nifty_change is None else round(nifty_change, 3), "review": book.get("review"),
             "review_why": book.get("review_why"), "recent": book["closed"][-20:][::-1]}
 
@@ -1203,9 +1371,10 @@ def performance(book: dict) -> dict:
     r = np.diff(vals) / vals[:-1]
     sd, down = float(np.std(r, ddof=1)) if len(r) > 1 else 0.0, r[r < 0]
     dsd = float(np.sqrt(np.mean(down ** 2))) if len(down) else 0.0
-    nets = np.array([c["net"] for c in book["closed"]], float)
+    trips = round_trips(book["closed"])
+    nets = np.array([t["net"] for t in trips], float)
     gains, losses = float(nets[nets > 0].sum()), float(-nets[nets < 0].sum())
-    hold = [(date.fromisoformat(c["exit_day"]) - date.fromisoformat(c["entry_day"])).days for c in book["closed"] if c.get("entry_day") and c.get("exit_day")]
+    hold = [(date.fromisoformat(t["exit_day"]) - date.fromisoformat(t["entry_day"])).days for t in trips if t.get("entry_day") and t.get("exit_day")]
     out = {
         "cagr_pct": round(((vals[-1] / CAPITAL) ** (1 / years) - 1) * 100, 2) if vals[-1] > 0 else -100.0,
         "sharpe": round(float(r.mean() / sd * math.sqrt(252)), 2) if sd > 0 else None,
@@ -1214,7 +1383,8 @@ def performance(book: dict) -> dict:
         "avg_hold_days": round(float(np.mean(hold)), 1) if hold else None,
         "turnover_x_year": round(book.get("traded", 0.0) / float(np.mean(vals)) / years, 2),
         "invested_pct": round(float(np.mean(inv / vals[1:])) * 100, 1),
-        "charges": round(book["charges"], 2), "years": round(years, 2),
+        "charges": round(book["charges"], 2), "slippage": round(book.get("slippage", 0.0), 2), "years": round(years, 2),
+        "realized": round(float(sum(c["net"] for c in book["closed"])), 2),
     }
     return out
 
@@ -1236,6 +1406,18 @@ class Data:
     frames5: Dict[str, Frame] = field(default_factory=dict)
     us: Dict[str, Frame] = field(default_factory=dict)
     review: Dict[str, Frame] = field(default_factory=dict)  # the index reviews' prices (price returns), when not `frames`
+    # The index's members over time (point in time, no survivorship): (from this date ordinal, its members), oldest
+    # first. Empty: every stock with prices may be bought (today's list stands for the past: survivorship bias).
+    members: List[Tuple[int, frozenset]] = field(default_factory=list)
+    # The exchange's sessions (date ordinals, sorted), when the Nifty's bars miss some (Yahoo's ^NSEI lacks a few days);
+    # None: the Nifty's own bars are the calendar.
+    calendar: Optional[np.ndarray] = None
+
+    def members_on(self, o: int) -> Optional[set]:
+        if not self.members:
+            return None
+        k = bisect.bisect_right([m[0] for m in self.members], o) - 1
+        return set(self.members[max(k, 0)][1])
 
 
 def _flags(cal: np.ndarray) -> Tuple[set, set]:
@@ -1251,28 +1433,40 @@ def _flags(cal: np.ndarray) -> Tuple[set, set]:
     return wk, mo
 
 
-def backtest(sd: strategies.StrategyDef, data: Data, start: date, end: date, sid: str = "test", started: Optional[date] = None) -> dict:
+def backtest(sd: strategies.StrategyDef, data: Data, start: date, end: date, sid: str = "test", fill: str = FILL,
+             book_out: Optional[list] = None) -> dict:
     """The book's steps over every session from `start` to `end` (the Nifty 50's sessions). The positions still open at
-    the end are valued at the last close."""
+    the end are valued at the last close. fill: next_open (realistic) or close (as published), see step(). A stock
+    whose prices end while held (delisted, merged, renamed) is sold at its last close the session after. book_out: a
+    list the finished book is appended to (the accounting checks read it)."""
     kind = kind_of(sd)
-    cal = _ords(data.nifty)
+    nords = _ords(data.nifty)
+    cal = np.asarray(data.calendar, dtype=np.int64) if data.calendar is not None else nords
     sessions = [int(o) for o in cal if start.toordinal() <= o <= end.toordinal()]
-    book = new_book(sid, sd.name, date.fromordinal(sessions[0]).isoformat() if sessions else start.isoformat())
+    book = new_book(sid, sd.name, date.fromordinal(sessions[0]).isoformat() if sessions else start.isoformat(), fill=fill)
     book["keep"] = 10 ** 9  # every trade counts in a backtest's figures (a live book keeps the last KEEP_CLOSED)
     wk, mo = _flags(cal)
     if kind in DAILY_KINDS:
         prep = {s: Prepared(sd, f) for s, f in data.frames.items()}
         days = {s: {int(o): k for k, o in enumerate(_ords(f))} for s, f in data.frames.items()}
-        nd = {int(o): k for k, o in enumerate(cal)}
+        last = {s: max(m) for s, m in days.items() if m}
         for o in sessions:
+            ds = date.fromordinal(o).isoformat()
+            for s in [s for s in book["positions"] if last.get(s, o) < o]:
+                p = book["positions"][s]
+                sell(book, s, float(p.get("last", p["price"])), ds, f"its prices end on {date.fromordinal(last[s]).isoformat()} "
+                                                                    "(delisted, merged or renamed): sold at its last close")
+            book["orders"] = [x for x in book.get("orders") or [] if last.get(x["symbol"], o) >= o]
             idx = {s: m[o] for s, m in days.items() if o in m and m[o] >= MIN_BARS - 1}
-            step(book, sd, prep, idx, (data.nifty.close, nd[o]), date.fromordinal(o), week_end=o in wk)
+            step(book, sd, prep, idx, (data.nifty.close, _last_at(nords, o)), date.fromordinal(o), week_end=o in wk, month_end=o in mo,
+                 members=data.members_on(o))
     elif kind == "bollinger_5m":
         preps = {s: Intraday(f) for s, f in data.frames5.items()}
         have = {int(d) + EPOCH_ORD for p in preps.values() for d in np.unique(p.f.day)}
         for o in sessions:
             if o in have:
-                trades, missed = intraday_day(preps, date.fromordinal(o), intraday_slots(book))
+                m = data.members_on(o)
+                trades, missed = intraday_day({s: p for s, p in preps.items() if m is None or s in m}, date.fromordinal(o), intraday_slots(book))
                 step_intraday(book, trades, missed, date.fromordinal(o))
     elif kind == "gem":
         for o in sessions:
@@ -1286,11 +1480,14 @@ def backtest(sd: strategies.StrategyDef, data: Data, start: date, end: date, sid
     out.pop("recent", None)
     out.update(performance(book))
     if sessions:
-        a, b = _last_at(cal, sessions[0]), _last_at(cal, sessions[-1])
-        out["nifty_change_pct"] = round(float(data.nifty.close[b] / data.nifty.close[a] - 1) * 100, 3)
+        a, b = _last_at(nords, sessions[0]), _last_at(nords, sessions[-1])
+        out["nifty_change_pct"] = round(float(data.nifty.close[b] / data.nifty.close[a] - 1) * 100, 3) if a >= 0 and b >= 0 else None
         out["from"], out["to"] = date.fromordinal(sessions[0]).isoformat(), date.fromordinal(sessions[-1]).isoformat()
     out["trades_bought"] = len(book["closed"]) + len(book["positions"])
     out["positions"] = out["positions"][:30]
+    out["fill"] = fill if kind in DAILY_KINDS else {"bollinger_5m": "next_bar_open", "gem": "next_us_close"}.get(kind, "effective_day_close")
+    if book_out is not None:
+        book_out.append(book)
     return out
 
 
@@ -1416,9 +1613,11 @@ class Trial:
                 return {"ran": False, "why": "the trial runs after 15:45 IST on a trading day, on the day's finished bars", "day": ds}
             rows = await self._rows()
             books: Dict[str, dict] = await self.cache.get(BOOKS_KEY) or {}
-            for sid in list(books):  # a book kept under other rules starts again
-                if books[sid].get("version") != VERSION:
-                    books.pop(sid)
+            for sid in list(books):  # a book of other rules is archived (kept with its trades); the new rules get a book of their own
+                why = stale(books[sid], rows.get(sid))
+                if why:
+                    await archive(self.cache, books.pop(sid), why)
+                    await self.cache.put(BOOKS_KEY, books)
             active = {sid: r for sid, r in rows.items() if store.is_on(r) or (books.get(sid) or {}).get("positions")}
             if not active:
                 out = {"ran": False, "why": "no trial strategy is switched on", "day": ds, "at": now}
@@ -1445,13 +1644,16 @@ class Trial:
                 on = store.is_on(r)
                 book = books.get(sid)
                 if book is None or (on and book.get("stopped") and not book.get("positions")):
-                    book = books[sid] = new_book(sid, r.name, ds)
+                    if book is not None and book.get("closed"):
+                        await archive(self.cache, book, "switched off with nothing held, then on again: a new book")
+                    book = books[sid] = new_book(sid, r.name, ds, rules_version=getattr(r, "version", None))
                 book["on"], book["stopped"] = on, not on
                 kind = kind_of(sd)
                 try:
                     if kind in DAILY_KINDS:
                         prep = {s: Prepared(sd, f) for s, f in frames.items()}
-                        acted[sid] = step(book, sd, prep, idx, (nifty.close, nifty.n - 1), day, entries_allowed=on, week_end=week_end)
+                        acted[sid] = step(book, sd, prep, idx, (nifty.close, nifty.n - 1), day, entries_allowed=on, week_end=week_end,
+                                          month_end=month_end)
                     elif kind == "bollinger_5m":
                         if five is None:
                             five, p5 = await self._five(day)
@@ -1600,8 +1802,8 @@ async def overview(cache, trial: Optional[Trial] = None) -> dict:
     for sid in IDS:
         r = rows.get(sid)
         b = books.get(sid)
-        if b is not None and b.get("version") != VERSION:
-            b = None
+        if b is not None and stale(b, r):
+            b = None  # archived at the next run
         nifty = (b["nifty_last"] / b["nifty_start"] - 1) * 100 if b and b.get("nifty_start") else None
         sd = None
         try:
@@ -1614,7 +1816,7 @@ async def overview(cache, trial: Optional[Trial] = None) -> dict:
                       "verified": spec.get("verified"), "pending": spec.get("pending") or [], "source": spec.get("source"),
                       "description": (r.definition if r else DEFINITIONS[sid]).get("description", ""), "rules": sd.rules_text() if sd else None,
                       "book": summary(b, _last_closes(b), nifty) if b else None, "reference": ref.get(sid)})
-    started = [b["started_day"] for b in books.values() if b.get("started_day") and b.get("version") == VERSION]
+    started = [b["started_day"] for k, b in books.items() if b.get("started_day") and not stale(b, rows.get(k))]
     since = min(started) if started else None
     compare = []
     if since:
@@ -1631,7 +1833,8 @@ async def overview(cache, trial: Optional[Trial] = None) -> dict:
     return {"strategies": items, "since": since, "runs": runs[-10:][::-1], "last": (trial.last if trial else None) or (runs[-1] if runs else None),
             "rules": {"capital": CAPITAL, "slots": SLOTS, "slot_rupees": SLOT_RUPEES, "slippage_bps": SLIPPAGE_BPS,
                       "universe": "the Nifty 50 stocks (the index strategies: the Nifty 100 / 200; GEM: US funds)",
-                      "runs_after": "15:45 IST on trading days", "orders": "paper only: no order is ever sent"},
+                      "runs_after": "15:45 IST on trading days", "orders": "paper only: no order is ever sent",
+                      "fill": FILL, "fill_text": FILL_TEXT, "engine": VERSION},
             "categories": strategies.TRIAL_CATEGORIES, "compare": compare, "reference_note": reference_note()}
 
 
@@ -1640,11 +1843,44 @@ def _last_closes(book: dict) -> Dict[str, float]:
     return dict(book.get("closes") or {})
 
 
-async def reset(cache, sid: str) -> None:
-    """Starts a strategy's book again from Rs 10 lakh at the next run (its trades so far are dropped)."""
+def stale(book: dict, row: Any) -> Optional[str]:
+    """Why a book is no longer its strategy's (it is then archived): another engine, or other rules (the strategy's
+    version). None: it is."""
+    if book.get("version") != VERSION:
+        return f"the trial's engine changed: {ENGINE_NOTE}"
+    rv = getattr(row, "version", None) if row is not None else None
+    if rv is not None and book.get("rules_version") is not None and book["rules_version"] != rv:
+        return f"the strategy's rules changed (version {book['rules_version']} -> {rv})"
+    return None
+
+
+async def archive(cache, book: dict, why: str) -> str:
+    """Keeps a book as it was (its trades, positions, cash and value each day) under its own key; never deleted."""
+    now = time.time()
+    key = f"{ARCHIVE_KEY}{book['sid']}:{int(now * 1000)}"
+    await cache.put(key, {**book, "archived_at": now, "archived_day": datetime.fromtimestamp(now, IST).date().isoformat(), "archived_why": why})
+    return key
+
+
+async def archived(cache, sid: str) -> List[dict]:
+    """A strategy's archived books, newest first: each one's record (summary) and why it was archived."""
+    rows = await cache.prefix(f"{ARCHIVE_KEY}{sid}:")
+    out = []
+    for key, b in sorted(rows.items(), key=lambda kv: -(kv[1].get("archived_at") or 0)):
+        sm = summary(b, _last_closes(b))
+        sm.pop("recent", None)
+        out.append({"key": key, "archived_at": b.get("archived_at"), "archived_day": b.get("archived_day"), "why": b.get("archived_why"),
+                    "engine": b.get("version"), "rules_version": b.get("rules_version"), "fill": b.get("fill", "close"), **sm})
+    return out
+
+
+async def reset(cache, sid: str) -> Optional[str]:
+    """Starts a strategy's book again from Rs 10 lakh at the next run; the book so far is archived (kept), not dropped."""
     books: Dict[str, dict] = await cache.get(BOOKS_KEY) or {}
-    books.pop(sid, None)
+    b = books.pop(sid, None)
+    key = await archive(cache, b, "reset by the owner") if b is not None else None
     await cache.put(BOOKS_KEY, books)
+    return key
 
 
 def to_builtins() -> Dict[str, dict]:

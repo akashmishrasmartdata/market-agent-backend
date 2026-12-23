@@ -925,10 +925,12 @@ class StrategyDef(BaseModel):
         }
 
     def _book_text(self) -> Dict[str, Optional[str]]:
-        """An own_book strategy's rules as the trial trades them: no stop, no target, at the close."""
+        """An own_book strategy's rules as the trial trades them: no stop, no target, the signal at the close, filled at the
+        next session's open (trial.FILL; as published: at that close)."""
         out: Dict[str, Optional[str]] = {
             "stop": "none: out on its exit rule only (as published)", "target": "none: out on its exit rule only (as published)", "trailing": "none",
-            "entry": "at the day's close (the trial checks after 15:45 IST on the day's finished bars; NSE's post-close session trades at the closing price)",
+            "entry": ("the signal at the day's close (checked after 15:45 IST on the day's finished bars); filled at the next session's "
+                      "open, plus slippage (as published: at that close)"),
             "hold": "until its exit rule says sell (no time limit), never sold short",
             "book": "its own paper book in the strategy trial: Rs 10 lakh, at most 10 positions of Rs 1 lakh, the Nifty 50 stocks, delivery charges",
         }
@@ -939,9 +941,11 @@ class StrategyDef(BaseModel):
             return out
         r = self.rotation
         if r is not None:
-            when = {"weekly": "each week", "monthly": "each month", "half_yearly": "every six months (January and July)"}[r.rebalance]
+            when = {"weekly": "each week, at its last close", "monthly": "each month, at its last close",
+                    "half_yearly": "every six months, at the last close of June and December"}[r.rebalance]
             score = ROTATION_TEXT[r.score]
-            out["buy_when"] = f"{when}, on its first trading day: the {r.top} Nifty 50 stocks {score}, Rs 1 lakh each" + (
+            out["buy_when"] = f"{when}: the {r.top} Nifty 50 stocks {score} (the index's members that day), Rs 1 lakh each, bought at the next " \
+                              f"session's open" + (
                 "; only while the Nifty 50 closes above its 200-day average (otherwise nothing is held)" if r.gate == "nifty_above_sma200" else "")
             out["exit_long_when"] = f"at a rebalance, when it is no longer among the {r.top}" + (" (or the Nifty 50 fell under its 200-day average)" if r.gate else "")
         return out

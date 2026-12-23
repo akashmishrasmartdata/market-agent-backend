@@ -585,8 +585,9 @@ def _out(r, live: Optional[dict], approved: dict) -> dict:
     out = store.strategy_out(r, live)
     out["governance"] = discovery.permission(r, approved, bool(config.REQUIRE_VALIDATED_STRATEGY))
     if out.get("own_book"):  # the strategy trial (trial.py): its own paper book, not the auto trader's paper or shadow
-        out["governance"] = {"status": "trial", "mode": "trial", "why": "Trades only in its own paper book in the strategy trial (Rs 10 lakh, the "
-                             "Nifty 50, at the close after 15:45 IST, out on its exit rule): never in the auto trader, never a real order."}
+        out["governance"] = {"status": "trial", "mode": "trial", "why": "Trades only in its own paper book in the strategy trial (Rs 10 lakh, checked "
+                             "after 15:45 IST, a signal at a close filled at the next open, out on its own rules): never in the auto "
+                             "trader, never a real order."}
     return out
 
 

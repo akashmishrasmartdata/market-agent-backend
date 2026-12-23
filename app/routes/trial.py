@@ -38,11 +38,14 @@ async def trial_book(sid: str) -> dict:
     """One book in full: its positions, every closed trade and its value each day."""
     if sid not in T.IDS:
         raise HTTPException(404, "That is not one of the strategy trial's strategies.")
-    books = await store.Cache().get(T.BOOKS_KEY) or {}
+    cache = store.Cache()
+    books = await cache.get(T.BOOKS_KEY) or {}
     b = books.get(sid)
+    old = await T.archived(cache, sid)
     if b is None:
-        return {"id": sid, "book": None, "closed": [], "equity": [], "reference": T.reference().get(sid)}
-    return {"id": sid, "book": T.summary(b, T._last_closes(b)), "closed": b["closed"][::-1], "equity": b["equity"], "reference": T.reference().get(sid)}
+        return {"id": sid, "book": None, "closed": [], "equity": [], "reference": T.reference().get(sid), "archived": old}
+    return {"id": sid, "book": T.summary(b, T._last_closes(b)), "closed": b["closed"][::-1], "equity": b["equity"], "reference": T.reference().get(sid),
+            "archived": old}
 
 
 class RunIn(BaseModel):
@@ -60,10 +63,11 @@ async def trial_run(body: RunIn, request: Request) -> dict:
 
 @router.post("/{sid}/reset")
 async def trial_reset(sid: str, body: RunIn) -> dict:
-    """Starts this strategy's book again from Rs 10 lakh at the next run (its trial trades so far are dropped)."""
+    """Starts this strategy's book again from Rs 10 lakh at the next run; the book so far is archived (kept with its
+    trades, shown under the book), never dropped. Only on the owner's confirmed request: nothing resets a book by itself."""
     if sid not in T.IDS:
         raise HTTPException(404, "That is not one of the strategy trial's strategies.")
     if not body.confirm:
-        raise HTTPException(409, "Confirm to drop this book's trades and start it again from Rs 10 lakh.")
-    await T.reset(store.Cache(), sid)
-    return {"reset": sid}
+        raise HTTPException(409, "Confirm to archive this book (its trades are kept) and start a new one from Rs 10 lakh.")
+    key = await T.reset(store.Cache(), sid)
+    return {"reset": sid, "archived": key}

@@ -96,12 +96,22 @@ async def ensure_builtins() -> None:
         trial_ids = set(strategies.TRIAL_IDS)
         for row in (await s.execute(select(db.TradingStrategy).where(db.TradingStrategy.source == "builtin"))).scalars().all():
             if row.id in trial_ids and row.id in have:
-                # The strategy trial's rules live in the code (trial.py, improved to the published rules on 23 Dec
-                # 2026): a stored one that differs takes the code's as its next version (its switch stays as it is).
+                # The strategy trial's rules live in the code (trial.py): a stored one that differs takes the code's as
+                # its next version; the earlier versions stay (restorable), and the switch goes OFF, so that no new,
+                # unvalidated version ever trades on an old switch (the owner switches it on again). A strategy the owner
+                # set back to an earlier version keeps it: the code's rules do not overwrite a restore.
                 code = strategies.builtin(row.id).model_dump(mode="json")
                 if row.definition != code:
+                    last = (await s.execute(select(db.TradingStrategyVersion.why).where(db.TradingStrategyVersion.strategy_id == row.id)
+                                            .order_by(db.TradingStrategyVersion.version.desc()).limit(1))).scalar()
+                    if (last or "").startswith("restored version"):
+                        continue
+                    was_on = bool(row.trading)
                     row.definition, row.name = code, code["name"]
-                    await add_version(s, row, "the strategy trial's rules, brought to the published rules (23 Dec 2026)")
+                    v = await add_version(s, row, TRIAL_UPGRADE_WHY)
+                    row.trading = False
+                    if was_on:
+                        row.status_note = f"new rules (version {v}): switched off until you switch it on again"
                 continue
             if row.id in strategies.BUILTINS and row.id in have:
                 text = stale_description(row.id, row.definition)
@@ -112,6 +122,7 @@ async def ensure_builtins() -> None:
         await s.commit()
 
 
+TRIAL_UPGRADE_WHY = "the strategy trial's rules, corrected (23 Dec 2026: next-session fills, history kept, sources checked)"
 RETIRED = "retired"
 RETIRED_NOTE = ("retired on 23 Dec 2026: the Strategies page keeps ATPS (stocks, NIFTY / BANKNIFTY), NIFTY Options 5-Layer and the "
                 "strategy trial's eleven")

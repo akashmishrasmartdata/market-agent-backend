@@ -718,61 +718,101 @@ owner's own strategies were retired once; `TradingCache` key `strategies:retired
 were, so they can be set back.
 
 - **The eleven** (`app/trading/trial.py`, built-ins `web-*`). They are the ten with the best last year of 53 tested on
-  the Nifty 50 (15 Dec 2025 – 22 Dec 2026), plus the Bollinger lower band. On 23 Dec 2026 each was brought to its
-  published rules, checked against its source. `trial.kind` names the code that trades it, and `trial.category` groups
-  them on the page (swing, positional, portfolio allocation, intraday, experimental).
-  - **Parabolic SAR** (`sar`): Wilder's stop and reverse, long side, as stop orders. It buys when the high touches the
-    falling SAR and sells when the low touches the rising SAR, at the SAR (or at the open past it).
-  - **ADX + DI** (`adx_di`, StockCharts): it buys at the close when +DI crosses above −DI with ADX(14) over 25. The
-    stop is the signal day's low, trailed by the SAR. +DI crossing back does not sell.
-  - **Ichimoku** (`ichimoku`, StockCharts): the bias is a close above the cloud's lower line. The pullback is a close
-    under the base line, and the buy is the next close above the conversion line. The stop is the pullback's low,
-    trailed by the SAR.
-  - **Supertrend 10, 3** (`supertrend_weekly`): on weekly bars, traded at the week's last close.
-  - **EMA 20/50** and **Williams %R(2)** (`close_rules`): their own entry and exit rules, at the close.
-  - **Below the 20-day average** (`rotation`, experimental): the 10 furthest below it, each week.
+  the Nifty 50 (15 Dec 2025 – 22 Dec 2026), plus the Bollinger lower band. Each trades its published rules, checked
+  against its source. `trial.kind` names the code that trades it, and `trial.category` groups them on the page (swing,
+  positional, portfolio allocation, intraday, experimental).
+  - **Parabolic SAR** (`sar`): Wilder's stop and reverse as stop orders, the long side only (a deviation: Wilder reverses
+    to a short). It buys when the high touches the falling SAR and sells when the low touches the rising SAR, at the
+    SAR or at the open past it.
+  - **ADX + DI** (`adx_di`, StockCharts): +DI crosses above −DI with ADX(14) over 25. The stop is the signal day's
+    low, trailed by the SAR, and +DI crossing back does not sell. Wilder's extreme-point rule is not used.
+  - **Ichimoku** (`ichimoku`, StockCharts' "Ichimoku Cloud Trading Strategies", 18 Mar 2024): the bias is a close above
+    the cloud's lower line. The pullback is a close under the base line; the signal is the next close above the
+    conversion line. The stop is the pullback's low, trailed by the SAR.
+  - **Supertrend 10, 3** (`supertrend_weekly`): on weekly bars, long or flat.
+  - **EMA 20/50** and **Williams %R(2)** (`close_rules`): their own entry and exit rules. Williams %R(2) is verified
+    from Quantified Strategies' Substack copy (21 Aug 2024).
+  - **Below the 20-day average** (`rotation`, Experimental: no published rules): the 10 furthest below it, each week.
   - **Bollinger mean reversion** (`bollinger_5m`, CrossTrade and its Pine Script). It runs on 5-minute bars of the
-    Nifty 50, long and short, and is skipped when ADX(14) is over 25 or the last 20 bars trend. A rejection bar at the
-    band enters at the next bar's open. The stop is 1 ATR beyond the bar, and the target is the middle band. Each trade
-    lasts at most 15 bars and is flat by 15:25. Each evening the day's bars are replayed, with intraday charges.
-  - **GEM** (`gem`, Antonacci). On the month's last US close: if IVV beat BIL (T-bills) over 12 months, the
-    stronger of IVV and VEU; otherwise BND. It is filled at the next US close, in rupees (Yahoo).
+    Nifty 50, long and short, and is skipped when ADX(14) is over 25 or the last 20 bars trend.
+    - A rejection bar at the band enters at the next bar's open.
+    - The stop is 1 ATR beyond the bar and the target is the middle band; when one bar touches both, the stop counts.
+    - A trade lasts at most 15 bars and is flat by 15:25. Each evening the day's bars are replayed, with intraday
+      charges.
+  - **GEM** (`gem`, Antonacci). On the month's last US close: if IVV beat BIL (T-bills) over 12 months, it holds the
+    stronger of IVV and VEU; otherwise it holds BND. It is filled at the next US close, in rupees (Yahoo).
   - **Nifty100 Low Volatility 30** and **Nifty200 Momentum 30** (`low_vol_30`, `momentum_30`): NSE's methodology
     (November 2026, sections 17 and 18).
     - Selection: Low Volatility 30 takes the 30 lowest-volatility stocks and keeps a held one while it ranks in the top
-      60. Momentum 30 takes the top 30 by normalised score: the top 15 always come in, and a held stock goes past 45.
-    - Weights: Low Volatility 30 weights by 1 / volatility, and stocks that trade less than the Nifty 50's least traded
-      are capped at 3%. Momentum 30 weights by its score, capped at 5%.
-    - Reviews: Low Volatility 30 is reviewed quarterly and Momentum 30 half-yearly, on the last trading day of the
-      month.
-    - A new book starts from the index's own members (`app/trading/trial_lists.py`, the September / June 2026
-      reviews).
-    - The F&O rule is checked live from Upstox's instrument file (`fo_stocks`), and the note says when it could not be.
-  - Rules that could not be checked are listed in `trial.pending` as SOURCE VERIFICATION PENDING (ADX's
-    extreme-point rule, GEM's test order, Supertrend's fill timing, the Williams %R(2) rules) or DATA PENDING
-    (free-float weights, past F&O lists, survivorship). None was made up.
+      60. Momentum 30 takes the top 30 by normalised score: the top 15 always come in, and a held stock goes when it
+      ranks past 45.
+    - Weights: Low Volatility 30 weights by 1 / volatility, capping at 3% the stocks that trade less than the Nifty
+      50's least traded. Momentum 30 weights by its score, capped at 5%.
+    - Reviews: quarterly for Low Volatility 30 and half-yearly for Momentum 30, rebalanced at the close of the
+      effective day.
+    - A new book starts from the index's own members (`app/trading/trial_lists.py`). The live F&O rule comes from
+      Upstox's instrument file (`fo_stocks`).
+  - `trial.verified` is `verified` only when every material rule was read in its source. Otherwise it is `partly`
+    (SAR, ADX, GEM, Supertrend, Momentum 30, Bollinger) or `pending` (Below SMA20), and `trial.pending` lists each
+    unconfirmed rule as SOURCE VERIFICATION PENDING or DATA PENDING. Nothing was made up. The source check of 23 Dec
+    2026: the books by Wilder and Antonacci, optimalmomentum.com and quantifiedstrategies.com could not be read, so
+    those rules come from secondary sources, which are named.
+- **Fills** (`trial.FILL`, per book `book["fill"]`).
+  - **Realistic (`next_open`, the default):** a signal at a day's close becomes an order filled at the next session's
+    open, plus 3 bp slippage and full charges.
+  - Sells fill first, then buys, best first. A buy is not made when its stock opens at or under its stop, or has no
+    bar that day.
+  - Stops (ADX, Ichimoku) are checked during the day, the entry day included: the fill is at the stop, or at the open
+    past it on a gap. The SAR rests as a stop order from the evening before.
+  - A rotation decides at its period's last close and fills at the next open.
+  - The index portfolios rebalance at their effective day's close, as the index does. GEM fills at the next US close;
+    Bollinger at the next 5-minute bar's open.
+  - **Published (`close`):** the same rules filled at the signal's own close. It is kept for the backtests, beside the
+    realistic fill.
 - **Each one's own paper book** (`own_book`). A book has ₹10 lakh with delivery charges (intraday ones for Bollinger)
   and 3 bp slippage a side. The rule strategies hold at most 10 positions of ₹1 lakh; the portfolios hold their
   weights.
   - It steps once a day after 15:45 IST on the day's finished bars (`STRATEGY_TRIAL`, with the scheduler; or
     `POST /v1/trading/trial/run`).
-  - A book starts on the first evening after its switch goes on. Switched off, it opens nothing new. What it holds
-    still leaves on its rules, or at the next rebalance or review.
-  - A book kept under earlier rules (`trial.VERSION`) starts again. At start, `store.ensure_builtins` gives a stored
-    trial strategy the code's rules as its next version, and its switch stays as it was.
+  - A book starts on the first evening after its switch goes on. Switched off, it opens nothing new and its buy orders
+    are cancelled. What it holds still leaves on its rules, or at the next rebalance or review.
+  - **History is never lost.** A book carries the engine version (`trial.VERSION`) and the strategy's rules version
+    (`rules_version`, and on each closed trade). When either changes, the book is archived under
+    `trial:archive:<id>:<ms>` with its trades, positions, cash and daily values, and the new rules get a book of their
+    own. Reset archives too, and `GET /v1/trading/trial/{id}` lists the archived books.
+  - **No automatic activation.** At start, `store.ensure_builtins` records changed code rules as the strategy's next
+    version and switches it OFF, with a note, so a new version never trades on an old switch. Earlier versions stay
+    restorable (`POST /v1/trading/strategies/{id}/versions/{v}/restore`), and a restored version is not overwritten at
+    the next start.
+  - Win rate and profit factor count a position, from its first buy to its full exit, as one trade
+    (`trial.round_trips`). A portfolio's trims back to weight are parts of a trade.
   - The auto trader and the swing desk never trade these, and no order is ever sent.
-- **Pages and routes.** The Strategy trial page shows a leaderboard with categories, verification, last year and 10-year
-  CAGR. For each strategy it shows its rules, pending items, backtests by period, positions (weights, stops) and
-  closed trades. It also shows ATPS and 5-Layer's paper record over the same days, and the daily runs.
+- **Pages and routes.** The Strategy trial page shows a leaderboard with categories, verification, data quality, last
+  year and 10 years against the benchmark. For each strategy it shows its rules, pending items, backtests by period
+  (realistic and published fill, gross and net, the benchmark), years, the earlier figures, positions, orders, closed
+  trades and archived books.
   - Routes: `GET /v1/trading/trial`, `GET /v1/trading/trial/{id}`, `POST /v1/trading/trial/run` and
-    `POST /v1/trading/trial/{id}/reset`. Each strategy's own switch is on the Strategies page.
-- **Reference figures** (`app/trading/trial_reference.json`). Each strategy was backtested with the same code over 10
-  years (Dec 2016 – Dec 2026), 2017–20, 2021–25 and the last year.
-  - Bollinger has the last year only: 5-minute bars of that year.
-  - Data: Yahoo daily total returns to 22 Dec 2026, against the Nifty 50 price index.
-  - Today's index lists flatter the older years (survivorship bias), most of all Momentum 30. NSE's own factsheet
-    figures are kept beside the two index strategies.
-  - The figures say what the rules did, not what they will do.
+    `POST /v1/trading/trial/{id}/reset` (confirm; archives the book).
+- **Reference figures** (`app/trading/trial_reference.json`, corrected 23 Dec 2026).
+  - **Data:** Yahoo daily bars, adjusted for splits and dividends. TMPV's history before the Tata Motors demerger is
+    scaled by 400 / 660.75.
+  - **Stock strategies** use the Nifty 50's members of each day since Dec 2016, built from Wikipedia's list of changes
+    plus three from news reports. 98.5% of member-days are priced; HDFC and Tata Motors DVR are missing. A stock whose
+    prices end is sold at its last close.
+  - **Benchmarks** are total-return indices from NSE Indices: Nifty 50 TRI; Nifty 100 TRI and the Low Volatility 30
+    TRI; Nifty 200 TRI and the Momentum 30 TRI. GEM is compared with MSCI ACWI (ACWI, total return) in rupees.
+  - **Periods:** 10 years, 2017–20, 2021–25, before the selection year (Dec 2016 – Dec 2025) and the last year. Ichimoku
+    and Williams %R also have the period after their source's date.
+  - **Figures:** realistic and published fills, gross and net of costs, by calendar year, rolling 1- and 3-year
+    returns, and the worst drawdown with its recovery.
+  - **Accounting:** each book is checked a second way, against cash, positions, realised and open P&L, round trips,
+    slots and the recomputed CAGR, drawdown and Sharpe.
+  - **Earlier figures:** the morning's figures (close fills, today's lists, trims as trades) are kept for comparison.
+  - **The two NSE index strategies:** past Nifty 100 / 200 lists are not available here, so their replication is
+    survivorship-biased (Momentum 30: 28% a year against the index's 17%). Their result is the index's own TRI.
+  - **No independent validation yet:** every period has been examined before, so none is an independent final
+    validation. The trial's paper books from now on are the out-of-sample test. The figures say what the rules did,
+    not what they will do.
 
 ## The 17 engines
 

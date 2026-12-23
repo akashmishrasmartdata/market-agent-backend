@@ -1,7 +1,7 @@
 {
  "made": "2026-12-23",
- "version": "2026-12-23-published",
- "note": "Backtests of the trial's own code before the trial, made on 23 Dec 2026: Yahoo daily bars to 22 Dec 2026 (total returns, dividends in; the Nifty 50 figure beside them is the price index, without dividends) and 5-minute bars of 15 Dec 2025 - 22 Dec 2026 (the Bollinger strategy: that year only). The rule strategies: today's Nifty 50 stocks (49: Tata Motors PV left out, its history breaks at the Oct 2025 demerger); the index strategies: today's Nifty 100 / 200 lists, their reviews on price returns as NSE's are; GEM: IVV, VEU, BND and BIL in rupees. Charges and 3 bp slippage a side (0.10% a side assumed for the US funds). Today's lists stand for every past year: survivorship bias makes the older years look better than they were, most of all for Momentum 30 (NSE's own figures are given beside the two index strategies). Not in the backtests: NSE's F&O rule (no past F&O lists) and free-float weights. What the rules did, not what they will do.",
+ "version": "2026-12-23-realistic",
+ "note": "Backtests made on 23 Dec 2026 (corrected the same day) with the trial's own code on Yahoo's daily prices (splits and dividends adjusted; GEM's US funds in rupees) and 5-minute bars of the last year. Stock strategies: the Nifty 50's members of each day (point in time, no survivorship bias; 98.5% of member-days priced). Realistic fills: a signal at a close is filled at the next session's open with 3 bps slippage and full Indian charges; the published fill (at the signal's close) is shown beside it. Benchmarks are total-return indices (NSE: Nifty 50, 100, 200 TRI and the two indices' own; MSCI ACWI in rupees for GEM). The sessions are NSE's (the Nifty 50 TRI's days: Yahoo's Nifty series lacks a few). The two NSE index strategies: today's Nifty 100 / 200 list is all there is here, so their replication is survivorship-biased: their result is the index's own total-return series. Every period here has been looked at before: none of them is an independent final validation; the trial's paper books from now on are the out-of-sample test. A past result is not what the rules will do.",
  "windows": {
   "10y": [
    "2016-12-23",
@@ -15,217 +15,875 @@
    "2021-01-01",
    "2025-12-14"
   ],
+  "pre_selection": [
+   "2016-12-23",
+   "2025-12-14"
+  ],
   "last_year": [
    "2025-12-15",
    "2026-12-22"
   ]
  },
+ "data": {
+  "members": {
+   "source": "Wikipedia 'NIFTY 50' (changes since 2016) + the changes in NEWS; symbols as the prices are kept",
+   "coverage_pct": 98.54,
+   "no_data": {
+    "HDFC.NS": "merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo",
+    "TATAMTRDVR.NS": "merged into Tata Motors in 2024: no prices on Yahoo",
+    "CAIRN.NS": "merged into Vedanta in 2017: no prices on Yahoo"
+   },
+   "news": [
+    [
+     "2020-09-25",
+     "Bharti Infratel",
+     "Divi's Laboratories",
+     "Business Standard / BloombergQuint, Aug 2020"
+    ],
+    [
+     "2021-03-31",
+     "GAIL",
+     "Tata Consumer Products",
+     "Business Standard / BloombergQuint, 23 Feb 2021"
+    ],
+    [
+     "2017-09-29",
+     "Tata Motors DVR",
+     null,
+     "Business Standard, Aug 2017: the 51st member since 1 Apr 2016, removed without a replacement"
+    ],
+    [
+     "2016-04-01",
+     null,
+     "Tata Motors DVR",
+     "Business Standard: added as the 51st member"
+    ],
+    [
+     "2025-10-14",
+     "Tata Motors",
+     "Tata Motors Passenger Vehicles",
+     "the demerger (TMPV's prices before it back-adjusted by 400 / 660.75)"
+    ]
+   ],
+   "segments": 21
+  },
+  "calendar": {
+   "source": "NSE Indices' Nifty 50 TRI days",
+   "sessions": 2741,
+   "missing_in_yahoo_nifty": [
+    "2018-01-01",
+    "2019-01-01",
+    "2019-02-13",
+    "2019-03-29",
+    "2019-10-27",
+    "2020-02-01",
+    "2020-11-14",
+    "2023-11-12",
+    "2024-01-20",
+    "2024-03-02",
+    "2024-05-18",
+    "2026-02-01",
+    "2026-11-08",
+    "2026-12-22"
+   ]
+  },
+  "prices": "Yahoo Finance daily bars (dividends and splits adjusted)",
+  "benchmarks": "NSE Indices total return indices (niftyindices.com: Nifty 50, 100, 200, Nifty100 Low Volatility 30, Nifty200 Momentum 30); MSCI ACWI as the ACWI ETF's total return in rupees",
+  "costs": "brokerage, STT, exchange, SEBI, stamp, GST and DP charges (app/trading/costs.py), 3 bps slippage a side; US funds 0.10% a side"
+ },
  "strategies": {
   "web-parabolic-sar": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 112.676,
-    "cagr_pct": 7.84,
-    "max_drawdown_pct": -27.87,
-    "closed": 1834,
-    "open": 10,
-    "trades_bought": 1844,
-    "win_rate": 42.0,
-    "avg_win_pct": 6.71,
-    "avg_loss_pct": -3.79,
-    "payoff": 1.77,
-    "profit_factor": 1.28,
-    "sharpe": 0.71,
-    "sortino": 0.72,
-    "avg_hold_days": 17.5,
-    "turnover_x_year": 23.22,
-    "invested_pct": 61.7,
-    "charges": 436468.51,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 42.425,
+    "cagr_pct": 3.6,
+    "max_drawdown_pct": -43.41,
+    "closed": 1889,
+    "sells": 1889,
+    "open": 8,
+    "trades_bought": 1897,
+    "win_rate": 39.7,
+    "avg_win_pct": 6.17,
+    "avg_loss_pct": -3.9,
+    "payoff": 1.58,
+    "profit_factor": 1.1,
+    "sharpe": 0.33,
+    "sortino": 0.33,
+    "avg_hold_days": 17.0,
+    "turnover_x_year": 31.01,
+    "invested_pct": 75.6,
+    "charges": 439464.26,
+    "slippage": 110520.73,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 97.42,
+    "gross_cagr_pct": 7.04,
+    "costs_pct_of_capital": 55.0,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 259.85,
+     "cagr_pct": 13.66,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": 42.425,
+     "cagr_pct": 3.6,
+     "max_drawdown_pct": -43.41,
+     "closed": 1889,
+     "win_rate": 39.7,
+     "profit_factor": 1.1,
+     "sharpe": 0.33,
+     "gross_cagr_pct": 7.04
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 46.56,
-    "cagr_pct": 9.97,
-    "max_drawdown_pct": -27.87,
-    "closed": 709,
+    "days": 997,
+    "return_pct": 1.891,
+    "cagr_pct": 0.47,
+    "max_drawdown_pct": -43.41,
+    "closed": 752,
+    "sells": 752,
     "open": 10,
-    "trades_bought": 719,
-    "win_rate": 43.2,
-    "avg_win_pct": 7.2,
-    "avg_loss_pct": -4.26,
-    "payoff": 1.69,
-    "profit_factor": 1.26,
-    "sharpe": 0.7,
-    "sortino": 0.71,
-    "avg_hold_days": 18.2,
-    "turnover_x_year": 31.48,
-    "invested_pct": 81.0,
-    "charges": 169807.08,
+    "trades_bought": 762,
+    "win_rate": 38.7,
+    "avg_win_pct": 6.58,
+    "avg_loss_pct": -4.66,
+    "payoff": 1.41,
+    "profit_factor": 1.0,
+    "sharpe": 0.11,
+    "sortino": 0.12,
+    "avg_hold_days": 17.1,
+    "turnover_x_year": 35.12,
+    "invested_pct": 84.9,
+    "charges": 170803.36,
+    "slippage": 42861.19,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 23.26,
+    "gross_cagr_pct": 5.34,
+    "costs_pct_of_capital": 21.37,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 84.3,
+     "cagr_pct": 16.41,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "published_fill": {
+     "return_pct": 1.891,
+     "cagr_pct": 0.47,
+     "max_drawdown_pct": -43.41,
+     "closed": 752,
+     "win_rate": 38.7,
+     "profit_factor": 1.0,
+     "sharpe": 0.11,
+     "gross_cagr_pct": 5.34
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": 56.903,
-    "cagr_pct": 9.54,
-    "max_drawdown_pct": -14.48,
-    "closed": 927,
+    "days": 1228,
+    "return_pct": 40.46,
+    "cagr_pct": 7.11,
+    "max_drawdown_pct": -18.19,
+    "closed": 932,
+    "sells": 932,
     "open": 10,
-    "trades_bought": 937,
-    "win_rate": 42.1,
-    "avg_win_pct": 6.28,
-    "avg_loss_pct": -3.5,
-    "payoff": 1.79,
-    "profit_factor": 1.3,
-    "sharpe": 0.87,
-    "sortino": 0.85,
-    "avg_hold_days": 17.2,
-    "turnover_x_year": 27.42,
-    "invested_pct": 67.4,
-    "charges": 220937.76,
+    "trades_bought": 942,
+    "win_rate": 41.0,
+    "avg_win_pct": 5.87,
+    "avg_loss_pct": -3.35,
+    "payoff": 1.75,
+    "profit_factor": 1.22,
+    "sharpe": 0.68,
+    "sortino": 0.69,
+    "avg_hold_days": 17.0,
+    "turnover_x_year": 28.84,
+    "invested_pct": 69.3,
+    "charges": 221667.64,
+    "slippage": 55828.42,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 68.21,
+    "gross_cagr_pct": 11.1,
+    "costs_pct_of_capital": 27.75,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 97.69,
+     "cagr_pct": 14.77,
+     "max_drawdown_pct": -16.44,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 40.46,
+     "cagr_pct": 7.11,
+     "max_drawdown_pct": -18.19,
+     "closed": 932,
+     "win_rate": 41.0,
+     "profit_factor": 1.22,
+     "sharpe": 0.68,
+     "gross_cagr_pct": 11.1
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 38.992,
+    "cagr_pct": 3.74,
+    "max_drawdown_pct": -43.41,
+    "closed": 1689,
+    "sells": 1689,
+    "open": 10,
+    "trades_bought": 1699,
+    "win_rate": 40.0,
+    "avg_win_pct": 6.17,
+    "avg_loss_pct": -3.96,
+    "payoff": 1.56,
+    "profit_factor": 1.11,
+    "sharpe": 0.33,
+    "sortino": 0.33,
+    "avg_hold_days": 17.1,
+    "turnover_x_year": 31.46,
+    "invested_pct": 76.7,
+    "charges": 392469.74,
+    "slippage": 98687.75,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 88.11,
+    "gross_cagr_pct": 7.3,
+    "costs_pct_of_capital": 49.12,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 264.34,
+     "cagr_pct": 15.5,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 38.992,
+     "cagr_pct": 3.74,
+     "max_drawdown_pct": -43.41,
+     "closed": 1689,
+     "win_rate": 40.0,
+     "profit_factor": 1.11,
+     "sharpe": 0.33,
+     "gross_cagr_pct": 7.3
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": 2.098,
-    "cagr_pct": 2.07,
-    "max_drawdown_pct": -13.59,
-    "closed": 198,
-    "open": 10,
-    "trades_bought": 208,
-    "win_rate": 34.8,
-    "avg_win_pct": 6.93,
-    "avg_loss_pct": -3.62,
-    "payoff": 1.92,
-    "profit_factor": 1.01,
-    "sharpe": 0.22,
-    "sortino": 0.21,
-    "avg_hold_days": 15.7,
-    "turnover_x_year": 38.65,
-    "invested_pct": 88.2,
-    "charges": 46028.42,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -2.157,
+    "cagr_pct": -2.12,
+    "max_drawdown_pct": -13.02,
+    "closed": 203,
+    "sells": 203,
+    "open": 8,
+    "trades_bought": 211,
+    "win_rate": 36.0,
+    "avg_win_pct": 6.24,
+    "avg_loss_pct": -3.58,
+    "payoff": 1.74,
+    "profit_factor": 0.95,
+    "sharpe": -0.08,
+    "sortino": -0.08,
+    "avg_hold_days": 15.8,
+    "turnover_x_year": 39.43,
+    "invested_pct": 89.4,
+    "charges": 46054.27,
+    "slippage": 11545.36,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": 3.6,
+    "gross_cagr_pct": 3.53,
+    "costs_pct_of_capital": 5.76,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -2.157,
+     "cagr_pct": -2.12,
+     "max_drawdown_pct": -13.02,
+     "closed": 203,
+     "win_rate": 36.0,
+     "profit_factor": 0.95,
+     "sharpe": -0.08,
+     "gross_cagr_pct": 3.53
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 0.75,
+     "partial": true,
+     "benchmark_pct": 2.59
+    },
+    "2017": {
+     "book_pct": 17.21,
+     "partial": false,
+     "benchmark_pct": 30.27
+    },
+    "2018": {
+     "book_pct": -21.06,
+     "partial": false,
+     "benchmark_pct": 4.64
+    },
+    "2019": {
+     "book_pct": 1.82,
+     "partial": false,
+     "benchmark_pct": 13.48
+    },
+    "2020": {
+     "book_pct": 7.35,
+     "partial": false,
+     "benchmark_pct": 16.14
+    },
+    "2021": {
+     "book_pct": 22.49,
+     "partial": false,
+     "benchmark_pct": 25.59
+    },
+    "2022": {
+     "book_pct": -3.74,
+     "partial": false,
+     "benchmark_pct": 5.69
+    },
+    "2023": {
+     "book_pct": 18.9,
+     "partial": false,
+     "benchmark_pct": 21.3
+    },
+    "2024": {
+     "book_pct": -5.8,
+     "partial": false,
+     "benchmark_pct": 10.09
+    },
+    "2025": {
+     "book_pct": 4.28,
+     "partial": false,
+     "benchmark_pct": 11.88
+    },
+    "2026": {
+     "book_pct": 1.5,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -28.08,
+     "median_pct": 1.55,
+     "max_pct": 65.41,
+     "positive_share_pct": 56.5,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": -13.18,
+     "median_pct": 4.69,
+     "max_pct": 19.25,
+     "positive_share_pct": 82.2,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2018-01-24",
+     "trough": "2020-03-25",
+     "max_drawdown_pct": -43.41,
+     "recovered": "2021-05-10",
+     "days_to_recover": 1202
+    },
+    "longest_under_water_days": 1202
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 10,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 1889,
+    "partial_sells": 0,
+    "round_trips": 1889,
+    "sells_win_rate": 39.7,
+    "sells_profit_factor": 1.1
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 112.676,
+     "cagr_pct": 7.84,
+     "max_drawdown_pct": -27.87,
+     "closed": 1834,
+     "win_rate": 42.0,
+     "profit_factor": 1.28
+    },
+    "last_year": {
+     "return_pct": 2.098,
+     "cagr_pct": 2.07,
+     "max_drawdown_pct": -13.59,
+     "closed": 198,
+     "win_rate": 34.8,
+     "profit_factor": 1.01
+    }
+   },
+   "today_list": {
+    "10y": {
+     "return_pct": 95.095,
+     "cagr_pct": 6.91,
+     "max_drawdown_pct": -34.15,
+     "closed": 1860,
+     "win_rate": 41.6,
+     "profit_factor": 1.23
+    },
+    "pre_selection": {
+     "return_pct": 87.222,
+     "cagr_pct": 7.24,
+     "max_drawdown_pct": -34.15,
+     "closed": 1662,
+     "win_rate": 42.0,
+     "profit_factor": 1.24
+    }
+   },
+   "data_quality": {
+    "status": "point_in_time",
+    "label": "Point-in-time Nifty 50 (98.54% of member-days priced)",
+    "text": "the Nifty 50's members of each day since 23 Dec 2016 (Wikipedia's list of changes, three more from news reports, the Tata Motors demerger); 98.54% of member-days have prices. Missing: HDFC: merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo; TATAMTRDVR: merged into Tata Motors in 2024: no prices on Yahoo. Yahoo's prices adjusted for splits and dividends; a stock that left the index is still sold on its own rules; one whose prices end is sold at its last close."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_open",
+    "published": "close"
    }
   },
   "web-adx-di": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 20.191,
-    "cagr_pct": 1.86,
-    "max_drawdown_pct": -12.52,
-    "closed": 758,
-    "open": 6,
-    "trades_bought": 764,
-    "win_rate": 28.1,
-    "avg_win_pct": 6.67,
-    "avg_loss_pct": -2.23,
-    "payoff": 3.0,
-    "profit_factor": 1.17,
-    "sharpe": 0.36,
-    "sortino": 0.36,
-    "avg_hold_days": 11.3,
-    "turnover_x_year": 13.3,
-    "invested_pct": 21.2,
-    "charges": 180317.17,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": -16.21,
+    "cagr_pct": -1.75,
+    "max_drawdown_pct": -31.62,
+    "closed": 764,
+    "sells": 764,
+    "open": 2,
+    "trades_bought": 766,
+    "win_rate": 25.3,
+    "avg_win_pct": 6.49,
+    "avg_loss_pct": -2.62,
+    "payoff": 2.48,
+    "profit_factor": 0.88,
+    "sharpe": -0.23,
+    "sortino": -0.22,
+    "avg_hold_days": 10.1,
+    "turnover_x_year": 16.4,
+    "invested_pct": 23.6,
+    "charges": 177540.75,
+    "slippage": 44641.6,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 6.01,
+    "gross_cagr_pct": 0.59,
+    "costs_pct_of_capital": 22.22,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 259.85,
+     "cagr_pct": 13.66,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -3.825,
+     "cagr_pct": -0.39,
+     "max_drawdown_pct": -28.48,
+     "closed": 799,
+     "win_rate": 26.5,
+     "profit_factor": 0.97,
+     "sharpe": -0.02,
+     "gross_cagr_pct": 1.8
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 13.715,
-    "cagr_pct": 3.25,
-    "max_drawdown_pct": -12.52,
-    "closed": 299,
+    "days": 997,
+    "return_pct": -8.88,
+    "cagr_pct": -2.29,
+    "max_drawdown_pct": -31.62,
+    "closed": 312,
+    "sells": 312,
     "open": 10,
-    "trades_bought": 309,
-    "win_rate": 29.8,
-    "avg_win_pct": 7.33,
-    "avg_loss_pct": -2.58,
-    "payoff": 2.84,
-    "profit_factor": 1.21,
-    "sharpe": 0.52,
-    "sortino": 0.51,
-    "avg_hold_days": 11.9,
-    "turnover_x_year": 14.04,
-    "invested_pct": 23.6,
-    "charges": 72223.83,
+    "trades_bought": 322,
+    "win_rate": 25.3,
+    "avg_win_pct": 7.15,
+    "avg_loss_pct": -3.34,
+    "payoff": 2.14,
+    "profit_factor": 0.84,
+    "sharpe": -0.24,
+    "sortino": -0.24,
+    "avg_hold_days": 10.7,
+    "turnover_x_year": 16.57,
+    "invested_pct": 25.4,
+    "charges": 73621.89,
+    "slippage": 18515.21,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 0.33,
+    "gross_cagr_pct": 0.08,
+    "costs_pct_of_capital": 9.21,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 84.3,
+     "cagr_pct": 16.41,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "published_fill": {
+     "return_pct": -3.447,
+     "cagr_pct": -0.87,
+     "max_drawdown_pct": -28.48,
+     "closed": 317,
+     "win_rate": 27.1,
+     "profit_factor": 0.91,
+     "sharpe": -0.06,
+     "gross_cagr_pct": 1.43
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": -0.048,
-    "cagr_pct": -0.01,
-    "max_drawdown_pct": -14.37,
-    "closed": 346,
-    "open": 3,
-    "trades_bought": 349,
-    "win_rate": 26.6,
-    "avg_win_pct": 5.57,
-    "avg_loss_pct": -2.03,
-    "payoff": 2.74,
-    "profit_factor": 1.0,
-    "sharpe": 0.02,
-    "sortino": 0.02,
-    "avg_hold_days": 10.7,
-    "turnover_x_year": 14.07,
-    "invested_pct": 21.2,
-    "charges": 82008.93,
+    "days": 1228,
+    "return_pct": -10.065,
+    "cagr_pct": -2.12,
+    "max_drawdown_pct": -21.3,
+    "closed": 339,
+    "sells": 339,
+    "open": 1,
+    "trades_bought": 340,
+    "win_rate": 24.8,
+    "avg_win_pct": 5.24,
+    "avg_loss_pct": -2.15,
+    "payoff": 2.44,
+    "profit_factor": 0.81,
+    "sharpe": -0.41,
+    "sortino": -0.37,
+    "avg_hold_days": 9.7,
+    "turnover_x_year": 14.22,
+    "invested_pct": 19.5,
+    "charges": 79930.48,
+    "slippage": 20118.56,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": -0.06,
+    "gross_cagr_pct": -0.01,
+    "costs_pct_of_capital": 10.0,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 97.69,
+     "cagr_pct": 14.77,
+     "max_drawdown_pct": -16.44,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": -5.61,
+     "cagr_pct": -1.16,
+     "max_drawdown_pct": -18.26,
+     "closed": 362,
+     "win_rate": 26.0,
+     "profit_factor": 0.89,
+     "sharpe": -0.21,
+     "gross_cagr_pct": 1.01
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": -14.27,
+    "cagr_pct": -1.7,
+    "max_drawdown_pct": -31.62,
+    "closed": 661,
+    "sells": 661,
+    "open": 1,
+    "trades_bought": 662,
+    "win_rate": 25.9,
+    "avg_win_pct": 6.52,
+    "avg_loss_pct": -2.71,
+    "payoff": 2.4,
+    "profit_factor": 0.88,
+    "sharpe": -0.22,
+    "sortino": -0.21,
+    "avg_hold_days": 10.4,
+    "turnover_x_year": 15.76,
+    "invested_pct": 23.1,
+    "charges": 154509.52,
+    "slippage": 38868.66,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 5.07,
+    "gross_cagr_pct": 0.55,
+    "costs_pct_of_capital": 19.34,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 264.34,
+     "cagr_pct": 15.5,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": -2.343,
+     "cagr_pct": -0.26,
+     "max_drawdown_pct": -28.48,
+     "closed": 689,
+     "win_rate": 27.3,
+     "profit_factor": 0.98,
+     "sharpe": -0.0,
+     "gross_cagr_pct": 1.85
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": -0.567,
-    "cagr_pct": -0.56,
-    "max_drawdown_pct": -7.86,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -1.103,
+    "cagr_pct": -1.08,
+    "max_drawdown_pct": -7.64,
     "closed": 101,
-    "open": 6,
-    "trades_bought": 107,
-    "win_rate": 22.8,
-    "avg_win_pct": 7.19,
-    "avg_loss_pct": -1.97,
-    "payoff": 3.65,
-    "profit_factor": 1.0,
-    "sharpe": -0.05,
-    "sortino": -0.06,
-    "avg_hold_days": 9.7,
-    "turnover_x_year": 20.79,
-    "invested_pct": 28.1,
-    "charges": 24247.39,
+    "sells": 101,
+    "open": 2,
+    "trades_bought": 103,
+    "win_rate": 21.8,
+    "avg_win_pct": 7.32,
+    "avg_loss_pct": -2.03,
+    "payoff": 3.61,
+    "profit_factor": 0.93,
+    "sharpe": -0.14,
+    "sortino": -0.14,
+    "avg_hold_days": 8.5,
+    "turnover_x_year": 20.24,
+    "invested_pct": 24.2,
+    "charges": 23694.22,
+    "slippage": 5958.65,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": 1.86,
+    "gross_cagr_pct": 1.83,
+    "costs_pct_of_capital": 2.97,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -1.328,
+     "cagr_pct": -1.3,
+     "max_drawdown_pct": -7.93,
+     "closed": 106,
+     "win_rate": 21.7,
+     "profit_factor": 0.93,
+     "sharpe": -0.17,
+     "gross_cagr_pct": 1.74
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 0.02,
+     "partial": true,
+     "benchmark_pct": 2.59
+    },
+    "2017": {
+     "book_pct": 0.57,
+     "partial": false,
+     "benchmark_pct": 30.27
+    },
+    "2018": {
+     "book_pct": -6.56,
+     "partial": false,
+     "benchmark_pct": 4.64
+    },
+    "2019": {
+     "book_pct": -17.42,
+     "partial": false,
+     "benchmark_pct": 13.48
+    },
+    "2020": {
+     "book_pct": 17.4,
+     "partial": false,
+     "benchmark_pct": 16.14
+    },
+    "2021": {
+     "book_pct": 5.43,
+     "partial": false,
+     "benchmark_pct": 25.59
+    },
+    "2022": {
+     "book_pct": -3.23,
+     "partial": false,
+     "benchmark_pct": 5.69
+    },
+    "2023": {
+     "book_pct": -0.24,
+     "partial": false,
+     "benchmark_pct": 21.3
+    },
+    "2024": {
+     "book_pct": -8.27,
+     "partial": false,
+     "benchmark_pct": 10.09
+    },
+    "2025": {
+     "book_pct": 0.72,
+     "partial": false,
+     "benchmark_pct": 11.88
+    },
+    "2026": {
+     "book_pct": -2.2,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -23.49,
+     "median_pct": -3.64,
+     "max_pct": 42.09,
+     "positive_share_pct": 31.4,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": -11.24,
+     "median_pct": -2.57,
+     "max_pct": 7.65,
+     "positive_share_pct": 33.2,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2017-05-08",
+     "trough": "2020-04-01",
+     "max_drawdown_pct": -31.62,
+     "recovered": null,
+     "days_to_recover": null
+    },
+    "longest_under_water_days": 3515
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 10,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 764,
+    "partial_sells": 0,
+    "round_trips": 764,
+    "sells_win_rate": 25.3,
+    "sells_profit_factor": 0.88
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 20.191,
+     "cagr_pct": 1.86,
+     "max_drawdown_pct": -12.52,
+     "closed": 758,
+     "win_rate": 28.1,
+     "profit_factor": 1.17
+    },
+    "last_year": {
+     "return_pct": -0.567,
+     "cagr_pct": -0.56,
+     "max_drawdown_pct": -7.86,
+     "closed": 101,
+     "win_rate": 22.8,
+     "profit_factor": 1.0
+    }
+   },
+   "today_list": {
+    "10y": {
+     "return_pct": 11.746,
+     "cagr_pct": 1.12,
+     "max_drawdown_pct": -17.34,
+     "closed": 747,
+     "win_rate": 26.9,
+     "profit_factor": 1.09
+    },
+    "pre_selection": {
+     "return_pct": 12.05,
+     "cagr_pct": 1.28,
+     "max_drawdown_pct": -17.34,
+     "closed": 642,
+     "win_rate": 27.7,
+     "profit_factor": 1.1
+    }
+   },
+   "data_quality": {
+    "status": "point_in_time",
+    "label": "Point-in-time Nifty 50 (98.54% of member-days priced)",
+    "text": "the Nifty 50's members of each day since 23 Dec 2016 (Wikipedia's list of changes, three more from news reports, the Tata Motors demerger); 98.54% of member-days have prices. Missing: HDFC: merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo; TATAMTRDVR: merged into Tata Motors in 2024: no prices on Yahoo. Yahoo's prices adjusted for splits and dividends; a stock that left the index is still sold on its own rules; one whose prices end is sold at its last close."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_open",
+    "published": "close"
    }
   },
   "web-dual-momentum": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 181.95,
-    "cagr_pct": 10.93,
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 184.398,
+    "cagr_pct": 11.02,
     "max_drawdown_pct": -29.84,
     "closed": 17,
+    "sells": 17,
     "open": 1,
     "trades_bought": 18,
     "win_rate": 82.4,
@@ -236,20 +894,34 @@
     "sharpe": 0.69,
     "sortino": 0.65,
     "avg_hold_days": 190.4,
-    "turnover_x_year": 3.33,
+    "turnover_x_year": 3.32,
     "invested_pct": 99.3,
     "charges": 55213.05,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "slippage": 16563.83,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 191.58,
+    "gross_cagr_pct": 11.29,
+    "costs_pct_of_capital": 7.18,
+    "fill": "next_us_close",
+    "benchmark": {
+     "name": "MSCI ACWI (ACWI ETF, total return, in rupees)",
+     "return_pct": 313.53,
+     "cagr_pct": 15.26,
+     "max_drawdown_pct": -29.53,
+     "from": "2016-12-22",
+     "to": "2026-12-21"
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
+    "days": 997,
     "return_pct": 34.595,
     "cagr_pct": 7.67,
     "max_drawdown_pct": -29.84,
     "closed": 6,
+    "sells": 6,
     "open": 1,
     "trades_bought": 7,
     "win_rate": 66.7,
@@ -263,17 +935,31 @@
     "turnover_x_year": 3.03,
     "invested_pct": 99.2,
     "charges": 14305.33,
+    "slippage": 4291.51,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 36.45,
+    "gross_cagr_pct": 8.04,
+    "costs_pct_of_capital": 1.86,
+    "fill": "next_us_close",
+    "benchmark": {
+     "name": "MSCI ACWI (ACWI ETF, total return, in rupees)",
+     "return_pct": 78.97,
+     "cagr_pct": 15.56,
+     "max_drawdown_pct": -29.53,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
+    "days": 1228,
     "return_pct": 98.265,
     "cagr_pct": 14.85,
     "max_drawdown_pct": -19.43,
     "closed": 11,
+    "sells": 11,
     "open": 1,
     "trades_bought": 12,
     "win_rate": 90.9,
@@ -282,22 +968,74 @@
     "payoff": 2.23,
     "profit_factor": 25.16,
     "sharpe": 1.03,
-    "sortino": 1.0,
+    "sortino": 0.99,
     "avg_hold_days": 160.4,
     "turnover_x_year": 4.84,
     "invested_pct": 99.3,
     "charges": 31919.52,
+    "slippage": 9575.77,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 102.41,
+    "gross_cagr_pct": 15.34,
+    "costs_pct_of_capital": 4.15,
+    "fill": "next_us_close",
+    "benchmark": {
+     "name": "MSCI ACWI (ACWI ETF, total return, in rupees)",
+     "return_pct": 108.69,
+     "cagr_pct": 16.03,
+     "max_drawdown_pct": -19.96,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 163.063,
+    "cagr_pct": 11.39,
+    "max_drawdown_pct": -29.84,
+    "closed": 17,
+    "sells": 17,
+    "open": 1,
+    "trades_bought": 18,
+    "win_rate": 82.4,
+    "avg_win_pct": 8.36,
+    "avg_loss_pct": -4.1,
+    "payoff": 2.04,
+    "profit_factor": 11.13,
+    "sharpe": 0.72,
+    "sortino": 0.68,
+    "avg_hold_days": 190.4,
+    "turnover_x_year": 4.09,
+    "invested_pct": 99.2,
+    "charges": 55213.05,
+    "slippage": 16563.83,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 170.24,
+    "gross_cagr_pct": 11.72,
+    "costs_pct_of_capital": 7.18,
+    "fill": "next_us_close",
+    "benchmark": {
+     "name": "MSCI ACWI (ACWI ETF, total return, in rupees)",
+     "return_pct": 273.48,
+     "cagr_pct": 15.82,
+     "max_drawdown_pct": -29.53,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": 6.453,
-    "cagr_pct": 6.35,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": 7.38,
+    "cagr_pct": 7.24,
     "max_drawdown_pct": -16.27,
     "closed": 0,
+    "sells": 0,
     "open": 1,
     "trades_bought": 1,
     "win_rate": null,
@@ -305,210 +1043,1005 @@
     "avg_loss_pct": null,
     "payoff": null,
     "profit_factor": null,
-    "sharpe": 0.4,
-    "sortino": 0.39,
+    "sharpe": 0.44,
+    "sortino": 0.43,
     "avg_hold_days": null,
-    "turnover_x_year": 0.86,
+    "turnover_x_year": 0.85,
     "invested_pct": 99.6,
     "charges": 998.92,
+    "slippage": 299.59,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": 7.51,
+    "gross_cagr_pct": 7.36,
+    "costs_pct_of_capital": 0.13,
+    "fill": "next_us_close",
+    "benchmark": {
+     "name": "MSCI ACWI (ACWI ETF, total return, in rupees)",
+     "return_pct": 10.72,
+     "cagr_pct": 10.46,
+     "max_drawdown_pct": -15.17,
+     "from": "2025-12-12",
+     "to": "2026-12-21"
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": -0.14,
+     "partial": true,
+     "benchmark_pct": -0.09
+    },
+    "2017": {
+     "book_pct": 12.97,
+     "partial": false,
+     "benchmark_pct": 17.25
+    },
+    "2018": {
+     "book_pct": -0.59,
+     "partial": false,
+     "benchmark_pct": -0.81
+    },
+    "2019": {
+     "book_pct": 19.79,
+     "partial": false,
+     "benchmark_pct": 29.1
+    },
+    "2020": {
+     "book_pct": 0.19,
+     "partial": false,
+     "benchmark_pct": 19.31
+    },
+    "2021": {
+     "book_pct": 25.43,
+     "partial": false,
+     "benchmark_pct": 20.77
+    },
+    "2022": {
+     "book_pct": -7.85,
+     "partial": false,
+     "benchmark_pct": -9.17
+    },
+    "2023": {
+     "book_pct": 9.23,
+     "partial": false,
+     "benchmark_pct": 21.49
+    },
+    "2024": {
+     "book_pct": 28.07,
+     "partial": false,
+     "benchmark_pct": 22.42
+    },
+    "2025": {
+     "book_pct": 22.67,
+     "partial": false,
+     "benchmark_pct": 28.1
+    },
+    "2026": {
+     "book_pct": 6.54,
+     "partial": false,
+     "benchmark_pct": 10.57
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -12.07,
+     "median_pct": 13.98,
+     "max_pct": 64.49,
+     "positive_share_pct": 78.0,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": -1.52,
+     "median_pct": 9.24,
+     "max_pct": 28.49,
+     "positive_share_pct": 99.9,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2020-02-20",
+     "trough": "2020-03-24",
+     "max_drawdown_pct": -29.84,
+     "recovered": "2021-04-01",
+     "days_to_recover": 406
+    },
+    "longest_under_water_days": 753
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 5,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 17,
+    "partial_sells": 0,
+    "round_trips": 17,
+    "sells_win_rate": 82.4,
+    "sells_profit_factor": 11.13
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 181.95,
+     "cagr_pct": 10.93,
+     "max_drawdown_pct": -29.84,
+     "closed": 17,
+     "win_rate": 82.4,
+     "profit_factor": 11.13
+    },
+    "last_year": {
+     "return_pct": 6.453,
+     "cagr_pct": 6.35,
+     "max_drawdown_pct": -16.27,
+     "closed": 0,
+     "win_rate": null,
+     "profit_factor": null
+    }
+   },
+   "data_quality": {
+    "status": "complete",
+    "label": "Complete (funds, no survivorship)",
+    "text": "Yahoo's daily total-return prices of IVV, VEU, BND and BIL, in rupees at each day's USD/INR rate."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_us_close",
+    "published": null
    }
   },
   "web-ichimoku": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 126.733,
-    "cagr_pct": 8.54,
-    "max_drawdown_pct": -14.96,
-    "closed": 1643,
-    "open": 10,
-    "trades_bought": 1653,
-    "win_rate": 37.5,
-    "avg_win_pct": 7.18,
-    "avg_loss_pct": -3.06,
-    "payoff": 2.35,
-    "profit_factor": 1.41,
-    "sharpe": 1.13,
-    "sortino": 1.15,
-    "avg_hold_days": 16.9,
-    "turnover_x_year": 18.38,
-    "invested_pct": 47.2,
-    "charges": 391629.87,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 52.776,
+    "cagr_pct": 4.33,
+    "max_drawdown_pct": -23.51,
+    "closed": 1636,
+    "sells": 1636,
+    "open": 8,
+    "trades_bought": 1644,
+    "win_rate": 35.9,
+    "avg_win_pct": 6.31,
+    "avg_loss_pct": -3.04,
+    "payoff": 2.08,
+    "profit_factor": 1.17,
+    "sharpe": 0.5,
+    "sortino": 0.51,
+    "avg_hold_days": 15.1,
+    "turnover_x_year": 25.18,
+    "invested_pct": 55.5,
+    "charges": 384987.77,
+    "slippage": 96902.65,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 100.96,
+    "gross_cagr_pct": 7.23,
+    "costs_pct_of_capital": 48.19,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 259.85,
+     "cagr_pct": 13.66,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": 72.646,
+     "cagr_pct": 5.61,
+     "max_drawdown_pct": -21.64,
+     "closed": 1651,
+     "win_rate": 36.5,
+     "profit_factor": 1.24,
+     "sharpe": 0.65,
+     "gross_cagr_pct": 8.28
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 60.571,
-    "cagr_pct": 12.5,
-    "max_drawdown_pct": -14.96,
-    "closed": 629,
+    "days": 997,
+    "return_pct": 15.489,
+    "cagr_pct": 3.65,
+    "max_drawdown_pct": -23.51,
+    "closed": 639,
+    "sells": 639,
     "open": 9,
-    "trades_bought": 638,
-    "win_rate": 38.3,
-    "avg_win_pct": 7.52,
-    "avg_loss_pct": -3.2,
-    "payoff": 2.35,
-    "profit_factor": 1.46,
-    "sharpe": 1.32,
-    "sortino": 1.38,
-    "avg_hold_days": 17.4,
-    "turnover_x_year": 24.82,
-    "invested_pct": 61.6,
-    "charges": 150978.47,
+    "trades_bought": 648,
+    "win_rate": 34.7,
+    "avg_win_pct": 6.57,
+    "avg_loss_pct": -3.27,
+    "payoff": 2.01,
+    "profit_factor": 1.09,
+    "sharpe": 0.38,
+    "sortino": 0.4,
+    "avg_hold_days": 15.3,
+    "turnover_x_year": 31.09,
+    "invested_pct": 66.5,
+    "charges": 149068.22,
+    "slippage": 37483.28,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 34.14,
+    "gross_cagr_pct": 7.58,
+    "costs_pct_of_capital": 18.66,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 84.3,
+     "cagr_pct": 16.41,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "published_fill": {
+     "return_pct": 24.433,
+     "cagr_pct": 5.59,
+     "max_drawdown_pct": -21.64,
+     "closed": 644,
+     "win_rate": 35.4,
+     "profit_factor": 1.15,
+     "sharpe": 0.56,
+     "gross_cagr_pct": 9.4
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": 71.006,
-    "cagr_pct": 11.46,
-    "max_drawdown_pct": -10.26,
-    "closed": 848,
-    "open": 10,
-    "trades_bought": 858,
-    "win_rate": 37.4,
-    "avg_win_pct": 7.2,
-    "avg_loss_pct": -2.97,
-    "payoff": 2.42,
-    "profit_factor": 1.45,
-    "sharpe": 1.21,
-    "sortino": 1.19,
-    "avg_hold_days": 16.7,
-    "turnover_x_year": 23.37,
-    "invested_pct": 56.5,
-    "charges": 202456.71,
+    "days": 1228,
+    "return_pct": 34.898,
+    "cagr_pct": 6.24,
+    "max_drawdown_pct": -17.68,
+    "closed": 843,
+    "sells": 843,
+    "open": 6,
+    "trades_bought": 849,
+    "win_rate": 36.5,
+    "avg_win_pct": 6.15,
+    "avg_loss_pct": -2.9,
+    "payoff": 2.12,
+    "profit_factor": 1.22,
+    "sharpe": 0.65,
+    "sortino": 0.65,
+    "avg_hold_days": 15.0,
+    "turnover_x_year": 27.77,
+    "invested_pct": 59.6,
+    "charges": 200226.7,
+    "slippage": 50429.0,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 59.96,
+    "gross_cagr_pct": 9.98,
+    "costs_pct_of_capital": 25.07,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 97.69,
+     "cagr_pct": 14.77,
+     "max_drawdown_pct": -16.44,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 46.719,
+     "cagr_pct": 8.06,
+     "max_drawdown_pct": -15.34,
+     "closed": 849,
+     "win_rate": 37.2,
+     "profit_factor": 1.3,
+     "sharpe": 0.83,
+     "gross_cagr_pct": 11.61
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 58.097,
+    "cagr_pct": 5.24,
+    "max_drawdown_pct": -23.51,
+    "closed": 1482,
+    "sells": 1482,
+    "open": 6,
+    "trades_bought": 1488,
+    "win_rate": 36.2,
+    "avg_win_pct": 6.42,
+    "avg_loss_pct": -3.06,
+    "payoff": 2.1,
+    "profit_factor": 1.2,
+    "sharpe": 0.57,
+    "sortino": 0.59,
+    "avg_hold_days": 15.2,
+    "turnover_x_year": 26.05,
+    "invested_pct": 57.6,
+    "charges": 348431.79,
+    "slippage": 87699.87,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 101.71,
+    "gross_cagr_pct": 8.14,
+    "costs_pct_of_capital": 43.61,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 264.34,
+     "cagr_pct": 15.5,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 78.529,
+     "cagr_pct": 6.68,
+     "max_drawdown_pct": -21.64,
+     "closed": 1493,
+     "win_rate": 36.9,
+     "profit_factor": 1.28,
+     "sharpe": 0.74,
+     "gross_cagr_pct": 9.34
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": -10.638,
-    "cagr_pct": -10.48,
-    "max_drawdown_pct": -16.13,
-    "closed": 163,
-    "open": 10,
-    "trades_bought": 173,
-    "win_rate": 30.7,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -7.923,
+    "cagr_pct": -7.78,
+    "max_drawdown_pct": -12.27,
+    "closed": 155,
+    "sells": 155,
+    "open": 8,
+    "trades_bought": 163,
+    "win_rate": 31.0,
     "avg_win_pct": 4.66,
-    "avg_loss_pct": -2.9,
-    "payoff": 1.61,
-    "profit_factor": 0.69,
-    "sharpe": -1.02,
-    "sortino": -1.02,
-    "avg_hold_days": 14.1,
-    "turnover_x_year": 34.25,
-    "invested_pct": 66.8,
-    "charges": 38554.31,
+    "avg_loss_pct": -2.76,
+    "payoff": 1.69,
+    "profit_factor": 0.74,
+    "sharpe": -0.82,
+    "sortino": -0.85,
+    "avg_hold_days": 12.9,
+    "turnover_x_year": 31.72,
+    "invested_pct": 57.2,
+    "charges": 36929.23,
+    "slippage": 9287.87,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": -3.3,
+    "gross_cagr_pct": -3.24,
+    "costs_pct_of_capital": 4.62,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -8.279,
+     "cagr_pct": -8.14,
+     "max_drawdown_pct": -13.41,
+     "closed": 159,
+     "win_rate": 32.1,
+     "profit_factor": 0.75,
+     "sharpe": -0.82,
+     "gross_cagr_pct": -3.48
+    }
+   },
+   "post_publication": {
+    "from": "2024-03-18",
+    "to": "2026-12-22",
+    "days": 685,
+    "return_pct": -5.76,
+    "cagr_pct": -2.12,
+    "max_drawdown_pct": -17.04,
+    "closed": 442,
+    "sells": 442,
+    "open": 8,
+    "trades_bought": 450,
+    "win_rate": 33.7,
+    "avg_win_pct": 5.1,
+    "avg_loss_pct": -2.76,
+    "payoff": 1.85,
+    "profit_factor": 0.93,
+    "sharpe": -0.14,
+    "sortino": -0.14,
+    "avg_hold_days": 14.6,
+    "turnover_x_year": 31.79,
+    "invested_pct": 65.4,
+    "charges": 104295.84,
+    "slippage": 26242.05,
+    "years": 2.76,
+    "nifty_change_pct": 15.9,
+    "gross_return_pct": 7.29,
+    "gross_cagr_pct": 2.58,
+    "costs_pct_of_capital": 13.05,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 19.45,
+     "cagr_pct": 6.62,
+     "max_drawdown_pct": -15.43,
+     "from": "2024-03-15",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -3.411,
+     "cagr_pct": -1.25,
+     "max_drawdown_pct": -16.22,
+     "closed": 448,
+     "win_rate": 33.3,
+     "profit_factor": 0.97,
+     "sharpe": -0.06,
+     "gross_cagr_pct": 3.48
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 0.42,
+     "partial": true,
+     "benchmark_pct": 2.59
+    },
+    "2017": {
+     "book_pct": 6.68,
+     "partial": false,
+     "benchmark_pct": 30.27
+    },
+    "2018": {
+     "book_pct": -10.71,
+     "partial": false,
+     "benchmark_pct": 4.64
+    },
+    "2019": {
+     "book_pct": -0.67,
+     "partial": false,
+     "benchmark_pct": 13.48
+    },
+    "2020": {
+     "book_pct": 21.54,
+     "partial": false,
+     "benchmark_pct": 16.14
+    },
+    "2021": {
+     "book_pct": 18.57,
+     "partial": false,
+     "benchmark_pct": 25.59
+    },
+    "2022": {
+     "book_pct": -3.52,
+     "partial": false,
+     "benchmark_pct": 5.69
+    },
+    "2023": {
+     "book_pct": 14.24,
+     "partial": false,
+     "benchmark_pct": 21.3
+    },
+    "2024": {
+     "book_pct": 4.42,
+     "partial": false,
+     "benchmark_pct": 10.09
+    },
+    "2025": {
+     "book_pct": 0.65,
+     "partial": false,
+     "benchmark_pct": 11.88
+    },
+    "2026": {
+     "book_pct": -3.68,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -17.86,
+     "median_pct": 0.78,
+     "max_pct": 56.78,
+     "positive_share_pct": 55.1,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": -6.23,
+     "median_pct": 6.54,
+     "max_pct": 17.61,
+     "positive_share_pct": 87.2,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2018-08-23",
+     "trough": "2020-05-18",
+     "max_drawdown_pct": -23.51,
+     "recovered": "2020-12-09",
+     "days_to_recover": 839
+    },
+    "longest_under_water_days": 839
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 12,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 1636,
+    "partial_sells": 0,
+    "round_trips": 1636,
+    "sells_win_rate": 35.9,
+    "sells_profit_factor": 1.17
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 126.733,
+     "cagr_pct": 8.54,
+     "max_drawdown_pct": -14.96,
+     "closed": 1643,
+     "win_rate": 37.5,
+     "profit_factor": 1.41
+    },
+    "last_year": {
+     "return_pct": -10.638,
+     "cagr_pct": -10.48,
+     "max_drawdown_pct": -16.13,
+     "closed": 163,
+     "win_rate": 30.7,
+     "profit_factor": 0.69
+    }
+   },
+   "today_list": {
+    "10y": {
+     "return_pct": 111.987,
+     "cagr_pct": 7.81,
+     "max_drawdown_pct": -16.96,
+     "closed": 1637,
+     "win_rate": 37.4,
+     "profit_factor": 1.35
+    },
+    "pre_selection": {
+     "return_pct": 120.941,
+     "cagr_pct": 9.24,
+     "max_drawdown_pct": -16.96,
+     "closed": 1476,
+     "win_rate": 38.2,
+     "profit_factor": 1.41
+    }
+   },
+   "data_quality": {
+    "status": "point_in_time",
+    "label": "Point-in-time Nifty 50 (98.54% of member-days priced)",
+    "text": "the Nifty 50's members of each day since 23 Dec 2016 (Wikipedia's list of changes, three more from news reports, the Tata Motors demerger); 98.54% of member-days have prices. Missing: HDFC: merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo; TATAMTRDVR: merged into Tata Motors in 2024: no prices on Yahoo. Yahoo's prices adjusted for splits and dividends; a stock that left the index is still sold on its own rules; one whose prices end is sold at its last close."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_open",
+    "published": "close"
    }
   },
   "web-low-volatility": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 366.788,
-    "cagr_pct": 16.67,
-    "max_drawdown_pct": -30.55,
-    "closed": 485,
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 382.733,
+    "cagr_pct": 17.06,
+    "max_drawdown_pct": -30.81,
+    "closed": 22,
+    "sells": 484,
     "open": 30,
-    "trades_bought": 515,
-    "win_rate": 93.6,
-    "avg_win_pct": 79.98,
-    "avg_loss_pct": -11.75,
-    "payoff": 6.81,
-    "profit_factor": 17.24,
-    "sharpe": 1.21,
-    "sortino": 1.14,
-    "avg_hold_days": 1604.8,
+    "trades_bought": 514,
+    "win_rate": 81.8,
+    "avg_win_pct": 58.45,
+    "avg_loss_pct": -13.83,
+    "payoff": 4.23,
+    "profit_factor": 21.42,
+    "sharpe": 1.24,
+    "sortino": 1.16,
+    "avg_hold_days": 1414.5,
     "turnover_x_year": 0.53,
     "invested_pct": 99.0,
-    "charges": 23284.85,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "charges": 24170.93,
+    "slippage": 4425.18,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 385.59,
+    "gross_cagr_pct": 17.12,
+    "costs_pct_of_capital": 2.86,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 284.15,
+     "cagr_pct": 14.41,
+     "max_drawdown_pct": -30.63,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "benchmark2": {
+     "name": "Nifty 100 TRI",
+     "return_pct": 261.54,
+     "cagr_pct": 13.72,
+     "max_drawdown_pct": -37.92,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "index": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 284.15,
+     "cagr_pct": 14.41,
+     "max_drawdown_pct": -30.63,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "tracking_gap_cagr_pct": 2.65
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 93.4,
-    "cagr_pct": 17.82,
-    "max_drawdown_pct": -30.55,
-    "closed": 175,
+    "days": 997,
+    "return_pct": 106.789,
+    "cagr_pct": 19.8,
+    "max_drawdown_pct": -30.81,
+    "closed": 8,
+    "sells": 175,
     "open": 30,
     "trades_bought": 205,
-    "win_rate": 90.9,
-    "avg_win_pct": 52.88,
-    "avg_loss_pct": -13.08,
-    "payoff": 4.04,
-    "profit_factor": 9.17,
-    "sharpe": 1.14,
-    "sortino": 1.05,
-    "avg_hold_days": 735.9,
+    "win_rate": 75.0,
+    "avg_win_pct": 46.17,
+    "avg_loss_pct": -13.85,
+    "payoff": 3.33,
+    "profit_factor": 10.34,
+    "sharpe": 1.25,
+    "sortino": 1.14,
+    "avg_hold_days": 736.5,
     "turnover_x_year": 0.67,
     "invested_pct": 98.9,
-    "charges": 7032.86,
+    "charges": 7275.81,
+    "slippage": 1191.9,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 107.64,
+    "gross_cagr_pct": 19.93,
+    "costs_pct_of_capital": 0.85,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 86.3,
+     "cagr_pct": 16.72,
+     "max_drawdown_pct": -30.63,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "benchmark2": {
+     "name": "Nifty 100 TRI",
+     "return_pct": 81.43,
+     "cagr_pct": 15.95,
+     "max_drawdown_pct": -37.92,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "index": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 86.3,
+     "cagr_pct": 16.72,
+     "max_drawdown_pct": -30.63,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "tracking_gap_cagr_pct": 3.08
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": 133.332,
-    "cagr_pct": 18.69,
-    "max_drawdown_pct": -17.42,
-    "closed": 227,
+    "days": 1228,
+    "return_pct": 130.57,
+    "cagr_pct": 18.41,
+    "max_drawdown_pct": -17.62,
+    "closed": 10,
+    "sells": 224,
     "open": 30,
-    "trades_bought": 257,
-    "win_rate": 92.1,
-    "avg_win_pct": 73.55,
-    "avg_loss_pct": -9.37,
-    "payoff": 7.85,
-    "profit_factor": 28.39,
-    "sharpe": 1.52,
-    "sortino": 1.46,
-    "avg_hold_days": 814.5,
-    "turnover_x_year": 0.59,
+    "trades_bought": 254,
+    "win_rate": 70.0,
+    "avg_win_pct": 79.55,
+    "avg_loss_pct": -9.99,
+    "payoff": 7.96,
+    "profit_factor": 12.55,
+    "sharpe": 1.5,
+    "sortino": 1.45,
+    "avg_hold_days": 609.6,
+    "turnover_x_year": 0.57,
     "invested_pct": 98.1,
-    "charges": 9136.78,
+    "charges": 8804.79,
+    "slippage": 1394.42,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 131.59,
+    "gross_cagr_pct": 18.53,
+    "costs_pct_of_capital": 1.02,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 108.34,
+     "cagr_pct": 15.99,
+     "max_drawdown_pct": -18.06,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "benchmark2": {
+     "name": "Nifty 100 TRI",
+     "return_pct": 99.37,
+     "cagr_pct": 14.97,
+     "max_drawdown_pct": -17.22,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "index": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 108.34,
+     "cagr_pct": 15.99,
+     "max_drawdown_pct": -18.06,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "tracking_gap_cagr_pct": 2.42
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 384.604,
+    "cagr_pct": 19.24,
+    "max_drawdown_pct": -30.81,
+    "closed": 18,
+    "sells": 433,
+    "open": 30,
+    "trades_bought": 463,
+    "win_rate": 77.8,
+    "avg_win_pct": 64.1,
+    "avg_loss_pct": -13.83,
+    "payoff": 4.64,
+    "profit_factor": 14.65,
+    "sharpe": 1.37,
+    "sortino": 1.28,
+    "avg_hold_days": 1002.3,
+    "turnover_x_year": 0.52,
+    "invested_pct": 99.0,
+    "charges": 20208.13,
+    "slippage": 3574.78,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 386.98,
+    "gross_cagr_pct": 19.3,
+    "costs_pct_of_capital": 2.38,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 288.13,
+     "cagr_pct": 16.32,
+     "max_drawdown_pct": -30.63,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "benchmark2": {
+     "name": "Nifty 100 TRI",
+     "return_pct": 261.73,
+     "cagr_pct": 15.41,
+     "max_drawdown_pct": -37.92,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "index": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": 288.13,
+     "cagr_pct": 16.32,
+     "max_drawdown_pct": -30.63,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "tracking_gap_cagr_pct": 2.92
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": 1.249,
-    "cagr_pct": 1.23,
-    "max_drawdown_pct": -12.42,
-    "closed": 27,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -0.655,
+    "cagr_pct": -0.64,
+    "max_drawdown_pct": -12.49,
+    "closed": 4,
+    "sells": 31,
     "open": 30,
-    "trades_bought": 57,
-    "win_rate": 55.6,
-    "avg_win_pct": 8.58,
-    "avg_loss_pct": -8.26,
-    "payoff": 1.04,
-    "profit_factor": 0.35,
-    "sharpe": 0.16,
-    "sortino": 0.16,
-    "avg_hold_days": 173.5,
-    "turnover_x_year": 1.4,
-    "invested_pct": 95.9,
-    "charges": 2032.7,
+    "trades_bought": 61,
+    "win_rate": 25.0,
+    "avg_win_pct": 9.26,
+    "avg_loss_pct": -24.21,
+    "payoff": 0.38,
+    "profit_factor": 0.09,
+    "sharpe": 0.01,
+    "sortino": 0.01,
+    "avg_hold_days": 266.0,
+    "turnover_x_year": 1.49,
+    "invested_pct": 95.3,
+    "charges": 2187.04,
+    "slippage": 437.8,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": -0.39,
+    "gross_cagr_pct": -0.39,
+    "costs_pct_of_capital": 0.26,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": -1.03,
+     "cagr_pct": -1.0,
+     "max_drawdown_pct": -14.21,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "benchmark2": {
+     "name": "Nifty 100 TRI",
+     "return_pct": -0.05,
+     "cagr_pct": -0.05,
+     "max_drawdown_pct": -14.91,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "index": {
+     "name": "Nifty100 Low Volatility 30 TRI",
+     "return_pct": -1.03,
+     "cagr_pct": -1.0,
+     "max_drawdown_pct": -14.21,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "tracking_gap_cagr_pct": 0.36
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 1.97,
+     "partial": true,
+     "benchmark_pct": 1.81
+    },
+    "2017": {
+     "book_pct": 38.88,
+     "partial": false,
+     "benchmark_pct": 30.29
+    },
+    "2018": {
+     "book_pct": 5.17,
+     "partial": false,
+     "benchmark_pct": 7.38
+    },
+    "2019": {
+     "book_pct": 7.98,
+     "partial": false,
+     "benchmark_pct": 5.22
+    },
+    "2020": {
+     "book_pct": 28.58,
+     "partial": false,
+     "benchmark_pct": 24.31
+    },
+    "2021": {
+     "book_pct": 32.98,
+     "partial": false,
+     "benchmark_pct": 24.22
+    },
+    "2022": {
+     "book_pct": 6.16,
+     "partial": false,
+     "benchmark_pct": 1.99
+    },
+    "2023": {
+     "book_pct": 30.99,
+     "partial": false,
+     "benchmark_pct": 31.87
+    },
+    "2024": {
+     "book_pct": 17.46,
+     "partial": false,
+     "benchmark_pct": 12.38
+    },
+    "2025": {
+     "book_pct": 8.34,
+     "partial": false,
+     "benchmark_pct": 11.45
+    },
+    "2026": {
+     "book_pct": -0.8,
+     "partial": false,
+     "benchmark_pct": -1.47
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -24.08,
+     "median_pct": 12.37,
+     "max_pct": 85.08,
+     "positive_share_pct": 90.2,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": 0.88,
+     "median_pct": 18.95,
+     "max_pct": 36.33,
+     "positive_share_pct": 100.0,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2020-01-17",
+     "trough": "2020-03-23",
+     "max_drawdown_pct": -30.81,
+     "recovered": "2020-07-28",
+     "days_to_recover": 193
+    },
+    "longest_under_water_days": 816
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 5,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 484,
+    "partial_sells": 462,
+    "round_trips": 22,
+    "sells_win_rate": 94.0,
+    "sells_profit_factor": 27.85
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 366.788,
+     "cagr_pct": 16.67,
+     "max_drawdown_pct": -30.55,
+     "closed": 485,
+     "win_rate": 93.6,
+     "profit_factor": 17.24
+    },
+    "last_year": {
+     "return_pct": 1.249,
+     "cagr_pct": 1.23,
+     "max_drawdown_pct": -12.42,
+     "closed": 27,
+     "win_rate": 55.6,
+     "profit_factor": 0.35
+    }
+   },
+   "data_quality": {
+    "status": "biased",
+    "label": "Survivorship-biased replication",
+    "text": "today's Nifty 100 / 200 list stands for every past review (no past lists here), the F&O rule is not checked and the weights are not free-float based: the trial's replication is a method check only. The result shown is the index's own total-return series (NSE Indices)."
+   },
+   "result_basis": "index",
+   "fills": {
+    "realistic": "effective_day_close",
+    "published": null
    },
    "published": {
     "source": "NSE Indices, Nifty100 Low Volatility 30 factsheet",
@@ -523,197 +2056,800 @@
   "web-supertrend": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 205.921,
-    "cagr_pct": 11.84,
-    "max_drawdown_pct": -19.83,
-    "closed": 89,
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 141.8,
+    "cagr_pct": 9.23,
+    "max_drawdown_pct": -18.79,
+    "closed": 95,
+    "sells": 95,
     "open": 10,
-    "trades_bought": 99,
-    "win_rate": 57.3,
-    "avg_win_pct": 47.91,
-    "avg_loss_pct": -10.83,
-    "payoff": 4.42,
-    "profit_factor": 5.94,
-    "sharpe": 1.11,
-    "sortino": 1.06,
-    "avg_hold_days": 352.6,
-    "turnover_x_year": 0.93,
-    "invested_pct": 57.4,
-    "charges": 24300.84,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "trades_bought": 105,
+    "win_rate": 49.5,
+    "avg_win_pct": 41.61,
+    "avg_loss_pct": -11.66,
+    "payoff": 3.57,
+    "profit_factor": 3.49,
+    "sharpe": 0.83,
+    "sortino": 0.79,
+    "avg_hold_days": 328.2,
+    "turnover_x_year": 1.29,
+    "invested_pct": 71.7,
+    "charges": 24943.38,
+    "slippage": 6334.03,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 144.93,
+    "gross_cagr_pct": 9.37,
+    "costs_pct_of_capital": 3.13,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 259.85,
+     "cagr_pct": 13.66,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": 140.89,
+     "cagr_pct": 9.19,
+     "max_drawdown_pct": -19.46,
+     "closed": 95,
+     "win_rate": 50.5,
+     "profit_factor": 3.44,
+     "sharpe": 0.83,
+     "gross_cagr_pct": 9.33
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 95.445,
-    "cagr_pct": 18.13,
-    "max_drawdown_pct": -19.83,
-    "closed": 33,
+    "days": 997,
+    "return_pct": 39.767,
+    "cagr_pct": 8.68,
+    "max_drawdown_pct": -18.79,
+    "closed": 38,
+    "sells": 38,
     "open": 10,
-    "trades_bought": 43,
-    "win_rate": 57.6,
-    "avg_win_pct": 39.34,
-    "avg_loss_pct": -12.16,
-    "payoff": 3.24,
-    "profit_factor": 4.36,
-    "sharpe": 1.34,
-    "sortino": 1.31,
-    "avg_hold_days": 324.1,
-    "turnover_x_year": 1.34,
-    "invested_pct": 73.4,
-    "charges": 9586.0,
+    "trades_bought": 48,
+    "win_rate": 39.5,
+    "avg_win_pct": 21.19,
+    "avg_loss_pct": -13.97,
+    "payoff": 1.52,
+    "profit_factor": 0.97,
+    "sharpe": 0.73,
+    "sortino": 0.72,
+    "avg_hold_days": 258.5,
+    "turnover_x_year": 1.83,
+    "invested_pct": 84.6,
+    "charges": 10078.06,
+    "slippage": 2537.24,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 41.03,
+    "gross_cagr_pct": 8.93,
+    "costs_pct_of_capital": 1.26,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 84.3,
+     "cagr_pct": 16.41,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "published_fill": {
+     "return_pct": 39.542,
+     "cagr_pct": 8.64,
+     "max_drawdown_pct": -19.46,
+     "closed": 38,
+     "win_rate": 39.5,
+     "profit_factor": 0.93,
+     "sharpe": 0.72,
+     "gross_cagr_pct": 8.88
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": 99.006,
-    "cagr_pct": 14.93,
-    "max_drawdown_pct": -17.21,
+    "days": 1228,
+    "return_pct": 106.491,
+    "cagr_pct": 15.79,
+    "max_drawdown_pct": -17.32,
     "closed": 30,
-    "open": 9,
-    "trades_bought": 39,
-    "win_rate": 46.7,
-    "avg_win_pct": 63.71,
-    "avg_loss_pct": -12.78,
-    "payoff": 4.98,
-    "profit_factor": 3.98,
-    "sharpe": 1.19,
-    "sortino": 1.13,
-    "avg_hold_days": 335.8,
+    "sells": 30,
+    "open": 10,
+    "trades_bought": 40,
+    "win_rate": 43.3,
+    "avg_win_pct": 68.29,
+    "avg_loss_pct": -12.66,
+    "payoff": 5.39,
+    "profit_factor": 4.17,
+    "sharpe": 1.23,
+    "sortino": 1.16,
+    "avg_hold_days": 319.0,
     "turnover_x_year": 1.04,
-    "invested_pct": 73.2,
-    "charges": 8179.73,
+    "invested_pct": 72.2,
+    "charges": 8399.3,
+    "slippage": 2132.09,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 107.54,
+    "gross_cagr_pct": 15.93,
+    "costs_pct_of_capital": 1.05,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 97.69,
+     "cagr_pct": 14.77,
+     "max_drawdown_pct": -16.44,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 106.779,
+     "cagr_pct": 15.83,
+     "max_drawdown_pct": -16.42,
+     "closed": 30,
+     "win_rate": 46.7,
+     "profit_factor": 4.25,
+     "sharpe": 1.23,
+     "gross_cagr_pct": 15.96
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 145.008,
+    "cagr_pct": 10.51,
+    "max_drawdown_pct": -18.79,
+    "closed": 78,
+    "sells": 78,
+    "open": 10,
+    "trades_bought": 88,
+    "win_rate": 51.3,
+    "avg_win_pct": 46.07,
+    "avg_loss_pct": -12.99,
+    "payoff": 3.55,
+    "profit_factor": 3.73,
+    "sharpe": 0.9,
+    "sortino": 0.85,
+    "avg_hold_days": 339.0,
+    "turnover_x_year": 1.28,
+    "invested_pct": 75.6,
+    "charges": 20904.03,
+    "slippage": 5315.62,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 147.63,
+    "gross_cagr_pct": 10.64,
+    "costs_pct_of_capital": 2.62,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 264.34,
+     "cagr_pct": 15.5,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 144.005,
+     "cagr_pct": 10.46,
+     "max_drawdown_pct": -19.46,
+     "closed": 78,
+     "win_rate": 51.3,
+     "profit_factor": 3.7,
+     "sharpe": 0.89,
+     "gross_cagr_pct": 10.59
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": -5.207,
-    "cagr_pct": -5.13,
-    "max_drawdown_pct": -13.0,
-    "closed": 13,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -1.128,
+    "cagr_pct": -1.11,
+    "max_drawdown_pct": -11.78,
+    "closed": 11,
+    "sells": 11,
     "open": 10,
-    "trades_bought": 23,
-    "win_rate": 15.4,
-    "avg_win_pct": 4.35,
-    "avg_loss_pct": -9.47,
-    "payoff": 0.46,
-    "profit_factor": 0.09,
-    "sharpe": -0.44,
-    "sortino": -0.41,
-    "avg_hold_days": 131.2,
-    "turnover_x_year": 3.27,
-    "invested_pct": 78.5,
-    "charges": 3941.93,
+    "trades_bought": 21,
+    "win_rate": 18.2,
+    "avg_win_pct": 5.44,
+    "avg_loss_pct": -8.4,
+    "payoff": 0.65,
+    "profit_factor": 0.15,
+    "sharpe": -0.05,
+    "sortino": -0.05,
+    "avg_hold_days": 133.6,
+    "turnover_x_year": 2.98,
+    "invested_pct": 75.3,
+    "charges": 3617.39,
+    "slippage": 909.02,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": -0.68,
+    "gross_cagr_pct": -0.66,
+    "costs_pct_of_capital": 0.45,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -1.269,
+     "cagr_pct": -1.25,
+     "max_drawdown_pct": -11.8,
+     "closed": 11,
+     "win_rate": 18.2,
+     "profit_factor": 0.11,
+     "sharpe": -0.07,
+     "gross_cagr_pct": -0.8
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 0.0,
+     "partial": true,
+     "benchmark_pct": 2.59
+    },
+    "2017": {
+     "book_pct": 22.63,
+     "partial": false,
+     "benchmark_pct": 30.27
+    },
+    "2018": {
+     "book_pct": -7.29,
+     "partial": false,
+     "benchmark_pct": 4.64
+    },
+    "2019": {
+     "book_pct": 1.71,
+     "partial": false,
+     "benchmark_pct": 13.48
+    },
+    "2020": {
+     "book_pct": 20.88,
+     "partial": false,
+     "benchmark_pct": 16.14
+    },
+    "2021": {
+     "book_pct": 9.84,
+     "partial": false,
+     "benchmark_pct": 25.59
+    },
+    "2022": {
+     "book_pct": 0.06,
+     "partial": false,
+     "benchmark_pct": 5.69
+    },
+    "2023": {
+     "book_pct": 31.81,
+     "partial": false,
+     "benchmark_pct": 21.3
+    },
+    "2024": {
+     "book_pct": 18.83,
+     "partial": false,
+     "benchmark_pct": 10.09
+    },
+    "2025": {
+     "book_pct": 3.09,
+     "partial": false,
+     "benchmark_pct": 11.88
+    },
+    "2026": {
+     "book_pct": -2.52,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -11.95,
+     "median_pct": 4.76,
+     "max_pct": 56.93,
+     "positive_share_pct": 74.0,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": 0.33,
+     "median_pct": 11.36,
+     "max_pct": 20.67,
+     "positive_share_pct": 100.0,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2018-09-07",
+     "trough": "2020-03-19",
+     "max_drawdown_pct": -18.79,
+     "recovered": "2020-08-05",
+     "days_to_recover": 698
+    },
+    "longest_under_water_days": 816
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 10,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 95,
+    "partial_sells": 0,
+    "round_trips": 95,
+    "sells_win_rate": 49.5,
+    "sells_profit_factor": 3.49
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 205.921,
+     "cagr_pct": 11.84,
+     "max_drawdown_pct": -19.83,
+     "closed": 89,
+     "win_rate": 57.3,
+     "profit_factor": 5.94
+    },
+    "last_year": {
+     "return_pct": -5.207,
+     "cagr_pct": -5.13,
+     "max_drawdown_pct": -13.0,
+     "closed": 13,
+     "win_rate": 15.4,
+     "profit_factor": 0.09
+    }
+   },
+   "today_list": {
+    "10y": {
+     "return_pct": 200.135,
+     "cagr_pct": 11.62,
+     "max_drawdown_pct": -22.23,
+     "closed": 87,
+     "win_rate": 57.5,
+     "profit_factor": 5.9
+    },
+    "pre_selection": {
+     "return_pct": 202.231,
+     "cagr_pct": 13.12,
+     "max_drawdown_pct": -22.23,
+     "closed": 69,
+     "win_rate": 60.9,
+     "profit_factor": 6.62
+    }
+   },
+   "data_quality": {
+    "status": "point_in_time",
+    "label": "Point-in-time Nifty 50 (98.54% of member-days priced)",
+    "text": "the Nifty 50's members of each day since 23 Dec 2016 (Wikipedia's list of changes, three more from news reports, the Tata Motors demerger); 98.54% of member-days have prices. Missing: HDFC: merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo; TATAMTRDVR: merged into Tata Motors in 2024: no prices on Yahoo. Yahoo's prices adjusted for splits and dividends; a stock that left the index is still sold on its own rules; one whose prices end is sold at its last close."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_open",
+    "published": "close"
    }
   },
   "web-nse-momentum": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 1529.832,
-    "cagr_pct": 32.22,
-    "max_drawdown_pct": -36.87,
-    "closed": 537,
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 1101.526,
+    "cagr_pct": 28.24,
+    "max_drawdown_pct": -36.82,
+    "closed": 273,
+    "sells": 482,
     "open": 30,
-    "trades_bought": 567,
-    "win_rate": 76.4,
-    "avg_win_pct": 85.2,
-    "avg_loss_pct": -13.32,
-    "payoff": 6.4,
-    "profit_factor": 3.99,
-    "sharpe": 1.51,
-    "sortino": 1.37,
-    "avg_hold_days": 316.2,
-    "turnover_x_year": 2.29,
-    "invested_pct": 99.3,
-    "charges": 189879.26,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "trades_bought": 512,
+    "win_rate": 60.4,
+    "avg_win_pct": 52.25,
+    "avg_loss_pct": -13.74,
+    "payoff": 3.8,
+    "profit_factor": 3.46,
+    "sharpe": 1.37,
+    "sortino": 1.2,
+    "avg_hold_days": 345.8,
+    "turnover_x_year": 2.25,
+    "invested_pct": 94.1,
+    "charges": 139477.17,
+    "slippage": 35565.37,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 1119.03,
+    "gross_cagr_pct": 28.41,
+    "costs_pct_of_capital": 17.5,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 393.26,
+     "cagr_pct": 17.31,
+     "max_drawdown_pct": -33.96,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "benchmark2": {
+     "name": "Nifty 200 TRI",
+     "return_pct": 278.45,
+     "cagr_pct": 14.24,
+     "max_drawdown_pct": -38.03,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "index": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 393.26,
+     "cagr_pct": 17.31,
+     "max_drawdown_pct": -33.96,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "tracking_gap_cagr_pct": 10.93
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 208.431,
-    "cagr_pct": 32.32,
-    "max_drawdown_pct": -36.87,
-    "closed": 236,
+    "days": 997,
+    "return_pct": 128.449,
+    "cagr_pct": 22.8,
+    "max_drawdown_pct": -36.82,
+    "closed": 91,
+    "sells": 181,
     "open": 30,
-    "trades_bought": 266,
-    "win_rate": 81.8,
-    "avg_win_pct": 43.82,
-    "avg_loss_pct": -11.97,
-    "payoff": 3.66,
-    "profit_factor": 6.24,
-    "sharpe": 1.56,
-    "sortino": 1.41,
-    "avg_hold_days": 302.5,
-    "turnover_x_year": 2.52,
-    "invested_pct": 98.6,
-    "charges": 23991.59,
+    "trades_bought": 211,
+    "win_rate": 60.4,
+    "avg_win_pct": 26.59,
+    "avg_loss_pct": -11.9,
+    "payoff": 2.23,
+    "profit_factor": 3.35,
+    "sharpe": 1.21,
+    "sortino": 1.01,
+    "avg_hold_days": 361.5,
+    "turnover_x_year": 2.12,
+    "invested_pct": 85.9,
+    "charges": 15614.19,
+    "slippage": 3417.29,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 130.35,
+    "gross_cagr_pct": 23.07,
+    "costs_pct_of_capital": 1.9,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 111.28,
+     "cagr_pct": 20.43,
+     "max_drawdown_pct": -33.96,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "benchmark2": {
+     "name": "Nifty 200 TRI",
+     "return_pct": 78.73,
+     "cagr_pct": 15.52,
+     "max_drawdown_pct": -38.03,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "index": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 111.28,
+     "cagr_pct": 20.43,
+     "max_drawdown_pct": -33.96,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "tracking_gap_cagr_pct": 2.37
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": 409.62,
+    "days": 1228,
+    "return_pct": 409.614,
     "cagr_pct": 39.01,
     "max_drawdown_pct": -29.0,
-    "closed": 245,
+    "closed": 143,
+    "sells": 245,
     "open": 30,
     "trades_bought": 275,
-    "win_rate": 76.3,
-    "avg_win_pct": 103.27,
-    "avg_loss_pct": -15.65,
-    "payoff": 6.6,
-    "profit_factor": 4.9,
+    "win_rate": 66.4,
+    "avg_win_pct": 55.09,
+    "avg_loss_pct": -16.97,
+    "payoff": 3.25,
+    "profit_factor": 4.22,
     "sharpe": 1.72,
-    "sortino": 1.55,
-    "avg_hold_days": 302.8,
-    "turnover_x_year": 2.18,
-    "invested_pct": 99.0,
-    "charges": 40919.07,
+    "sortino": 1.54,
+    "avg_hold_days": 317.5,
+    "turnover_x_year": 2.17,
+    "invested_pct": 99.1,
+    "charges": 40918.61,
+    "slippage": 9974.87,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 414.7,
+    "gross_cagr_pct": 39.33,
+    "costs_pct_of_capital": 5.09,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 140.95,
+     "cagr_pct": 19.45,
+     "max_drawdown_pct": -31.56,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "benchmark2": {
+     "name": "Nifty 200 TRI",
+     "return_pct": 111.0,
+     "cagr_pct": 16.29,
+     "max_drawdown_pct": -17.8,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "index": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 140.95,
+     "cagr_pct": 19.45,
+     "max_drawdown_pct": -31.56,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "tracking_gap_cagr_pct": 19.56
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 1076.045,
+    "cagr_pct": 31.63,
+    "max_drawdown_pct": -36.82,
+    "closed": 234,
+    "sells": 426,
+    "open": 30,
+    "trades_bought": 456,
+    "win_rate": 64.5,
+    "avg_win_pct": 54.48,
+    "avg_loss_pct": -14.81,
+    "payoff": 3.68,
+    "profit_factor": 4.51,
+    "sharpe": 1.5,
+    "sortino": 1.31,
+    "avg_hold_days": 357.5,
+    "turnover_x_year": 2.12,
+    "invested_pct": 93.5,
+    "charges": 102606.46,
+    "slippage": 25851.66,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 1088.89,
+    "gross_cagr_pct": 31.78,
+    "costs_pct_of_capital": 12.85,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 409.09,
+     "cagr_pct": 19.89,
+     "max_drawdown_pct": -33.96,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "benchmark2": {
+     "name": "Nifty 200 TRI",
+     "return_pct": 277.13,
+     "cagr_pct": 15.95,
+     "max_drawdown_pct": -38.03,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "index": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": 409.09,
+     "cagr_pct": 19.89,
+     "max_drawdown_pct": -33.96,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "tracking_gap_cagr_pct": 11.74
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": 2.291,
-    "cagr_pct": 2.26,
-    "max_drawdown_pct": -13.85,
-    "closed": 52,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": 1.949,
+    "cagr_pct": 1.91,
+    "max_drawdown_pct": -13.86,
+    "closed": 39,
+    "sells": 52,
     "open": 30,
     "trades_bought": 82,
-    "win_rate": 40.4,
-    "avg_win_pct": 9.48,
-    "avg_loss_pct": -6.56,
-    "payoff": 1.45,
-    "profit_factor": 0.49,
-    "sharpe": 0.21,
-    "sortino": 0.2,
-    "avg_hold_days": 101.6,
+    "win_rate": 33.3,
+    "avg_win_pct": 5.71,
+    "avg_loss_pct": -7.23,
+    "payoff": 0.79,
+    "profit_factor": 0.35,
+    "sharpe": 0.2,
+    "sortino": 0.18,
+    "avg_hold_days": 112.8,
     "turnover_x_year": 3.55,
-    "invested_pct": 95.6,
-    "charges": 4924.43,
+    "invested_pct": 95.7,
+    "charges": 4927.59,
+    "slippage": 1087.37,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": 2.55,
+    "gross_cagr_pct": 2.5,
+    "costs_pct_of_capital": 0.6,
+    "fill": "effective_day_close",
+    "benchmark": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": -3.11,
+     "cagr_pct": -3.03,
+     "max_drawdown_pct": -15.18,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "benchmark2": {
+     "name": "Nifty 200 TRI",
+     "return_pct": 0.35,
+     "cagr_pct": 0.34,
+     "max_drawdown_pct": -14.76,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "index": {
+     "name": "Nifty200 Momentum 30 TRI",
+     "return_pct": -3.11,
+     "cagr_pct": -3.03,
+     "max_drawdown_pct": -15.18,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "tracking_gap_cagr_pct": 4.94
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 0.0,
+     "partial": true,
+     "benchmark_pct": 2.9
+    },
+    "2017": {
+     "book_pct": 25.67,
+     "partial": false,
+     "benchmark_pct": 57.46
+    },
+    "2018": {
+     "book_pct": 3.32,
+     "partial": false,
+     "benchmark_pct": -1.66
+    },
+    "2019": {
+     "book_pct": 12.32,
+     "partial": false,
+     "benchmark_pct": 10.55
+    },
+    "2020": {
+     "book_pct": 56.64,
+     "partial": false,
+     "benchmark_pct": 19.95
+    },
+    "2021": {
+     "book_pct": 103.19,
+     "partial": false,
+     "benchmark_pct": 53.81
+    },
+    "2022": {
+     "book_pct": 8.99,
+     "partial": false,
+     "benchmark_pct": -5.45
+    },
+    "2023": {
+     "book_pct": 56.59,
+     "partial": false,
+     "benchmark_pct": 41.71
+    },
+    "2024": {
+     "book_pct": 48.21,
+     "partial": false,
+     "benchmark_pct": 21.33
+    },
+    "2025": {
+     "book_pct": -0.63,
+     "partial": false,
+     "benchmark_pct": -4.57
+    },
+    "2026": {
+     "book_pct": 2.98,
+     "partial": false,
+     "benchmark_pct": -2.17
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -24.6,
+     "median_pct": 22.24,
+     "max_pct": 183.45,
+     "positive_share_pct": 88.0,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": 0.36,
+     "median_pct": 39.89,
+     "max_pct": 66.44,
+     "positive_share_pct": 100.0,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2020-02-20",
+     "trough": "2020-03-23",
+     "max_drawdown_pct": -36.82,
+     "recovered": "2020-07-20",
+     "days_to_recover": 151
+    },
+    "longest_under_water_days": 894
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 5,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 482,
+    "partial_sells": 209,
+    "round_trips": 273,
+    "sells_win_rate": 73.4,
+    "sells_profit_factor": 3.91
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 1529.832,
+     "cagr_pct": 32.22,
+     "max_drawdown_pct": -36.87,
+     "closed": 537,
+     "win_rate": 76.4,
+     "profit_factor": 3.99
+    },
+    "last_year": {
+     "return_pct": 2.291,
+     "cagr_pct": 2.26,
+     "max_drawdown_pct": -13.85,
+     "closed": 52,
+     "win_rate": 40.4,
+     "profit_factor": 0.49
+    }
+   },
+   "data_quality": {
+    "status": "biased",
+    "label": "Survivorship-biased replication",
+    "text": "today's Nifty 100 / 200 list stands for every past review (no past lists here), the F&O rule is not checked and the weights are not free-float based: the trial's replication is a method check only. The result shown is the index's own total-return series (NSE Indices)."
+   },
+   "result_basis": "index",
+   "fills": {
+    "realistic": "effective_day_close",
+    "published": null
    },
    "published": {
     "source": "NSE Indices, Nifty200 Momentum 30 factsheet",
@@ -728,321 +2864,1325 @@
   "web-ema-20-50": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 231.212,
-    "cagr_pct": 12.73,
-    "max_drawdown_pct": -19.59,
-    "closed": 317,
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 121.709,
+    "cagr_pct": 8.29,
+    "max_drawdown_pct": -28.97,
+    "closed": 346,
+    "sells": 346,
     "open": 10,
-    "trades_bought": 327,
-    "win_rate": 39.7,
-    "avg_win_pct": 27.04,
-    "avg_loss_pct": -6.03,
-    "payoff": 4.49,
-    "profit_factor": 2.96,
-    "sharpe": 1.3,
-    "sortino": 1.29,
-    "avg_hold_days": 102.0,
-    "turnover_x_year": 2.98,
-    "invested_pct": 55.3,
-    "charges": 78556.29,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "trades_bought": 356,
+    "win_rate": 35.0,
+    "avg_win_pct": 20.89,
+    "avg_loss_pct": -6.08,
+    "payoff": 3.44,
+    "profit_factor": 1.84,
+    "sharpe": 0.82,
+    "sortino": 0.8,
+    "avg_hold_days": 91.5,
+    "turnover_x_year": 4.34,
+    "invested_pct": 67.0,
+    "charges": 84069.67,
+    "slippage": 21213.29,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 132.24,
+    "gross_cagr_pct": 8.79,
+    "costs_pct_of_capital": 10.53,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 259.85,
+     "cagr_pct": 13.66,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": 122.669,
+     "cagr_pct": 8.34,
+     "max_drawdown_pct": -26.74,
+     "closed": 346,
+     "win_rate": 33.8,
+     "profit_factor": 1.87,
+     "sharpe": 0.83,
+     "gross_cagr_pct": 8.84
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 85.434,
-    "cagr_pct": 16.6,
-    "max_drawdown_pct": -19.59,
-    "closed": 123,
+    "days": 997,
+    "return_pct": 38.367,
+    "cagr_pct": 8.41,
+    "max_drawdown_pct": -28.97,
+    "closed": 145,
+    "sells": 145,
     "open": 10,
-    "trades_bought": 133,
-    "win_rate": 41.5,
-    "avg_win_pct": 19.14,
-    "avg_loss_pct": -6.47,
-    "payoff": 2.96,
-    "profit_factor": 2.09,
-    "sharpe": 1.41,
-    "sortino": 1.4,
-    "avg_hold_days": 97.2,
-    "turnover_x_year": 4.38,
-    "invested_pct": 71.4,
-    "charges": 30906.79,
+    "trades_bought": 155,
+    "win_rate": 31.7,
+    "avg_win_pct": 15.52,
+    "avg_loss_pct": -6.27,
+    "payoff": 2.47,
+    "profit_factor": 1.14,
+    "sharpe": 0.74,
+    "sortino": 0.74,
+    "avg_hold_days": 80.7,
+    "turnover_x_year": 6.2,
+    "invested_pct": 80.9,
+    "charges": 35594.98,
+    "slippage": 8968.66,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 42.82,
+    "gross_cagr_pct": 9.27,
+    "costs_pct_of_capital": 4.46,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 84.3,
+     "cagr_pct": 16.41,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "published_fill": {
+     "return_pct": 41.518,
+     "cagr_pct": 9.02,
+     "max_drawdown_pct": -26.74,
+     "closed": 145,
+     "win_rate": 32.4,
+     "profit_factor": 1.2,
+     "sharpe": 0.8,
+     "gross_cagr_pct": 9.87
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": 144.019,
-    "cagr_pct": 19.77,
-    "max_drawdown_pct": -16.48,
-    "closed": 150,
-    "open": 9,
-    "trades_bought": 159,
-    "win_rate": 34.0,
-    "avg_win_pct": 37.56,
-    "avg_loss_pct": -5.86,
-    "payoff": 6.41,
-    "profit_factor": 3.35,
-    "sharpe": 1.49,
-    "sortino": 1.45,
-    "avg_hold_days": 100.9,
-    "turnover_x_year": 3.75,
-    "invested_pct": 70.1,
-    "charges": 37405.01,
+    "days": 1228,
+    "return_pct": 75.401,
+    "cagr_pct": 12.03,
+    "max_drawdown_pct": -21.96,
+    "closed": 157,
+    "sells": 157,
+    "open": 10,
+    "trades_bought": 167,
+    "win_rate": 33.8,
+    "avg_win_pct": 23.85,
+    "avg_loss_pct": -5.85,
+    "payoff": 4.07,
+    "profit_factor": 2.09,
+    "sharpe": 1.04,
+    "sortino": 0.98,
+    "avg_hold_days": 94.2,
+    "turnover_x_year": 4.81,
+    "invested_pct": 77.3,
+    "charges": 38522.2,
+    "slippage": 9718.73,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 80.22,
+    "gross_cagr_pct": 12.66,
+    "costs_pct_of_capital": 4.82,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 97.69,
+     "cagr_pct": 14.77,
+     "max_drawdown_pct": -16.44,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 72.311,
+     "cagr_pct": 11.63,
+     "max_drawdown_pct": -22.9,
+     "closed": 157,
+     "win_rate": 31.8,
+     "profit_factor": 2.02,
+     "sharpe": 1.0,
+     "gross_cagr_pct": 12.27
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 125.612,
+    "cagr_pct": 9.5,
+    "max_drawdown_pct": -28.97,
+    "closed": 306,
+    "sells": 306,
+    "open": 10,
+    "trades_bought": 316,
+    "win_rate": 34.6,
+    "avg_win_pct": 22.55,
+    "avg_loss_pct": -6.12,
+    "payoff": 3.69,
+    "profit_factor": 1.95,
+    "sharpe": 0.9,
+    "sortino": 0.88,
+    "avg_hold_days": 92.2,
+    "turnover_x_year": 4.48,
+    "invested_pct": 70.1,
+    "charges": 74634.95,
+    "slippage": 18838.3,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 134.96,
+    "gross_cagr_pct": 9.99,
+    "costs_pct_of_capital": 9.35,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 264.34,
+     "cagr_pct": 15.5,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 125.649,
+     "cagr_pct": 9.5,
+     "max_drawdown_pct": -26.74,
+     "closed": 306,
+     "win_rate": 34.0,
+     "profit_factor": 1.96,
+     "sharpe": 0.91,
+     "gross_cagr_pct": 9.99
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": -4.206,
-    "cagr_pct": -4.14,
-    "max_drawdown_pct": -14.29,
-    "closed": 35,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -5.984,
+    "cagr_pct": -5.88,
+    "max_drawdown_pct": -15.68,
+    "closed": 36,
+    "sells": 36,
     "open": 10,
-    "trades_bought": 45,
-    "win_rate": 28.6,
-    "avg_win_pct": 4.04,
-    "avg_loss_pct": -5.42,
-    "payoff": 0.75,
-    "profit_factor": 0.3,
-    "sharpe": -0.27,
-    "sortino": -0.27,
-    "avg_hold_days": 61.7,
-    "turnover_x_year": 7.56,
-    "invested_pct": 76.2,
-    "charges": 8957.05,
+    "trades_bought": 46,
+    "win_rate": 27.8,
+    "avg_win_pct": 3.22,
+    "avg_loss_pct": -5.7,
+    "payoff": 0.56,
+    "profit_factor": 0.22,
+    "sharpe": -0.4,
+    "sortino": -0.39,
+    "avg_hold_days": 60.1,
+    "turnover_x_year": 7.66,
+    "invested_pct": 76.8,
+    "charges": 9034.2,
+    "slippage": 2264.02,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": -4.85,
+    "gross_cagr_pct": -4.76,
+    "costs_pct_of_capital": 1.13,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -4.905,
+     "cagr_pct": -4.82,
+     "max_drawdown_pct": -14.67,
+     "closed": 36,
+     "win_rate": 25.0,
+     "profit_factor": 0.27,
+     "sharpe": -0.32,
+     "gross_cagr_pct": -3.7
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": -0.05,
+     "partial": true,
+     "benchmark_pct": 2.59
+    },
+    "2017": {
+     "book_pct": 27.02,
+     "partial": false,
+     "benchmark_pct": 30.27
+    },
+    "2018": {
+     "book_pct": -1.42,
+     "partial": false,
+     "benchmark_pct": 4.64
+    },
+    "2019": {
+     "book_pct": -6.24,
+     "partial": false,
+     "benchmark_pct": 13.48
+    },
+    "2020": {
+     "book_pct": 17.92,
+     "partial": false,
+     "benchmark_pct": 16.14
+    },
+    "2021": {
+     "book_pct": 18.06,
+     "partial": false,
+     "benchmark_pct": 25.59
+    },
+    "2022": {
+     "book_pct": 0.87,
+     "partial": false,
+     "benchmark_pct": 5.69
+    },
+    "2023": {
+     "book_pct": 21.42,
+     "partial": false,
+     "benchmark_pct": 21.3
+    },
+    "2024": {
+     "book_pct": 10.09,
+     "partial": false,
+     "benchmark_pct": 10.09
+    },
+    "2025": {
+     "book_pct": 3.56,
+     "partial": false,
+     "benchmark_pct": 11.88
+    },
+    "2026": {
+     "book_pct": -2.8,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -24.55,
+     "median_pct": 3.65,
+     "max_pct": 56.58,
+     "positive_share_pct": 66.3,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": -3.29,
+     "median_pct": 10.58,
+     "max_pct": 18.97,
+     "positive_share_pct": 93.4,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2018-08-31",
+     "trough": "2020-05-18",
+     "max_drawdown_pct": -28.97,
+     "recovered": "2020-12-17",
+     "days_to_recover": 839
+    },
+    "longest_under_water_days": 839
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 10,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 346,
+    "partial_sells": 0,
+    "round_trips": 346,
+    "sells_win_rate": 35.0,
+    "sells_profit_factor": 1.84
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 231.212,
+     "cagr_pct": 12.73,
+     "max_drawdown_pct": -19.59,
+     "closed": 317,
+     "win_rate": 39.7,
+     "profit_factor": 2.96
+    },
+    "last_year": {
+     "return_pct": -4.206,
+     "cagr_pct": -4.14,
+     "max_drawdown_pct": -14.29,
+     "closed": 35,
+     "win_rate": 28.6,
+     "profit_factor": 0.3
+    }
+   },
+   "today_list": {
+    "10y": {
+     "return_pct": 233.92,
+     "cagr_pct": 12.82,
+     "max_drawdown_pct": -21.14,
+     "closed": 313,
+     "win_rate": 40.3,
+     "profit_factor": 2.94
+    },
+    "pre_selection": {
+     "return_pct": 236.493,
+     "cagr_pct": 14.49,
+     "max_drawdown_pct": -21.14,
+     "closed": 274,
+     "win_rate": 40.9,
+     "profit_factor": 3.21
+    }
+   },
+   "data_quality": {
+    "status": "point_in_time",
+    "label": "Point-in-time Nifty 50 (98.54% of member-days priced)",
+    "text": "the Nifty 50's members of each day since 23 Dec 2016 (Wikipedia's list of changes, three more from news reports, the Tata Motors demerger); 98.54% of member-days have prices. Missing: HDFC: merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo; TATAMTRDVR: merged into Tata Motors in 2024: no prices on Yahoo. Yahoo's prices adjusted for splits and dividends; a stock that left the index is still sold on its own rules; one whose prices end is sold at its last close."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_open",
+    "published": "close"
    }
   },
   "web-williams-r2": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 9.928,
-    "cagr_pct": 0.95,
-    "max_drawdown_pct": -27.89,
-    "closed": 4272,
-    "open": 10,
-    "trades_bought": 4282,
-    "win_rate": 60.8,
-    "avg_win_pct": 1.9,
-    "avg_loss_pct": -2.87,
-    "payoff": 0.66,
-    "profit_factor": 1.02,
-    "sharpe": 0.14,
-    "sortino": 0.14,
-    "avg_hold_days": 5.7,
-    "turnover_x_year": 75.6,
-    "invested_pct": 58.3,
-    "charges": 1012738.63,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": -39.805,
+    "cagr_pct": -4.95,
+    "max_drawdown_pct": -51.63,
+    "closed": 4078,
+    "sells": 4078,
+    "open": 8,
+    "trades_bought": 4086,
+    "win_rate": 55.6,
+    "avg_win_pct": 1.89,
+    "avg_loss_pct": -3.12,
+    "payoff": 0.6,
+    "profit_factor": 0.91,
+    "sharpe": -0.24,
+    "sortino": -0.22,
+    "avg_hold_days": 5.8,
+    "turnover_x_year": 92.34,
+    "invested_pct": 72.3,
+    "charges": 863547.43,
+    "slippage": 215592.83,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 68.11,
+    "gross_cagr_pct": 5.33,
+    "costs_pct_of_capital": 107.91,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 259.85,
+     "cagr_pct": 13.66,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -37.687,
+     "cagr_pct": -4.62,
+     "max_drawdown_pct": -46.43,
+     "closed": 4232,
+     "win_rate": 57.8,
+     "profit_factor": 0.92,
+     "sharpe": -0.24,
+     "gross_cagr_pct": 5.83
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 22.37,
-    "cagr_pct": 5.15,
-    "max_drawdown_pct": -24.59,
-    "closed": 1650,
-    "open": 2,
-    "trades_bought": 1652,
-    "win_rate": 62.5,
-    "avg_win_pct": 2.11,
-    "avg_loss_pct": -3.14,
-    "payoff": 0.67,
-    "profit_factor": 1.12,
-    "sharpe": 0.41,
-    "sortino": 0.42,
-    "avg_hold_days": 5.8,
-    "turnover_x_year": 76.89,
-    "invested_pct": 60.6,
-    "charges": 391987.24,
+    "days": 997,
+    "return_pct": -24.05,
+    "cagr_pct": -6.61,
+    "max_drawdown_pct": -51.63,
+    "closed": 1661,
+    "sells": 1661,
+    "open": 1,
+    "trades_bought": 1662,
+    "win_rate": 57.1,
+    "avg_win_pct": 2.06,
+    "avg_loss_pct": -3.64,
+    "payoff": 0.56,
+    "profit_factor": 0.88,
+    "sharpe": -0.27,
+    "sortino": -0.25,
+    "avg_hold_days": 6.0,
+    "turnover_x_year": 86.66,
+    "invested_pct": 70.4,
+    "charges": 370524.18,
+    "slippage": 92888.44,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 22.29,
+    "gross_cagr_pct": 5.13,
+    "costs_pct_of_capital": 46.34,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 84.3,
+     "cagr_pct": 16.41,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "published_fill": {
+     "return_pct": -11.979,
+     "cagr_pct": -3.12,
+     "max_drawdown_pct": -42.88,
+     "closed": 1699,
+     "win_rate": 59.8,
+     "profit_factor": 0.94,
+     "sharpe": -0.1,
+     "gross_cagr_pct": 7.97
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": -13.794,
-    "cagr_pct": -2.96,
-    "max_drawdown_pct": -32.87,
-    "closed": 2132,
-    "open": 4,
-    "trades_bought": 2136,
-    "win_rate": 59.2,
-    "avg_win_pct": 1.76,
-    "avg_loss_pct": -2.78,
-    "payoff": 0.63,
-    "profit_factor": 0.94,
-    "sharpe": -0.17,
-    "sortino": -0.16,
-    "avg_hold_days": 5.7,
-    "turnover_x_year": 86.88,
-    "invested_pct": 66.0,
-    "charges": 488165.93,
+    "days": 1228,
+    "return_pct": -8.53,
+    "cagr_pct": -1.79,
+    "max_drawdown_pct": -26.94,
+    "closed": 2183,
+    "sells": 2183,
+    "open": 8,
+    "trades_bought": 2191,
+    "win_rate": 58.6,
+    "avg_win_pct": 1.8,
+    "avg_loss_pct": -2.6,
+    "payoff": 0.69,
+    "profit_factor": 0.97,
+    "sharpe": -0.08,
+    "sortino": -0.08,
+    "avg_hold_days": 5.6,
+    "turnover_x_year": 87.43,
+    "invested_pct": 65.9,
+    "charges": 505268.39,
+    "slippage": 127012.89,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 54.7,
+    "gross_cagr_pct": 9.23,
+    "costs_pct_of_capital": 63.23,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 97.69,
+     "cagr_pct": 14.77,
+     "max_drawdown_pct": -16.44,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": -23.2,
+     "cagr_pct": -5.2,
+     "max_drawdown_pct": -35.0,
+     "closed": 2168,
+     "win_rate": 59.1,
+     "profit_factor": 0.9,
+     "sharpe": -0.35,
+     "gross_cagr_pct": 6.7
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": -35.924,
+    "cagr_pct": -4.84,
+    "max_drawdown_pct": -51.63,
+    "closed": 3687,
+    "sells": 3687,
+    "open": 6,
+    "trades_bought": 3693,
+    "win_rate": 56.2,
+    "avg_win_pct": 1.9,
+    "avg_loss_pct": -3.16,
+    "payoff": 0.6,
+    "profit_factor": 0.91,
+    "sharpe": -0.23,
+    "sortino": -0.21,
+    "avg_hold_days": 5.8,
+    "turnover_x_year": 91.69,
+    "invested_pct": 71.7,
+    "charges": 788184.94,
+    "slippage": 196929.01,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 62.59,
+    "gross_cagr_pct": 5.57,
+    "costs_pct_of_capital": 98.51,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 264.34,
+     "cagr_pct": 15.5,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": -33.837,
+     "cagr_pct": -4.5,
+     "max_drawdown_pct": -42.88,
+     "closed": 3819,
+     "win_rate": 58.3,
+     "profit_factor": 0.92,
+     "sharpe": -0.23,
+     "gross_cagr_pct": 6.13
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": -1.228,
-    "cagr_pct": -1.21,
-    "max_drawdown_pct": -12.38,
-    "closed": 475,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -2.44,
+    "cagr_pct": -2.4,
+    "max_drawdown_pct": -11.72,
+    "closed": 472,
+    "sells": 472,
     "open": 10,
-    "trades_bought": 485,
-    "win_rate": 58.9,
-    "avg_win_pct": 1.84,
-    "avg_loss_pct": -2.6,
-    "payoff": 0.71,
-    "profit_factor": 1.01,
-    "sharpe": -0.03,
-    "sortino": -0.03,
-    "avg_hold_days": 5.6,
-    "turnover_x_year": 95.5,
-    "invested_pct": 70.6,
-    "charges": 110194.38,
+    "trades_bought": 482,
+    "win_rate": 57.4,
+    "avg_win_pct": 1.79,
+    "avg_loss_pct": -2.42,
+    "payoff": 0.74,
+    "profit_factor": 1.0,
+    "sharpe": -0.12,
+    "sortino": -0.12,
+    "avg_hold_days": 5.5,
+    "turnover_x_year": 93.82,
+    "invested_pct": 69.7,
+    "charges": 111500.58,
+    "slippage": 28054.4,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": 11.52,
+    "gross_cagr_pct": 11.28,
+    "costs_pct_of_capital": 13.96,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -3.364,
+     "cagr_pct": -3.3,
+     "max_drawdown_pct": -12.55,
+     "closed": 477,
+     "win_rate": 58.7,
+     "profit_factor": 0.96,
+     "sharpe": -0.2,
+     "gross_cagr_pct": 10.19
+    }
+   },
+   "post_publication": {
+    "from": "2024-08-21",
+    "to": "2026-12-22",
+    "days": 581,
+    "return_pct": -23.023,
+    "cagr_pct": -10.6,
+    "max_drawdown_pct": -28.63,
+    "closed": 1031,
+    "sells": 1031,
+    "open": 10,
+    "trades_bought": 1041,
+    "win_rate": 55.4,
+    "avg_win_pct": 1.73,
+    "avg_loss_pct": -2.67,
+    "payoff": 0.65,
+    "profit_factor": 0.81,
+    "sharpe": -0.78,
+    "sortino": -0.75,
+    "avg_hold_days": 5.7,
+    "turnover_x_year": 94.35,
+    "invested_pct": 72.9,
+    "charges": 220506.34,
+    "slippage": 55080.72,
+    "years": 2.34,
+    "nifty_change_pct": 3.199,
+    "gross_return_pct": 4.54,
+    "gross_cagr_pct": 1.91,
+    "costs_pct_of_capital": 27.56,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 5.63,
+     "cagr_pct": 2.37,
+     "max_drawdown_pct": -15.43,
+     "from": "2024-08-20",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -28.172,
+     "cagr_pct": -13.21,
+     "max_drawdown_pct": -33.93,
+     "closed": 1028,
+     "win_rate": 55.2,
+     "profit_factor": 0.75,
+     "sharpe": -0.98,
+     "gross_cagr_pct": -0.68
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 0.95,
+     "partial": true,
+     "benchmark_pct": 2.59
+    },
+    "2017": {
+     "book_pct": 2.6,
+     "partial": false,
+     "benchmark_pct": 30.27
+    },
+    "2018": {
+     "book_pct": -11.46,
+     "partial": false,
+     "benchmark_pct": 4.64
+    },
+    "2019": {
+     "book_pct": -6.52,
+     "partial": false,
+     "benchmark_pct": 13.48
+    },
+    "2020": {
+     "book_pct": -11.41,
+     "partial": false,
+     "benchmark_pct": 16.14
+    },
+    "2021": {
+     "book_pct": 9.53,
+     "partial": false,
+     "benchmark_pct": 25.59
+    },
+    "2022": {
+     "book_pct": -19.0,
+     "partial": false,
+     "benchmark_pct": 5.69
+    },
+    "2023": {
+     "book_pct": 10.01,
+     "partial": false,
+     "benchmark_pct": 21.3
+    },
+    "2024": {
+     "book_pct": 0.3,
+     "partial": false,
+     "benchmark_pct": 10.09
+    },
+    "2025": {
+     "book_pct": -14.07,
+     "partial": false,
+     "benchmark_pct": 11.88
+    },
+    "2026": {
+     "book_pct": -5.77,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -44.15,
+     "median_pct": -7.99,
+     "max_pct": 48.49,
+     "positive_share_pct": 30.7,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": -20.78,
+     "median_pct": -4.11,
+     "max_pct": 7.96,
+     "positive_share_pct": 14.0,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2017-05-11",
+     "trough": "2020-03-24",
+     "max_drawdown_pct": -51.63,
+     "recovered": null,
+     "days_to_recover": null
+    },
+    "longest_under_water_days": 3512
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 12,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 4078,
+    "partial_sells": 0,
+    "round_trips": 4078,
+    "sells_win_rate": 55.6,
+    "sells_profit_factor": 0.91
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 9.928,
+     "cagr_pct": 0.95,
+     "max_drawdown_pct": -27.89,
+     "closed": 4272,
+     "win_rate": 60.8,
+     "profit_factor": 1.02
+    },
+    "last_year": {
+     "return_pct": -1.228,
+     "cagr_pct": -1.21,
+     "max_drawdown_pct": -12.38,
+     "closed": 475,
+     "win_rate": 58.9,
+     "profit_factor": 1.01
+    }
+   },
+   "today_list": {
+    "10y": {
+     "return_pct": -7.273,
+     "cagr_pct": -0.75,
+     "max_drawdown_pct": -41.93,
+     "closed": 4278,
+     "win_rate": 58.6,
+     "profit_factor": 0.99
+    },
+    "pre_selection": {
+     "return_pct": -3.751,
+     "cagr_pct": -0.43,
+     "max_drawdown_pct": -41.93,
+     "closed": 3800,
+     "win_rate": 58.9,
+     "profit_factor": 1.0
+    }
+   },
+   "data_quality": {
+    "status": "point_in_time",
+    "label": "Point-in-time Nifty 50 (98.54% of member-days priced)",
+    "text": "the Nifty 50's members of each day since 23 Dec 2016 (Wikipedia's list of changes, three more from news reports, the Tata Motors demerger); 98.54% of member-days have prices. Missing: HDFC: merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo; TATAMTRDVR: merged into Tata Motors in 2024: no prices on Yahoo. Yahoo's prices adjusted for splits and dividends; a stock that left the index is still sold on its own rules; one whose prices end is sold at its last close."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_open",
+    "published": "close"
    }
   },
   "web-below-sma20": {
    "10y": {
     "from": "2016-12-23",
-    "to": "2026-12-21",
-    "days": 2464,
-    "return_pct": 164.418,
-    "cagr_pct": 10.22,
-    "max_drawdown_pct": -30.67,
-    "closed": 2409,
+    "to": "2026-12-22",
+    "days": 2478,
+    "return_pct": 114.835,
+    "cagr_pct": 7.95,
+    "max_drawdown_pct": -32.98,
+    "closed": 2462,
+    "sells": 2462,
     "open": 10,
-    "trades_bought": 2419,
-    "win_rate": 60.4,
-    "avg_win_pct": 3.88,
-    "avg_loss_pct": -4.15,
-    "payoff": 0.94,
-    "profit_factor": 1.43,
-    "sharpe": 0.91,
-    "sortino": 0.89,
-    "avg_hold_days": 15.1,
-    "turnover_x_year": 24.58,
-    "invested_pct": 53.1,
-    "charges": 573627.58,
-    "years": 9.99,
-    "nifty_change_pct": 220.102
+    "trades_bought": 2472,
+    "win_rate": 57.9,
+    "avg_win_pct": 3.91,
+    "avg_loss_pct": -4.23,
+    "payoff": 0.92,
+    "profit_factor": 1.27,
+    "sharpe": 0.61,
+    "sortino": 0.58,
+    "avg_hold_days": 14.8,
+    "turnover_x_year": 29.8,
+    "invested_pct": 62.1,
+    "charges": 585094.19,
+    "slippage": 147386.72,
+    "years": 10.0,
+    "nifty_change_pct": 220.102,
+    "gross_return_pct": 188.08,
+    "gross_cagr_pct": 11.16,
+    "costs_pct_of_capital": 73.25,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 259.85,
+     "cagr_pct": 13.66,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": 82.324,
+     "cagr_pct": 6.19,
+     "max_drawdown_pct": -40.3,
+     "closed": 2439,
+     "win_rate": 58.5,
+     "profit_factor": 1.2,
+     "sharpe": 0.47,
+     "gross_cagr_pct": 9.8
+    }
    },
    "2016_20": {
     "from": "2016-12-23",
     "to": "2020-12-31",
-    "days": 990,
-    "return_pct": 73.739,
-    "cagr_pct": 14.72,
-    "max_drawdown_pct": -30.67,
-    "closed": 950,
+    "days": 997,
+    "return_pct": 55.159,
+    "cagr_pct": 11.54,
+    "max_drawdown_pct": -32.98,
+    "closed": 987,
+    "sells": 987,
     "open": 10,
-    "trades_bought": 960,
-    "win_rate": 61.1,
-    "avg_win_pct": 4.39,
-    "avg_loss_pct": -4.95,
-    "payoff": 0.89,
-    "profit_factor": 1.39,
-    "sharpe": 0.97,
-    "sortino": 0.94,
-    "avg_hold_days": 15.4,
-    "turnover_x_year": 32.9,
-    "invested_pct": 68.3,
-    "charges": 227634.69,
+    "trades_bought": 997,
+    "win_rate": 58.1,
+    "avg_win_pct": 4.57,
+    "avg_loss_pct": -5.0,
+    "payoff": 0.91,
+    "profit_factor": 1.26,
+    "sharpe": 0.65,
+    "sortino": 0.61,
+    "avg_hold_days": 14.8,
+    "turnover_x_year": 40.15,
+    "invested_pct": 79.0,
+    "charges": 236122.72,
+    "slippage": 59497.61,
     "years": 4.02,
-    "nifty_change_pct": 75.084
+    "nifty_change_pct": 75.084,
+    "gross_return_pct": 84.72,
+    "gross_cagr_pct": 16.49,
+    "costs_pct_of_capital": 29.56,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 84.3,
+     "cagr_pct": 16.41,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2020-12-31"
+    },
+    "published_fill": {
+     "return_pct": 32.316,
+     "cagr_pct": 7.21,
+     "max_drawdown_pct": -40.3,
+     "closed": 975,
+     "win_rate": 57.9,
+     "profit_factor": 1.14,
+     "sharpe": 0.44,
+     "gross_cagr_pct": 12.66
+    }
    },
    "2021_25": {
     "from": "2021-01-01",
     "to": "2025-12-12",
-    "days": 1224,
-    "return_pct": 87.593,
-    "cagr_pct": 13.57,
-    "max_drawdown_pct": -13.77,
-    "closed": 1198,
+    "days": 1228,
+    "return_pct": 55.381,
+    "cagr_pct": 9.32,
+    "max_drawdown_pct": -17.07,
+    "closed": 1221,
+    "sells": 1221,
     "open": 10,
-    "trades_bought": 1208,
-    "win_rate": 61.7,
-    "avg_win_pct": 3.49,
-    "avg_loss_pct": -3.64,
-    "payoff": 0.96,
-    "profit_factor": 1.55,
-    "sharpe": 1.11,
-    "sortino": 1.07,
-    "avg_hold_days": 14.9,
-    "turnover_x_year": 32.5,
-    "invested_pct": 67.8,
-    "charges": 285484.06,
+    "trades_bought": 1231,
+    "win_rate": 59.6,
+    "avg_win_pct": 3.36,
+    "avg_loss_pct": -3.74,
+    "payoff": 0.9,
+    "profit_factor": 1.33,
+    "sharpe": 0.77,
+    "sortino": 0.74,
+    "avg_hold_days": 14.6,
+    "turnover_x_year": 37.11,
+    "invested_pct": 74.2,
+    "charges": 290104.68,
+    "slippage": 73067.12,
     "years": 4.94,
-    "nifty_change_pct": 85.804
+    "nifty_change_pct": 85.804,
+    "gross_return_pct": 91.7,
+    "gross_cagr_pct": 14.08,
+    "costs_pct_of_capital": 36.32,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 97.69,
+     "cagr_pct": 14.77,
+     "max_drawdown_pct": -16.44,
+     "from": "2020-12-31",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 49.706,
+     "cagr_pct": 8.5,
+     "max_drawdown_pct": -19.2,
+     "closed": 1206,
+     "win_rate": 60.7,
+     "profit_factor": 1.29,
+     "sharpe": 0.69,
+     "gross_cagr_pct": 13.33
+    }
+   },
+   "pre_selection": {
+    "from": "2016-12-23",
+    "to": "2025-12-12",
+    "days": 2225,
+    "return_pct": 111.915,
+    "cagr_pct": 8.73,
+    "max_drawdown_pct": -32.98,
+    "closed": 2213,
+    "sells": 2213,
+    "open": 10,
+    "trades_bought": 2223,
+    "win_rate": 59.0,
+    "avg_win_pct": 3.9,
+    "avg_loss_pct": -4.31,
+    "payoff": 0.9,
+    "profit_factor": 1.3,
+    "sharpe": 0.64,
+    "sortino": 0.6,
+    "avg_hold_days": 14.7,
+    "turnover_x_year": 30.89,
+    "invested_pct": 64.0,
+    "charges": 526262.81,
+    "slippage": 132573.32,
+    "years": 8.97,
+    "nifty_change_pct": 226.168,
+    "gross_return_pct": 177.8,
+    "gross_cagr_pct": 12.06,
+    "costs_pct_of_capital": 65.88,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": 264.34,
+     "cagr_pct": 15.5,
+     "max_drawdown_pct": -38.27,
+     "from": "2016-12-22",
+     "to": "2025-12-12"
+    },
+    "published_fill": {
+     "return_pct": 82.221,
+     "cagr_pct": 6.92,
+     "max_drawdown_pct": -40.3,
+     "closed": 2182,
+     "win_rate": 59.4,
+     "profit_factor": 1.22,
+     "sharpe": 0.5,
+     "gross_cagr_pct": 10.61
+    }
    },
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": -1.105,
-    "cagr_pct": -1.09,
-    "max_drawdown_pct": -17.22,
-    "closed": 253,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": 1.506,
+    "cagr_pct": 1.48,
+    "max_drawdown_pct": -15.84,
+    "closed": 246,
+    "sells": 246,
     "open": 10,
-    "trades_bought": 263,
-    "win_rate": 51.4,
-    "avg_win_pct": 3.61,
-    "avg_loss_pct": -3.51,
-    "payoff": 1.03,
-    "profit_factor": 1.06,
-    "sharpe": 0.03,
-    "sortino": 0.03,
-    "avg_hold_days": 14.3,
-    "turnover_x_year": 51.26,
-    "invested_pct": 99.2,
-    "charges": 58972.42,
+    "trades_bought": 256,
+    "win_rate": 50.8,
+    "avg_win_pct": 3.93,
+    "avg_loss_pct": -3.57,
+    "payoff": 1.1,
+    "profit_factor": 1.12,
+    "sharpe": 0.17,
+    "sortino": 0.19,
+    "avg_hold_days": 14.7,
+    "turnover_x_year": 48.39,
+    "invested_pct": 96.2,
+    "charges": 58757.05,
+    "slippage": 14786.86,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": 8.86,
+    "gross_cagr_pct": 8.68,
+    "costs_pct_of_capital": 7.35,
+    "fill": "next_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    },
+    "published_fill": {
+     "return_pct": -1.722,
+     "cagr_pct": -1.69,
+     "max_drawdown_pct": -16.69,
+     "closed": 253,
+     "win_rate": 51.0,
+     "profit_factor": 1.05,
+     "sharpe": -0.01,
+     "gross_cagr_pct": 5.57
+    }
+   },
+   "yearly": {
+    "2016": {
+     "book_pct": 2.14,
+     "partial": true,
+     "benchmark_pct": 2.59
+    },
+    "2017": {
+     "book_pct": 21.47,
+     "partial": false,
+     "benchmark_pct": 30.27
+    },
+    "2018": {
+     "book_pct": -0.22,
+     "partial": false,
+     "benchmark_pct": 4.64
+    },
+    "2019": {
+     "book_pct": 2.15,
+     "partial": false,
+     "benchmark_pct": 13.48
+    },
+    "2020": {
+     "book_pct": 22.7,
+     "partial": false,
+     "benchmark_pct": 16.14
+    },
+    "2021": {
+     "book_pct": 15.99,
+     "partial": false,
+     "benchmark_pct": 25.59
+    },
+    "2022": {
+     "book_pct": 2.51,
+     "partial": false,
+     "benchmark_pct": 5.69
+    },
+    "2023": {
+     "book_pct": 10.21,
+     "partial": false,
+     "benchmark_pct": 21.3
+    },
+    "2024": {
+     "book_pct": -2.14,
+     "partial": false,
+     "benchmark_pct": 10.09
+    },
+    "2025": {
+     "book_pct": 7.17,
+     "partial": false,
+     "benchmark_pct": 11.88
+    },
+    "2026": {
+     "book_pct": 0.74,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": {
+    "1y": {
+     "min_pct": -30.93,
+     "median_pct": 6.29,
+     "max_pct": 74.05,
+     "positive_share_pct": 77.0,
+     "per": "total"
+    },
+    "3y": {
+     "min_pct": -5.99,
+     "median_pct": 7.58,
+     "max_pct": 24.11,
+     "positive_share_pct": 98.7,
+     "per": "a year"
+    }
+   },
+   "drawdown": {
+    "worst": {
+     "peak": "2019-04-18",
+     "trough": "2020-03-24",
+     "max_drawdown_pct": -32.98,
+     "recovered": "2020-07-06",
+     "days_to_recover": 445
+    },
+    "longest_under_water_days": 527
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 10,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 2462,
+    "partial_sells": 0,
+    "round_trips": 2462,
+    "sells_win_rate": 57.9,
+    "sells_profit_factor": 1.27
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "10y": {
+     "return_pct": 164.418,
+     "cagr_pct": 10.22,
+     "max_drawdown_pct": -30.67,
+     "closed": 2409,
+     "win_rate": 60.4,
+     "profit_factor": 1.43
+    },
+    "last_year": {
+     "return_pct": -1.105,
+     "cagr_pct": -1.09,
+     "max_drawdown_pct": -17.22,
+     "closed": 253,
+     "win_rate": 51.4,
+     "profit_factor": 1.06
+    }
+   },
+   "today_list": {
+    "10y": {
+     "return_pct": 158.153,
+     "cagr_pct": 9.95,
+     "max_drawdown_pct": -33.35,
+     "closed": 2428,
+     "win_rate": 58.8,
+     "profit_factor": 1.4
+    },
+    "pre_selection": {
+     "return_pct": 158.463,
+     "cagr_pct": 11.17,
+     "max_drawdown_pct": -33.35,
+     "closed": 2182,
+     "win_rate": 60.3,
+     "profit_factor": 1.46
+    }
+   },
+   "data_quality": {
+    "status": "point_in_time",
+    "label": "Point-in-time Nifty 50 (98.54% of member-days priced)",
+    "text": "the Nifty 50's members of each day since 23 Dec 2016 (Wikipedia's list of changes, three more from news reports, the Tata Motors demerger); 98.54% of member-days have prices. Missing: HDFC: merged into HDFC Bank on 13 Jul 2023: no prices on Yahoo; TATAMTRDVR: merged into Tata Motors in 2024: no prices on Yahoo. Yahoo's prices adjusted for splits and dividends; a stock that left the index is still sold on its own rules; one whose prices end is sold at its last close."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_open",
+    "published": "close"
    }
   },
   "web-bollinger": {
    "last_year": {
     "from": "2025-12-15",
-    "to": "2026-12-21",
-    "days": 250,
-    "return_pct": -90.146,
-    "cagr_pct": -89.79,
-    "max_drawdown_pct": -90.15,
-    "closed": 6091,
+    "to": "2026-12-22",
+    "days": 253,
+    "return_pct": -90.109,
+    "cagr_pct": -89.68,
+    "max_drawdown_pct": -90.11,
+    "closed": 6007,
+    "sells": 6007,
     "open": 0,
-    "trades_bought": 6091,
-    "win_rate": 23.9,
+    "trades_bought": 6007,
+    "win_rate": 23.8,
     "avg_win_pct": 0.13,
     "avg_loss_pct": -0.24,
     "payoff": 0.54,
     "profit_factor": 0.17,
-    "sharpe": -21.38,
-    "sortino": -11.29,
+    "sharpe": -20.59,
+    "sortino": -10.96,
     "avg_hold_days": 0.0,
-    "turnover_x_year": 3202.64,
+    "turnover_x_year": 3222.01,
     "invested_pct": 0.0,
-    "charges": 499641.67,
+    "charges": 492813.1,
+    "slippage": 356351.18,
     "years": 1.02,
-    "nifty_change_pct": -1.786
+    "nifty_change_pct": -1.786,
+    "gross_return_pct": -5.19,
+    "gross_cagr_pct": -5.09,
+    "costs_pct_of_capital": 84.92,
+    "fill": "next_bar_open",
+    "benchmark": {
+     "name": "Nifty 50 TRI",
+     "return_pct": -1.23,
+     "cagr_pct": -1.2,
+     "max_drawdown_pct": -15.08,
+     "from": "2025-12-12",
+     "to": "2026-12-22"
+    }
+   },
+   "yearly": {
+    "2025": {
+     "book_pct": -9.81,
+     "partial": true,
+     "benchmark_pct": 0.32
+    },
+    "2026": {
+     "book_pct": -89.03,
+     "partial": false,
+     "benchmark_pct": -1.54
+    }
+   },
+   "rolling": null,
+   "drawdown": {
+    "worst": {
+     "peak": "2025-12-14",
+     "trough": "2026-09-23",
+     "max_drawdown_pct": -90.11,
+     "recovered": null,
+     "days_to_recover": null
+    },
+    "longest_under_water_days": 373
+   },
+   "accounting": {
+    "ok": true,
+    "runs_checked": 1,
+    "checks": [
+     "cagr_recomputed",
+     "capital_plus_realised_plus_open_is_value",
+     "cash_never_negative",
+     "cash_plus_positions_is_value",
+     "drawdown_recomputed",
+     "positions_within_slots",
+     "sharpe_recomputed",
+     "trades_add_up_to_realised"
+    ],
+    "sells": 6007,
+    "partial_sells": 0,
+    "round_trips": 6007,
+    "sells_win_rate": 23.8,
+    "sells_profit_factor": 0.17
+   },
+   "previous": {
+    "how": "made the morning of 23 Dec 2026: fills at the signal's close, today's index list for every past day (survivorship bias), a portfolio's trims counted as trades",
+    "last_year": {
+     "return_pct": -90.146,
+     "cagr_pct": -89.79,
+     "max_drawdown_pct": -90.15,
+     "closed": 6091,
+     "win_rate": 23.9,
+     "profit_factor": 0.17
+    }
+   },
+   "data_quality": {
+    "status": "one_year",
+    "label": "One year of 5-minute bars",
+    "text": "5-minute bars from 15 Dec 2025 only (no older intraday data here): no ten-year test; the Nifty 50's members of each day (Wipro until 29 Sep 2026, BSE from 30 Sep)."
+   },
+   "result_basis": "book",
+   "fills": {
+    "realistic": "next_bar_open",
+    "published": null
    }
   }
  }

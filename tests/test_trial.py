@@ -101,9 +101,16 @@ def test_the_eleven_follow_their_published_rules_in_their_own_books():
     assert cats["web-bollinger"] == "intraday" and cats["web-below-sma20"] == "experimental" and cats["web-supertrend"] == "positional"
     assert {cats[k] for k in ("web-dual-momentum", "web-low-volatility", "web-nse-momentum")} == {"allocation"}
     assert {k for k in T.IDS if strategies.builtin(k).coded} == {k for k, v in kinds.items() if v not in ("close_rules", "rotation")}
-    assert "SOURCE VERIFICATION PENDING" in " ".join(strategies.builtin("web-williams-r2").trial.pending)
+    ver = {k: strategies.builtin(k).trial.verified for k in T.IDS}
+    assert ver["web-williams-r2"] == "verified" and "Substack copy of 21 Aug 2024" in strategies.builtin("web-williams-r2").trial.source
+    for k in ("web-parabolic-sar", "web-adx-di", "web-dual-momentum", "web-supertrend", "web-nse-momentum", "web-bollinger"):
+        assert ver[k] == "partly" and "PENDING" in " ".join(strategies.builtin(k).trial.pending), k  # a rule unconfirmed: never "verified"
+    assert ver["web-below-sma20"] == "pending" and cats["web-below-sma20"] == "experimental"
+    assert "long only" in " ".join(strategies.builtin("web-parabolic-sar").trial.pending)  # Wilder's reversal to a short: left out, said
     assert "DATA PENDING" in " ".join(strategies.builtin("web-nse-momentum").trial.pending)
     assert "survivorship" in " ".join(strategies.builtin("web-low-volatility").trial.pending)
+    for k in ("web-adx-di", "web-ichimoku", "web-supertrend", "web-ema-20-50", "web-williams-r2"):
+        assert "next session's open" in strategies.builtin(k).rules_text()["entry"] + strategies.builtin(k).rules_text()["buy_when"], k
     for lst in (strategies.SWING_BUILTINS, strategies.INTRADAY_BUILTINS, strategies.DEFAULT_INTRADAY):
         assert not set(T.IDS) & set(lst)  # never the swing desk's or an auto trader's
 
@@ -168,14 +175,25 @@ def test_a_portfolio_adds_sells_part_and_rebalances_to_its_weights():
     assert b["positions"]["A.NS"]["qty"] == left_a["qty"] and before < b["positions"]["A.NS"]["price"] < 110
 
 
-def test_a_rule_book_buys_at_the_close_and_leaves_on_its_exit_rule():
+def _gapped(closes, sym="AAA.NS", gap=0.01):
+    """Daily bars whose open is the last close moved by `gap` (each day opens 1% up): a fill at the open is not the close."""
+    days = _days(len(closes))
+    rows, prev = [], closes[0]
+    for d, c in zip(days, closes):
+        o = prev * (1 + gap)
+        rows.append([_ep(d), o, max(o, c) * 1.002, min(o, c) * 0.998, c, 1e6])
+        prev = c
+    return Frame(rows, DAY_MINUTES, sym)
+
+
+def test_a_rule_book_as_published_buys_at_the_close_and_leaves_on_its_exit_rule():
     sd = strategies.parse({**T._ON_CLOSE, "name": "Cross 110", "long_entry": C("close", "cross_above", 110), "long_exit": C("close", "lt", 100)})
     closes = [100.0] * 300 + [115.0, 116.0, 112.0, 95.0] + [100.0] * 5
     f = _frame(closes)
-    out = T.backtest(sd, T.Data(frames={"AAA.NS": f}, nifty=f), _day(f, 280), _day(f, len(closes) - 1))
-    assert out["closed"] == 1 and out["open"] == 0 and out["trades_bought"] == 1
+    out = T.backtest(sd, T.Data(frames={"AAA.NS": f}, nifty=f), _day(f, 280), _day(f, len(closes) - 1), fill="close")
+    assert out["closed"] == 1 and out["open"] == 0 and out["trades_bought"] == 1 and out["fill"] == "close"
     assert out["cagr_pct"] is not None and out["from"] == _day(f, 280).isoformat()
-    b = T.new_book("t", "T", "x")
+    b = T.new_book("t", "T", "x", fill="close")
     prep = {"AAA.NS": T.Prepared(sd, f)}
     for i in range(280, len(closes)):
         act = T.step(b, sd, prep, {"AAA.NS": i}, None, _day(f, i))
@@ -185,6 +203,42 @@ def test_a_rule_book_buys_at_the_close_and_leaves_on_its_exit_rule():
             assert act["sold"][0]["why"] == "exit rule" and act["sold"][0]["exit"] < 95
     r = b["closed"][0]
     assert r["entry_day"] == _day(f, 300).isoformat() and r["exit_day"] == _day(f, 303).isoformat() and r["net"] < 0
+
+
+def test_a_rule_book_fills_a_close_signal_at_the_next_sessions_open():
+    """The realistic fill (the default): the signal at a close is an order, filled at the next open with slippage."""
+    sd = strategies.parse({**T._ON_CLOSE, "name": "Cross 110", "long_entry": C("close", "cross_above", 110), "long_exit": C("close", "lt", 100)})
+    closes = [100.0] * 300 + [115.0, 116.0, 112.0, 95.0] + [100.0] * 5
+    f = _gapped(closes)
+    b = T.new_book("t", "T", "x")
+    assert b["fill"] == T.FILL == "next_open" and b["orders"] == []
+    prep = {"AAA.NS": T.Prepared(sd, f)}
+    acts = {i: T.step(b, sd, prep, {"AAA.NS": i}, None, _day(f, i)) for i in range(280, len(closes))}
+    assert acts[300]["bought"] == [] and acts[300]["orders"] == [{"symbol": "AAA.NS", "side": "buy", "why": "entry rule", "placed": _day(f, 300).isoformat()}]
+    got = acts[301]["bought"][0]
+    assert abs(got["price"] - f.open[301] * (1 + T.SLIPPAGE_BPS / 1e4)) < 1e-3 and f.open[301] != f.close[300]
+    assert "at the next open" in got["why"]
+    assert acts[303]["sold"] == [] and acts[303]["orders"][0]["side"] == "sell"  # the exit rule at 303's close
+    r = b["closed"][0]
+    assert r["entry_day"] == _day(f, 301).isoformat() and r["exit_day"] == _day(f, 304).isoformat()
+    assert abs(r["exit"] - f.open[304] * (1 - T.SLIPPAGE_BPS / 1e4)) < 1e-3 and r["rules_version"] is None and r["full"] is True
+    assert b["slippage"] > 0
+    out = T.backtest(sd, T.Data(frames={"AAA.NS": f}, nifty=f), _day(f, 280), _day(f, len(closes) - 1))
+    assert out["fill"] == "next_open" and out["closed"] == 1 and out["slippage"] > 0
+
+
+def test_an_order_whose_stock_opens_under_its_stop_is_not_bought():
+    b = T.new_book("t", "T", "x")
+    sd = strategies.builtin("web-adx-di")
+    f = _walk(400, 3)
+    p = T.Prepared(sd, f)
+    i = 300
+    b["orders"] = [{"symbol": "AAA.NS", "side": "buy", "why": "entry rule", "placed": "x", "init_stop": float(f.open[i]) + 1}]
+    act = T.step(b, sd, {"AAA.NS": p}, {"AAA.NS": i}, None, _day(f, i))
+    assert act["bought"] == [] and "not bought" in act["note"] and not b["positions"]
+    b["orders"] = [{"symbol": "BBB.NS", "side": "buy", "why": "entry rule", "placed": "x"}]  # no bar today: not made, said
+    act = T.step(b, sd, {"AAA.NS": p}, {"AAA.NS": i}, None, _day(f, i))
+    assert "was not made" in act["note"] and b["orders"] == []
 
 
 def test_ranked_entries_fill_the_free_positions_best_first():
@@ -197,11 +251,18 @@ def test_ranked_entries_fill_the_free_positions_best_first():
         frames[f"S{k:02d}.NS"] = _frame(c, f"S{k:02d}.NS")
     prep = {s: T.Prepared(sd, f) for s, f in frames.items()}
     idx = {s: f.n - 1 for s, f in frames.items()}
-    b = T.new_book("t", "T", "x")
+    deep = sorted(frames, key=lambda s: float(prep[s].rank[idx[s]]), reverse=True)[:10]
+    b = T.new_book("t", "T", "x", fill="close")
     act = T.step(b, sd, prep, idx, None, _day(next(iter(frames.values())), 299))
     assert len(act["bought"]) == 10 and "positions held" in act["note"]
-    deep = sorted(frames, key=lambda s: float(prep[s].rank[idx[s]]), reverse=True)[:10]
     assert {x["symbol"] for x in act["bought"]} == set(deep)
+    b = T.new_book("t", "T", "x")  # the next open: ten orders, best first
+    act = T.step(b, sd, prep, idx, None, _day(next(iter(frames.values())), 299))
+    assert act["bought"] == [] and [o["symbol"] for o in b["orders"]] == deep and "held or ordered" in act["note"]
+    members = set(deep[5:]) | {s for s in frames if s not in deep}  # a stock out of the index that day is not bought
+    b = T.new_book("t", "T", "x")
+    T.step(b, sd, prep, idx, None, _day(next(iter(frames.values())), 299), members=members)
+    assert {o["symbol"] for o in b["orders"]} <= members and not set(deep[:5]) & {o["symbol"] for o in b["orders"]}
 
 
 def _trending(n_stocks=12, n=320, nifty_drift=0.001):
@@ -218,7 +279,7 @@ def test_a_rotation_rebalances_only_in_a_new_week():
     frames, nifty = _trending()
     f0 = next(iter(frames.values()))
     prep = {s: T.Prepared(sd, f) for s, f in frames.items()}
-    b = T.new_book("t", "T", "x")
+    b = T.new_book("t", "T", "x", fill="close")
     first = T.step(b, sd, prep, {s: 270 for s in frames}, (nifty.close, 270), _day(f0, 270))
     assert len(first["bought"]) == 10 and b["last_period"] == T.period_key(_day(f0, 270), "weekly")
     same = next(i for i in range(271, 320) if T.period_key(_day(f0, i), "weekly") == b["last_period"])
@@ -227,6 +288,25 @@ def test_a_rotation_rebalances_only_in_a_new_week():
     new = next(i for i in range(271, 320) if T.period_key(_day(f0, i), "weekly") != b["last_period"])
     T.step(b, sd, prep, {s: new for s in frames}, (nifty.close, new), _day(f0, new))
     assert b["last_period"] == T.period_key(_day(f0, new), "weekly")
+
+
+def test_a_rotation_decides_at_the_weeks_last_close_and_fills_at_the_next_open():
+    sd = strategies.builtin("web-below-sma20")
+    frames, nifty = _trending()
+    f0 = next(iter(frames.values()))
+    prep = {s: T.Prepared(sd, f) for s, f in frames.items()}
+    week_ends, _ = T._flags(T._ords(f0))
+    b = T.new_book("t", "T", "x")
+    first = T.step(b, sd, prep, {s: 270 for s in frames}, (nifty.close, 270), _day(f0, 270))  # a new book: its first evening
+    assert first["bought"] == [] and len(b["orders"]) == 10
+    nxt = T.step(b, sd, prep, {s: 271 for s in frames}, (nifty.close, 271), _day(f0, 271))
+    assert len(nxt["bought"]) == 10 and all(abs(x["price"] - frames[x["symbol"]].open[271] * (1 + T.SLIPPAGE_BPS / 1e4)) < 1e-3 for x in nxt["bought"])
+    mid = next(i for i in range(272, 320) if int(T._ords(f0)[i]) not in week_ends)
+    act = T.step(b, sd, prep, {s: mid for s in frames}, (nifty.close, mid), _day(f0, mid))
+    assert act["bought"] == act["sold"] == [] and not b["orders"]  # mid-week: nothing
+    end = next(i for i in range(mid, 320) if int(T._ords(f0)[i]) in week_ends)
+    T.step(b, sd, prep, {s: end for s in frames}, (nifty.close, end), _day(f0, end), week_end=True)
+    assert b["last_period"] == T.period_key(_day(f0, end), "weekly")
 
 
 def test_a_rotation_gate_under_the_200_day_average_holds_nothing():
@@ -280,7 +360,8 @@ def test_the_sar_book_buys_on_the_touch_and_sells_at_the_stop():
         assert abs(c["exit"] - round(p.exit_px[j] * (1 - T.SLIPPAGE_BPS / 1e4), 4)) < 1e-3
 
 
-def test_adx_buys_the_di_cross_and_keeps_the_signal_lows_stop_trailed_by_the_sar():
+@pytest.mark.parametrize("fill", ["close", "next_open"])
+def test_adx_buys_the_di_cross_and_keeps_the_signal_lows_stop_trailed_by_the_sar(fill):
     f = _walk(900, 7, drift=0.001)
     sd = strategies.builtin("web-adx-di")
     p = T.Prepared(sd, f)
@@ -288,7 +369,7 @@ def test_adx_buys_the_di_cross_and_keeps_the_signal_lows_stop_trailed_by_the_sar
     for i in range(1, f.n):
         assert bool(p.entry[i]) == bool(a[i] > 25 and pdi[i] > mdi[i] and pdi[i - 1] <= mdi[i - 1])
     assert p.entry.sum() >= 3
-    b = T.new_book("t", "T", "x")
+    b = T.new_book("t", "T", "x", fill=fill)
     seen_cross_back = False
     for i in range(T.MIN_BARS, f.n):
         pos = b["positions"].get("AAA.NS")
@@ -303,9 +384,16 @@ def test_adx_buys_the_di_cross_and_keeps_the_signal_lows_stop_trailed_by_the_sar
             if hit:
                 assert hit[0] == min(f.open[i], stop)
         act = T.step(b, sd, {"AAA.NS": p}, {"AAA.NS": i}, None, _day(f, i))
-        if act["bought"]:
+        if act["bought"] and fill == "close":
             pos = b["positions"]["AAA.NS"]
             assert pos["init_stop"] == round(float(f.low[i]), 4) and pos["stop"] == round(p.next_stop(i, pos), 2)
+        if act["bought"] and fill == "next_open":  # the signal day's low, bought at this open (and stopped today, if touched)
+            assert p.entry[i - 1] and abs(act["bought"][0]["price"] - f.open[i] * (1 + T.SLIPPAGE_BPS / 1e4)) < 1e-3
+            pos = b["positions"].get("AAA.NS")
+            if pos is not None:
+                assert pos["init_stop"] == round(float(f.low[i - 1]), 4) and f.low[i] > p.stop_at(i, pos)
+            else:
+                assert act["sold"] and act["sold"][0]["why"].startswith("the stop")
     assert b["closed"] and all(c["why"].startswith("the stop") for c in b["closed"])
     assert seen_cross_back
 
@@ -335,7 +423,8 @@ def test_ichimoku_buys_the_pullback_and_stops_under_its_low():
         assert entry.sum() >= 3 and (p.entry == entry).all() and np.allclose(p.init_stop, stop, equal_nan=True)
 
 
-def test_the_weekly_supertrend_reads_the_weeks_and_acts_at_the_weeks_close():
+@pytest.mark.parametrize("fill", ["close", "next_open"])
+def test_the_weekly_supertrend_reads_the_weeks_and_acts_at_the_weeks_close(fill):
     f = _walk(1600, 16, drift=0.0002, start=date(2019, 1, 1))  # six years: a weekly trend turns a few times
     sd = strategies.builtin("web-supertrend")
     p = T.Prepared(sd, f)
@@ -348,12 +437,15 @@ def test_the_weekly_supertrend_reads_the_weeks_and_acts_at_the_weeks_close():
     i = int(np.flatnonzero(p.entry)[0])
     assert p.entry_at(i, True) and not p.entry_at(i, False)  # mid-week: nothing
     week_ends, _ = T._flags(T._ords(f))
-    b = T.new_book("t", "T", "x")
+    b = T.new_book("t", "T", "x", fill=fill)
     for i in range(T.MIN_BARS, f.n):
         T.step(b, sd, {"AAA.NS": p}, {"AAA.NS": i}, None, _day(f, i), week_end=int(T._ords(f)[i]) in week_ends)
     assert len(b["closed"]) >= 2
+    o = [int(x) for x in T._ords(f)]
+    after = {o[k + 1] for k in range(len(o) - 1) if o[k] in week_ends}  # a week's first session
     for c in b["closed"]:
-        assert date.fromisoformat(c["entry_day"]).toordinal() in week_ends and date.fromisoformat(c["exit_day"]).toordinal() in week_ends
+        days = {date.fromisoformat(c["entry_day"]).toordinal(), date.fromisoformat(c["exit_day"]).toordinal()}
+        assert days <= (week_ends if fill == "close" else after)
 
 
 @pytest.mark.parametrize("sid", ["web-parabolic-sar", "web-adx-di", "web-ichimoku", "web-supertrend", "web-ema-20-50", "web-williams-r2"])
@@ -609,17 +701,74 @@ def test_a_new_index_book_starts_from_the_published_members_of_their_review():
 # --- the backtests' figures ----------------------------------------------------------------------------------------------------------
 
 
+def test_a_portfolios_trims_and_last_sale_are_one_trade():
+    """Counted as trades, a portfolio's trims of its winners made a win rate near 100%: a position is one trade."""
+    b = T.new_book("t", "T", "2026-01-01")
+    T.rebalance_to(b, {"A.NS": 0.5, "B.NS": 0.5}, {"A.NS": 100.0, "B.NS": 100.0}, "2026-01-01", "in", "out")
+    for k, pa in enumerate((110.0, 121.0, 133.0)):  # A rises: trimmed back to its weight three times
+        T.rebalance_to(b, {"A.NS": 0.5, "B.NS": 0.5}, {"A.NS": pa, "B.NS": 100.0 - 5 * k}, f"2026-0{k + 2}-01", "in", "out")
+    T.rebalance_to(b, {"B.NS": 1.0}, {"A.NS": 120.0, "B.NS": 85.0}, "2026-06-01", "in", "out")  # A leaves at a loss on its last buy
+    T.rebalance_to(b, {}, {"B.NS": 80.0}, "2026-07-01", "in", "out")
+    trims = [c for c in b["closed"] if not c["full"]]
+    assert len(trims) >= 3 and all(c["net"] > 0 for c in trims if c["symbol"] == "A.NS")
+    trips = T.round_trips(b["closed"])
+    assert [t["symbol"] for t in trips] == ["A.NS", "B.NS"] and trips[0]["parts"] >= 4
+    assert abs(sum(t["net"] for t in trips) - sum(c["net"] for c in b["closed"])) < 1e-6  # nothing lost or counted twice
+    sm = T.summary(b)
+    assert sm["closed"] == 2 and sm["sells"] == len(b["closed"]) and sm["win_rate"] == 50.0
+    assert abs(T.CAPITAL + T.performance({**b, "equity": [["2026-07-01", b["cash"], 0.0]]})["realized"] - b["cash"]) < 0.01  # nets are kept to the paisa
+
+
+def test_a_backtest_steps_on_the_exchanges_sessions_when_the_nifty_misses_a_day():
+    sd = strategies.parse({**T._ON_CLOSE, "name": "Up", "long_entry": C("close", "gt", 0), "long_exit": C("close", "lt", 0)})
+    a = _frame([100.0 + 0.1 * k for k in range(300)], "AAA.NS")
+    nifty = Frame(np.delete(np.column_stack([a.t, a.open, a.high, a.low, a.close, a.volume]), 290, axis=0).tolist(), a.interval, "^NSEI")
+    cal = T._ords(a)
+    books = []
+    T.backtest(sd, T.Data(frames={"AAA.NS": a}, nifty=nifty, calendar=cal), _day(a, 285), _day(a, 299), book_out=books)
+    assert _day(a, 290).isoformat() in [e[0] for e in books[0]["equity"]]  # the day the Nifty's bars miss is still a session
+    T.backtest(sd, T.Data(frames={"AAA.NS": a}, nifty=nifty), _day(a, 285), _day(a, 299), book_out=books)
+    assert _day(a, 290).isoformat() not in [e[0] for e in books[1]["equity"]]  # without the calendar: the Nifty's days
+
+
+def test_a_backtest_buys_only_that_days_members_and_sells_a_stock_whose_prices_end():
+    sd = strategies.parse({**T._ON_CLOSE, "name": "Up", "long_entry": C("close", "gt", 0), "long_exit": C("close", "lt", 0)})
+    n = 320
+    a, bb = _frame([100.0] * n, "AAA.NS"), _frame([100.0 + 0.01 * k for k in range(300)], "BBB.NS")  # BBB's prices end at bar 299
+    data = T.Data(frames={"AAA.NS": a, "BBB.NS": bb}, nifty=a,
+                  members=[(_day(a, 0).toordinal(), frozenset({"BBB.NS"})), (_day(a, 305).toordinal(), frozenset({"AAA.NS"}))])
+    assert data.members_on(_day(a, 300).toordinal()) == {"BBB.NS"} and data.members_on(_day(a, 310).toordinal()) == {"AAA.NS"}
+    books = []
+    out = T.backtest(sd, data, _day(a, 280), _day(a, n - 1), fill="close", book_out=books)
+    b = books[0]
+    first = {c["symbol"]: c for c in b["closed"]}
+    assert "AAA.NS" not in first and b["positions"]["AAA.NS"]["day"] == _day(a, 305).isoformat()  # bought once a member
+    ended = first["BBB.NS"]
+    assert ended["exit_day"] == _day(a, 300).isoformat() and "prices end" in ended["why"] and abs(ended["exit"] - bb.close[299] * (1 - T.SLIPPAGE_BPS / 1e4)) < 1e-3
+    assert out["trades_bought"] == 2
+
+
 def test_the_reference_backtests_are_there_for_all_eleven():
     ref = T.reference()
     assert set(ref) == set(T.IDS)
     for sid, r in ref.items():
         assert r["last_year"]["from"] >= "2025-12-15" and r["last_year"]["nifty_change_pct"] is not None and "cagr_pct" in r["last_year"]
+        assert r["accounting"]["ok"] is True and r["data_quality"]["status"] and r["last_year"]["benchmark"]["name"].endswith(("TRI", "rupees)"))
+        assert r["last_year"]["gross_return_pct"] is not None and r["previous"]["how"]
         if sid != "web-bollinger":  # 5-minute bars of a year only
-            assert {"10y", "2016_20", "2021_25"} <= set(r) and r["10y"]["from"] <= "2017-01-02" and r["10y"]["sharpe"] is not None
+            assert {"10y", "2016_20", "2021_25", "pre_selection"} <= set(r) and r["10y"]["from"] <= "2017-01-02" and r["10y"]["sharpe"] is not None
+            assert r["yearly"] and r["rolling"]["1y"] and r["drawdown"]["worst"]
+        kind = strategies.builtin(sid).trial.kind
+        if kind in T.DAILY_KINDS:
+            assert r["10y"]["fill"] == "next_open" and r["10y"]["published_fill"]["cagr_pct"] is not None
+            assert r["data_quality"]["status"] == "point_in_time" and r["10y"]["benchmark"]["name"] == "Nifty 50 TRI"
     note = T.reference_note() or ""
-    assert "survivorship" in note and "Yahoo" in note
+    assert "survivorship" in note and "Yahoo" in note and "next session's open" in note and "independent final validation" in note
     for sid in ("web-low-volatility", "web-nse-momentum"):
         assert ref[sid]["published"]["source"] and ref[sid]["published"]["five_years_pct_a_year"] is not None
+        assert ref[sid]["result_basis"] == "index" and ref[sid]["data_quality"]["status"] == "biased" and ref[sid]["10y"]["index"]["cagr_pct"]
+    lv = ref["web-low-volatility"]["accounting"]  # the 94% "win rate" was its trims: by position it is not
+    assert lv["partial_sells"] > 0.9 * lv["sells"] and ref["web-low-volatility"]["10y"]["win_rate"] < lv["sells_win_rate"]
 
 
 # --- the retiring of the old strategies, the stored rules -------------------------------------------------------------------------------
@@ -650,7 +799,9 @@ def test_the_old_strategies_are_retired_and_the_owners_once(monkeypatch):
     assert mark["own"] == [{"id": "mine-1", "status": "active", "trading": True}]  # to set it back
 
 
-def test_a_stored_trial_strategy_takes_the_codes_rules_and_keeps_its_switch():
+def test_a_stored_trial_strategy_takes_the_codes_rules_as_a_new_version_switched_off(client):
+    """New rules never trade on an old switch: the version is kept (restorable) and the switch goes off; a version the
+    owner restored is not overwritten by the code's at the next start."""
     old = strategies.parse({**T._ON_CLOSE, "name": "Parabolic SAR (daily)", "description": "the rules of before",
                             "long_entry": C(T.I("psar", "direction"), "cross_above", 0), "long_exit": C(T.I("psar", "direction"), "lt", 0)})
 
@@ -659,6 +810,7 @@ def test_a_stored_trial_strategy_takes_the_codes_rules_and_keeps_its_switch():
         async with db.sessions()() as s:
             row = await s.get(db.TradingStrategy, "web-parabolic-sar")
             row.definition, row.name, row.trading = old.model_dump(mode="json"), old.name, True
+            await store.add_version(s, row, "the rules of before")
             await s.commit()
         await store.ensure_builtins()
         await store.ensure_builtins()  # a second start changes nothing
@@ -666,9 +818,15 @@ def test_a_stored_trial_strategy_takes_the_codes_rules_and_keeps_its_switch():
         return row, await store.versions("web-parabolic-sar")
 
     row, vers = run(go())
-    assert row.definition == strategies.builtin("web-parabolic-sar").model_dump(mode="json") and row.trading is True
-    assert row.name == "Parabolic SAR (stop and reverse, long side)"
-    assert sum("published rules" in (v.why or "") for v in vers) == 1
+    assert row.definition == strategies.builtin("web-parabolic-sar").model_dump(mode="json") and row.trading is False
+    assert row.name == "Parabolic SAR (stop and reverse, long side)" and "switched off until you switch it on again" in row.status_note
+    assert sum(v.why == store.TRIAL_UPGRADE_WHY for v in vers) == 1 and any(v.why == "the rules of before" for v in vers)
+    before = next(v.version for v in vers if v.why == "the rules of before")
+    r = client.post(f"/v1/trading/strategies/web-parabolic-sar/versions/{before}/restore", headers=KEY)  # the owner's rollback
+    assert r.status_code == 200, r.text
+    run(store.ensure_builtins())
+    row = run(store.load_strategies(["web-parabolic-sar"]))["web-parabolic-sar"]
+    assert row.definition["name"] == old.name and row.trading is False  # kept as restored, still off
 
 
 def test_the_strategies_page_keeps_the_fourteen(retire, single, client, monkeypatch):
@@ -679,7 +837,7 @@ def test_the_strategies_page_keeps_the_fourteen(retire, single, client, monkeypa
     assert by["web-bollinger"]["own_book"] and by["web-bollinger"]["governance"]["mode"] == "trial" and by["web-bollinger"]["switch_refusal"] is None
     assert by["web-low-volatility"]["trial"]["kind"] == "low_vol_30" and by["web-low-volatility"]["rotation"] is None
     assert by["web-below-sma20"]["rotation"]["rebalance"] == "weekly" and by["web-bollinger"]["timeframe"] == "5m"
-    assert by["web-bollinger"]["trial"]["category"] == "intraday" and by["web-williams-r2"]["trial"]["verified"] == "pending"
+    assert by["web-bollinger"]["trial"]["category"] == "intraday" and by["web-williams-r2"]["trial"]["verified"] == "verified"
     r = client.post("/v1/trading/strategies/ema-crossover/trading", json={"on": True, "confirm": True}, headers=KEY)
     assert r.status_code == 409 and "retired" in r.json()["detail"]
     assert client.post("/v1/trading/strategies/ema-crossover/activate", headers=KEY).status_code == 409
@@ -747,42 +905,70 @@ def test_the_evening_run_steps_each_switched_on_book_once_a_day():
     items = {x["id"]: x for x in over["strategies"]}
     assert len(items) == 11 and items["web-low-volatility"]["on"] and items["web-low-volatility"]["book"]["open"] == 30
     assert items["web-low-volatility"]["category"] == "allocation" and items["web-low-volatility"]["category_label"] == "Portfolio allocation"
-    assert items["web-williams-r2"]["pending"] and items["web-bollinger"]["kind"] == "bollinger_5m"
+    assert items["web-adx-di"]["pending"] and items["web-williams-r2"]["pending"] == [] and items["web-bollinger"]["kind"] == "bollinger_5m"
     assert items["web-bollinger"]["book"] is None and items["web-bollinger"]["reference"]["last_year"]
     assert over["since"] == fakes.END.isoformat() and [c["id"] for c in over["compare"]] == list(T.COMPARE)
     assert over["runs"][0]["ran"] is True and over["categories"]["intraday"] == "Intraday"
 
 
+class DayMarket(fakes.FakeMarket):
+    """The fake market as it was on `until` (its bars up to that day)."""
+
+    until = fakes.END
+
+    async def candles(self, symbol: str):
+        return (await super().candles(symbol)).upto(self.until)
+
+
 def test_a_switched_off_book_opens_nothing_and_its_positions_still_leave():
+    days = fakes.weekdays_until(fakes.END, 8)  # Tue 1 Dec .. Thu 10 Dec: Fri 4 Dec ends a week
+
     async def go():
         cache = store.Cache()
+        mk = DayMarket(n=600)
+        tr = T.Trial(mk, cache, universe=UNIVERSE)
+        tr.PACE_SECONDS = 0
         await _switch("web-below-sma20")
-        tr = _trial(cache)
-        first = await tr.run(_at(fakes.END, 16))
-        await _switch("web-below-sma20", on=False)
-        books = await cache.get(T.BOOKS_KEY)
-        books["web-below-sma20"]["last_period"] = "2026-W49"  # as if the week had turned
-        await cache.put(T.BOOKS_KEY, books)
-        await cache.put(T.DONE_KEY + fakes.END.isoformat(), None)
-        out = await tr.run(_at(fakes.END, 17))
-        return first, out, (await cache.get(T.BOOKS_KEY))["web-below-sma20"]
+        out = {}
+        for d in days[:4]:  # Tue 2 .. Fri 5 Dec
+            mk.until = d
+            out[d] = await tr.run(_at(d, 16))
+            if d == days[2]:
+                await _switch("web-below-sma20", on=False)
+        mk.until = days[4]
+        out[days[4]] = await tr.run(_at(days[4], 16))
+        return out, (await cache.get(T.BOOKS_KEY))["web-below-sma20"]
 
-    first, out, b = run(go())
-    assert first["bought"] == 10
-    assert out["ran"] is True and out["sold"] == 10 and out["bought"] == 0
-    assert b["positions"] == {} and b["stopped"] is True and all(c["why"] == "switched off: sold at the rebalance" for c in b["closed"])
+    out, b = run(go())
+    d0, d1, d2, d3, d4 = days[:5]
+    assert out[d0]["bought"] == 0 and out[d1]["bought"] == 10  # decided on its first evening, bought at the next open
+    assert d3.weekday() == 4 and out[d3]["week_end"] is True and out[d3]["sold"] == 0  # switched off: the sale ordered at the week's close
+    assert out[d4]["sold"] == 10 and out[d4]["bought"] == 0  # filled at Monday's open
+    assert b["positions"] == {} and b["stopped"] is True and all(c["why"].startswith("switched off: sold at the rebalance") for c in b["closed"])
 
 
-def test_a_book_kept_under_other_rules_starts_again():
+def test_a_book_of_other_rules_is_archived_never_dropped():
     async def go():
         cache = store.Cache()
-        await _switch("web-ema-20-50")
-        await cache.put(T.BOOKS_KEY, {"web-ema-20-50": {**T.new_book("web-ema-20-50", "old", "2026-12-01"), "version": "before"}})
+        await _switch("web-ema-20-50", "web-williams-r2")
+        rows = await store.load_strategies(["web-ema-20-50", "web-williams-r2"])
+        old = {**T.new_book("web-ema-20-50", "old", "2026-12-01"), "version": "before"}
+        old["closed"] = [{"symbol": "S01.NS", "side": "long", "qty": 10, "entry_day": "2026-12-01", "entry": 100.0, "exit_day": "2026-12-02",
+                          "exit": 101.0, "net": 8.0, "ret_pct": 0.8, "why": "exit rule"}]
+        other = T.new_book("web-williams-r2", "W", "2026-12-01", rules_version=-1)  # of another version of its rules
+        await cache.put(T.BOOKS_KEY, {"web-ema-20-50": old, "web-williams-r2": other})
         await _trial(cache).run(_at(fakes.END, 16))
-        return (await cache.get(T.BOOKS_KEY))["web-ema-20-50"]
+        books = await cache.get(T.BOOKS_KEY)
+        reset_key = await T.reset(cache, "web-ema-20-50")
+        return books, await T.archived(cache, "web-ema-20-50"), await T.archived(cache, "web-williams-r2"), rows, reset_key
 
-    b = run(go())
-    assert b["version"] == T.VERSION and b["started_day"] == fakes.END.isoformat()
+    books, arch, arch_w, rows, reset_key = run(go())
+    b = books["web-ema-20-50"]
+    assert b["version"] == T.VERSION and b["started_day"] == fakes.END.isoformat() and b["rules_version"] == rows["web-ema-20-50"].version
+    assert b["fill"] == "next_open" and b["closed"] == [] and rows["web-ema-20-50"].version
+    assert len(arch) == 2 and arch[0]["why"] == "reset by the owner" and arch[0]["key"] == reset_key  # the reset kept it too
+    assert "engine changed" in arch[1]["why"] and arch[1]["closed"] == 1 and arch[1]["engine"] == "before"
+    assert len(arch_w) == 1 and "rules changed" in arch_w[0]["why"] and books["web-williams-r2"]["rules_version"] == rows["web-williams-r2"].version
 
 
 # --- the routes -----------------------------------------------------------------------------------------------------------------
@@ -798,6 +984,8 @@ def test_the_trial_routes(client, monkeypatch):
     monkeypatch.setattr(T, "due", lambda now: False)
     r = client.post("/v1/trading/trial/run", json={"confirm": True}, headers=KEY)
     assert r.status_code == 409 and "15:45" in r.json()["detail"]
+    assert r.json() is not None
+    assert client.get("/v1/trading/trial/web-bollinger", headers=KEY).json()["archived"] == []
     assert client.post("/v1/trading/trial/web-bollinger/reset", json={}, headers=KEY).status_code == 409
-    assert client.post("/v1/trading/trial/web-bollinger/reset", json={"confirm": True}, headers=KEY).json() == {"reset": "web-bollinger"}
+    assert client.post("/v1/trading/trial/web-bollinger/reset", json={"confirm": True}, headers=KEY).json() == {"reset": "web-bollinger", "archived": None}
     assert client.get("/v1/trading/trial").status_code == 401
