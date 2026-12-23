@@ -6,3 +6,6 @@ venv/
 data/
 *.db
 .env
+
+# CatBoost training logs (written to the working folder when a script leaves allow_writing_files on)
+catboost_info/

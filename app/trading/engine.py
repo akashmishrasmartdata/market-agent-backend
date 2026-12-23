@@ -3149,6 +3149,16 @@ class Trader:
                 return 1
         return 1 if reason.startswith("target") or (p.track.get("plan") or {}).get("ext") else 0
 
+    @property
+    def last_error(self) -> Optional[str]:
+        return self.__dict__.get("_last_error")
+
+    @last_error.setter
+    def last_error(self, v: Optional[str]) -> None:
+        """The newest problem and when it happened (the page shows its time, so an old one does not look current)."""
+        self.__dict__["_last_error"] = v
+        self.__dict__["last_error_at"] = time.time() if v else None
+
     async def option_legs(self, underlying: str, side: str, fresh: bool = False) -> List[dict]:
         """Layer 4's candidates (NIFTY Options 5-Layer): at the money and one strike in the money, refreshed in the
         background every scan."""
@@ -4318,6 +4328,7 @@ class Trader:
             },
             "suspended": self.state.get("suspended"), "outlook": self.state.get("outlook"), "llm": self.state.get("llm"),
             "regime": self.regime, "scan": self.scan_info, "positions": positions, "counts": dict(self.counts), "last_error": self.last_error,
+            "last_error_at": self.__dict__.get("last_error_at"),
             "pending": pending, "broker": {**brk.describe(), **self.gov.live_status(self.agent_id, self.cfg.execution.broker)},
             "price_feed": self.view.feed_state() if hasattr(self.view, "feed_state") else None, "speed": self.speed(),
             "trading_blocked": self.gov.block(self.agent_id, self.view.now()), "caution": self.gov.caution(self.agent_id)[1],

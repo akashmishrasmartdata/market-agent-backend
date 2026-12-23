@@ -20,6 +20,7 @@ plainly. Exchange rates (=X) stay reachable for converting a company's reported 
 from __future__ import annotations
 
 import asyncio
+import bisect
 import gzip
 import json
 import logging
@@ -44,6 +45,16 @@ API = "https://api.upstox.com"
 BOD_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"  # public, refreshed ~06:00 IST
 QUOTES_PER_CALL = 500  # Upstox's limit for a market quote request
 AT_ONCE = 4  # requests in flight (Upstox allows 50 a second, 500 a minute)
+# Upstox's limits for the account (about 50 a second, 500 a minute and 2,000 in 30 minutes; over them it refuses every
+# request for a while). This server stays under them and keeps the last part for price quotes: one quote request
+# prices up to 500 instruments (the dashboards, the trader's scan), so the trader's bar refreshes can never lock the
+# prices out. A request over the budget is not sent: it fails at once and is asked again later.
+LIMIT_MINUTE = 450
+LIMIT_30_MIN = 1800
+QUOTE_RESERVE_MINUTE = 60  # of LIMIT_MINUTE, for quotes only
+QUOTE_RESERVE_30_MIN = 250  # of LIMIT_30_MIN, for quotes only
+COOL_SECONDS = 60  # after Upstox refuses (429): nothing else is sent for this long ...
+QUOTE_PROBE_SECONDS = 5  # ... except one quote request this often, which ends the wait once Upstox answers again
 
 INDEX_KEYS = {sym: key for sym, (key, _) in symbols.INDICES.items()}
 # Index futures the trading agent reads (their volume and VWAP) and can paper-trade: name -> the dashboard's spot symbol.
@@ -66,7 +77,7 @@ INTERVALS = {
     "1m": ("minutes", 1, 7), "3m": ("minutes", 3, 20), "5m": ("minutes", 5, 30), "10m": ("minutes", 10, 60),
     "15m": ("minutes", 15, 60), "30m": ("minutes", 30, 120), "1h": ("hours", 1, 365),
 }
-BARS_CACHE_SECONDS = 600  # earlier days' bars (they do not change)
+BARS_KEEP_SECONDS = 3600  # earlier days' bars (they do not change during the day): kept all day, dropped when not asked for in an hour
 TODAY_CACHE_SECONDS = 15  # today's bars
 TODAY_KEEP_SECONDS = 3600  # today's bars not asked for in an hour are dropped (the trader's shortlist changes all day)
 PRUNE_SECONDS = 600  # how often the bar caches are pruned
@@ -281,6 +292,21 @@ class UpstoxMarketData:
         self._sem: Optional[asyncio.Semaphore] = None
         self.last_ok: Optional[float] = None
         self.last_error: Optional[str] = None
+        self._sent: List[Tuple[float, str]] = []  # (time, kind) of the requests sent in the last 30 minutes
+        self._cool_until = 0.0
+        self._probe_at = 0.0
+        self.refused = 0  # refused by Upstox (429) since the start
+        self.held = 0  # not sent: over this server's budget, or while waiting after a refusal
+
+    def requests(self, now: Optional[float] = None) -> dict:
+        """The requests sent to Upstox in the last minute and 30 minutes (by kind), against the budget."""
+        now = time.time() if now is None else now
+        self._trim(now)
+        kinds: Dict[str, int] = {}
+        for _, k in self._sent:
+            kinds[k] = kinds.get(k, 0) + 1
+        return {"last_minute": self._last_minute(now), "last_30_min": len(self._sent), "budget_minute": LIMIT_MINUTE, "budget_30_min": LIMIT_30_MIN,
+                "by_kind_30_min": kinds, "refused": self.refused, "held": self.held, "waiting_s": max(0, round(self._cool_until - now))}
 
     def describe(self) -> dict:
         return {
@@ -289,19 +315,20 @@ class UpstoxMarketData:
             "ok": self.last_error is None,
             "last_ok": datetime.fromtimestamp(self.last_ok, timezone.utc).isoformat() if self.last_ok else None,
             "error": self.last_error,
+            "requests": self.requests(),
             "yahoo": YAHOO_REFUSALS.note(),
         }
 
     def _prune(self) -> None:
-        """Drops cached bars that would be fetched again anyway: earlier days' bars of another day or older than
-        BARS_CACHE_SECONDS, and today's bars not asked for in TODAY_KEEP_SECONDS. Without this the caches keep every
+        """Drops cached bars that would be fetched again anyway: earlier days' bars of another day or not asked for in
+        BARS_KEEP_SECONDS, and today's bars not asked for in TODAY_KEEP_SECONDS. Without this the caches keep every
         symbol the trader ever shortlisted (and every expired contract), and memory grows all day, day after day."""
         now = time.time()
         if now - self._pruned_at < PRUNE_SECONDS:
             return
         self._pruned_at = now
         today = datetime.now(IST).date()
-        for k in [k for k, v in self._bars.items() if v[0][1] != today or now - v[1] > BARS_CACHE_SECONDS]:
+        for k in [k for k, v in self._bars.items() if v[0][1] != today or now - v[1] > BARS_KEEP_SECONDS]:
             del self._bars[k]
         for k in [k for k, v in self._today.items() if now - v[1] > TODAY_KEEP_SECONDS]:
             del self._today[k]
@@ -317,12 +344,53 @@ class UpstoxMarketData:
         self.last_error = message
         return UpstoxError(message, status)
 
+    # --- the request budget (LIMIT_MINUTE, LIMIT_30_MIN) -----------------------------------------------------------
+
+    @staticmethod
+    def _kind(path: str) -> str:
+        if path.startswith("/v2/market-quote/"):
+            return "quotes"
+        if path.startswith("/v3/historical-candle/") or path.startswith("/v2/historical-candle/"):
+            return "candles"
+        if path.startswith("/v2/option/"):
+            return "options"
+        if path.startswith("/v3/feed/"):
+            return "feed"  # the live feed's sign-in: always let through, as quotes are
+        return "other"
+
+    def _trim(self, now: float) -> None:
+        i = bisect.bisect_left(self._sent, (now - 1800.0,))
+        if i:
+            del self._sent[:i]
+
+    def _last_minute(self, now: float) -> int:
+        return len(self._sent) - bisect.bisect_left(self._sent, (now - 60.0,))
+
+    def _admit(self, kind: str) -> None:
+        """Counts a request about to be sent, or refuses it (UpstoxError 429, nothing sent) when it would go over the
+        budget or Upstox refused a moment ago."""
+        now = time.time()
+        self._trim(now)
+        quotes = kind in ("quotes", "feed")
+        if now < self._cool_until and kind != "feed":
+            if not quotes or now - self._probe_at < QUOTE_PROBE_SECONDS:
+                self.held += 1
+                raise UpstoxError(f"Upstox's rate limit was reached; asking again in {max(1, round(self._cool_until - now))} s", 429)
+            self._probe_at = now
+        reserve_m, reserve_h = (0, 0) if quotes else (QUOTE_RESERVE_MINUTE, QUOTE_RESERVE_30_MIN)
+        if self._last_minute(now) >= LIMIT_MINUTE - reserve_m or len(self._sent) >= LIMIT_30_MIN - reserve_h:
+            self.held += 1
+            raise UpstoxError("this server's Upstox requests are at their limit for the moment (kept under Upstox's); asked again shortly", 429)
+        self._sent.append((now, kind))
+
     async def _get(self, path: str, params: Optional[dict] = None, timeout: float = 20.0) -> dict:
         if self._sem is None:
             self._sem = asyncio.Semaphore(AT_ONCE)
         headers = {"Accept": "application/json", "Authorization": f"Bearer {self.token}"}
+        kind = self._kind(path)
         try:
             async with self._sem:
+                self._admit(kind)
                 async with httpx.AsyncClient(base_url=API, timeout=timeout, transport=self._transport, headers=headers) as client:
                     r = await client.get(path, params=params)
         except httpx.TimeoutException as exc:
@@ -332,6 +400,8 @@ class UpstoxMarketData:
         if r.status_code == 401:
             raise self._fail(f"Upstox refused the token (expired or revoked): {TOKEN_HELP}", 401)
         if r.status_code == 429:
+            self.refused += 1
+            self._cool_until = time.time() + COOL_SECONDS
             raise self._fail("Upstox's rate limit was reached; prices come from Yahoo for a moment", 429)
         try:
             body = r.json()
@@ -342,6 +412,7 @@ class UpstoxMarketData:
             detail = errors[0].get("message") or r.text[:200]
             raise self._fail(f"Upstox {r.status_code}: {detail}", r.status_code)
         self.last_ok, self.last_error = time.time(), None
+        self._cool_until = 0.0  # Upstox answers again
         return body.get("data") or {}
 
     async def _book(self, exchange: str) -> dict:
@@ -488,8 +559,9 @@ class UpstoxMarketData:
         try:
             async with self._lock(f"b:{name or key}:{interval}"):
                 hit = self._bars.get(slot)
-                if hit and hit[0] == (key, today) and time.time() - hit[1] < BARS_CACHE_SECONDS:
-                    earlier = hit[2]
+                if hit and hit[0] == (key, today):
+                    earlier = hit[2]  # earlier days' bars do not change during the day
+                    self._bars[slot] = (hit[0], time.time(), earlier)  # asked for again: kept
                 else:
                     step = 28 if unit == "minutes" and size <= 15 else 89
                     answers = await asyncio.gather(

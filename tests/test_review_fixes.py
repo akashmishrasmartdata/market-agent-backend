@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from app import config as app_config
 from app import db
-from app.market.upstox import BARS_CACHE_SECONDS, TODAY_KEEP_SECONDS
+from app.market.upstox import BARS_KEEP_SECONDS, TODAY_KEEP_SECONDS
 from app.trading import strategy as strategies
 from app.trading.broker import PaperBroker
 from app.trading.engine import MAX_KEEP_BARS, keep_bars
@@ -159,7 +159,7 @@ def test_the_upstox_bar_caches_drop_what_would_be_fetched_again():
     now = time.time()
     today = datetime.now(IST).date()
     m._bars = {("AAA", "1m", 7): (("K", today), now - 60, {}), ("OLD", "1m", 7): (("K", today - timedelta(days=1)), now - 60, {}),
-               ("STALE", "1m", 7): (("K", today), now - BARS_CACHE_SECONDS - 1, {})}
+               ("STALE", "1m", 7): (("K", today), now - BARS_KEEP_SECONDS - 1, {})}
     m._today = {("AAA", "1m"): ("K", now - 5, {}), ("GONE", "1m"): ("K", now - TODAY_KEEP_SECONDS - 1, {})}
     m._prune()
     assert set(m._bars) == {("AAA", "1m", 7)} and set(m._today) == {("AAA", "1m")}
