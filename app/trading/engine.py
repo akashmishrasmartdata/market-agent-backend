@@ -57,6 +57,7 @@ from ..llm.pricing import cost_usd
 from ..ml_server import MlServerError
 from . import allocation, atps, costs, discovery, execution, gaps, learning, regime as regimes, scanner, store
 from . import markets as markets_mod
+from . import nifty_options
 from . import plan as planner
 from . import strategy as strategies
 from ..intelligence import options_intelligence as opt_intel
@@ -315,6 +316,29 @@ def shadow_outcome(sh: dict, bars) -> Optional[Tuple[float, int, str, int]]:
     return r, label, reason, moved
 
 
+def option_shadow_outcome(sh: dict, bars) -> Optional[Tuple[float, str, float]]:
+    """(gross R, exit reason, exit premium) of a would-be option trade on the contract's own 1-minute bars: bought at
+    the ask quoted then, out at its stop or target on the premium (the stop first when one bar touches both), else at
+    the last close within the holding time. The costs (charges and half the spread) are in sh["option"]["cost_r"]."""
+    o = sh.get("option") or {}
+    if bars is None or not len(bars) or not o.get("risk"):
+        return None
+    end = sh["entry_ts"] + sh["max_hold"] * 60
+    day = ist_date(sh["entry_ts"])
+    after = [b for b in bars if sh["entry_ts"] <= b[0] < end and ist_date(b[0]) == day and ist_minute(b[0]) < 15 * 60 + 20]  # as shadow_outcome
+    if not after:
+        return None
+    px, reason = after[-1][4], "time"
+    for b in after:
+        if b[3] <= o["stop"]:
+            px, reason = o["stop"], "stop"
+            break
+        if b[2] >= o["target"]:
+            px, reason = o["target"], "target"
+            break
+    return (px - o["entry"]) / o["risk"], reason, px
+
+
 def book_imbalance(q) -> Optional[float]:
     """(bid quantity − ask quantity) / both over the best 5 levels; None without a book (replays have none)."""
     if q is None:
@@ -440,6 +464,7 @@ class Trader:
         self._inflight: Dict[tuple, asyncio.Task] = {}
         self._shadows: List[dict] = []
         self._opts: Dict[tuple, Tuple[float, Optional[dict]]] = {}
+        self._legs: Dict[tuple, Tuple[float, List[dict]]] = {}  # NIFTY Options 5-Layer: Layer 4's candidate contracts
         self._last_persist = 0.0
         self.lock = asyncio.Lock()  # one step, kill or close at a time
         self.last_error: Optional[str] = None
@@ -943,6 +968,10 @@ class Trader:
                     hit = self._opts.get((u, sd_side))
                     if not hit or time.time() - hit[0] > 45:
                         self._spawn(self._safe(self.option(u, sd_side, fresh=True)))
+                    if u == nifty_options.UNDERLYING and nifty_options.SID in self._strats:
+                        lh = self._legs.get((u, sd_side))
+                        if not lh or time.time() - lh[0] > 45:
+                            self._spawn(self._safe(self.option_legs(u, sd_side, fresh=True)))
         minute = ist_minute(now)
         self.scan_info = {
             "at": now, "members": res["members"], "priced": res["priced"], "rejected": res["rejected"], "breadth": res["breadth"],
@@ -1762,6 +1791,15 @@ class Trader:
             return await self._reject(d, "; ".join(lb), "intelligence")
         notes.extend(mi["context"])
         snap.update(mi["confirmation"])  # model inputs only (the learner's buckets do not read them)
+        if nifty_options.handles(row.id):
+            # Layers 1-3 as read at this bar (the rules already passed; recorded so every decision says why), and the
+            # 5m setups complete now: the results are split by setup.
+            try:
+                lay = nifty_options.readout(f)
+                d["layers"] = {k: lay[k] for k in ("layer1", "layer2", "layer3")}
+                d["_shadow"]["setups"] = d["setups"] = nifty_options.setups_now(f, side)
+            except Exception as exc:  # noqa: BLE001 - a record only
+                d["layers"] = {"error": str(exc)[:200]}
 
         verdict = (row.backtest or {}).get("verdict")
         gated = bool(config.REQUIRE_VALIDATED_STRATEGY and not self.replay)
@@ -1826,11 +1864,24 @@ class Trader:
         if tg["kind"] == "index":
             fut = tg["future"]
             if self.cfg.index.instrument == "options" and not self.replay:
+                five = nifty_options.handles(row.id)
                 try:
-                    opt = await self.option(sym, side)
+                    if five:
+                        # Layer 4 (NIFTY Options 5-Layer): at the money or one strike in the money, by delta, spread,
+                        # open interest and premium on their live quotes; the nearest expiry after today.
+                        cands = await self.option_legs(sym, side)
+                        lq = await self.view.quotes([c["key"] for c in cands]) if cands else {}
+                        pick = nifty_options.pick_contract(cands, {k: {"bid": q.bid, "ask": q.ask, "ltp": q.ltp, "time": q.time} for k, q in lq.items() if q is not None},
+                                                           self.view.now())
+                        d.setdefault("layers", {})["layer4"] = {k: v for k, v in pick.items() if k != "chosen"}
+                        opt = pick["chosen"]
+                    else:
+                        opt = await self.option(sym, side)
                 except Exception as exc:  # noqa: BLE001
                     return await self._reject(d, f"the option chain could not be read ({exc})", "data")
                 if not opt:
+                    if five:
+                        return await self._reject(d, f"Layer 4: no eligible option contract ({d['layers']['layer4']['why'][:300]})", "data")
                     return await self._reject(d, "no at-the-money option with a live price", "data")
                 instrument, segment, trade_key, lot, label = "option", "options", opt["key"], opt["lot"], opt["symbol"]
                 tq = (await self.view.quotes([trade_key])).get(trade_key)
@@ -1868,6 +1919,19 @@ class Trader:
         cpu = costs.round_trip(segment, exec_side, entry_u * q0, max(exit_est, 0.05) * q0) / q0
         d["charges_per_unit"] = _r(cpu, 4)
         d["_shadow"]["cost_r"] = cpu / rpu if rpu else None
+        if instrument == "option":
+            # The would-be trade on the premium itself (shadow outcomes are read on the contract's own bars): bought
+            # at the ask, the spread paid back at the exit, charges per unit; R of the premium at risk.
+            half = max(0.0, ((tq.ask or prem) - (tq.bid or prem))) / 2
+            d["_shadow"]["option"] = {"key": trade_key, "symbol": label, "entry": prem, "stop": prem - rpu, "target": prem + reward_pu, "risk": rpu,
+                                      "cost_r": (cpu + half) / rpu if rpu else None, "lot": lot, "delta": d["option"]["delta"]}
+        if nifty_options.handles(row.id) and instrument == "option":
+            l5 = nifty_options.layer5(((cpu + max(0.0, (tq.ask or prem) - (tq.bid or prem))) / rpu) if rpu else None, reward_pu / rpu if rpu else None,
+                                      hold, float(self.cfg.risk.risk_per_trade_pct), self.governance(row))
+            d.setdefault("layers", {})["layer5"] = l5
+            bad = [c for c in l5["checks"] if not c["ok"]]
+            if bad:
+                return await self._reject(d, "Layer 5: " + "; ".join(f"{c['check'].lower()}: {c['text']}" for c in bad), "levels")
 
         # The trade plan: its own reward to risk and holding time, from the setup, the market and the record.
         tplan = None
@@ -1895,6 +1959,8 @@ class Trader:
             hold = tplan["hold"]
             d.update({"target": _r(target, 4), "rr": _r(rr, 2), "max_hold": hold})
             d["_shadow"].update({"target": target, "max_hold": hold, "rr": rr, "cost_r": cpu / rpu if rpu else None})
+            if d["_shadow"].get("option"):
+                d["_shadow"]["option"]["target"] = d["_shadow"]["option"]["entry"] + reward_pu
             notes.append(planner.summary(tplan))
         if rr < sd.min_rr * 0.999:
             pw = (tplan or {}).get("p_win")
@@ -3083,6 +3149,17 @@ class Trader:
                 return 1
         return 1 if reason.startswith("target") or (p.track.get("plan") or {}).get("ext") else 0
 
+    async def option_legs(self, underlying: str, side: str, fresh: bool = False) -> List[dict]:
+        """Layer 4's candidates (NIFTY Options 5-Layer): at the money and one strike in the money, refreshed in the
+        background every scan."""
+        hit = self._legs.get((underlying, side))
+        if hit and not fresh and time.time() - hit[0] < 90:
+            return hit[1]
+        fn = getattr(self.view, "option_legs", None)
+        got = list(await fn(underlying, side)) if fn is not None else []
+        self._legs[(underlying, side)] = (time.time(), got)
+        return got
+
     async def option(self, underlying: str, side: str, fresh: bool = False) -> Optional[dict]:
         """The at-the-money option to buy, refreshed in the background every scan (a decision uses the cached one)."""
         hit = self._opts.get((underlying, side))
@@ -4060,7 +4137,7 @@ class Trader:
         if not todo:
             return {"signals": 0}
         bars_by: Dict[str, Any] = {}
-        for key in {sh["key"] for sh in todo}:
+        for key in {sh["key"] for sh in todo} | {sh["option"]["key"] for sh in todo if sh.get("option") and sh.get("stage") == "shadow"}:
             try:
                 bars_by[key] = await self.view.bars(key)
             except Exception:  # noqa: BLE001 - those signals stay unresolved
@@ -4073,6 +4150,10 @@ class Trader:
                 stats["unresolved"] += 1
                 continue
             r, label, reason, moved = res
+            opt = None
+            if sh.get("option") and sh.get("stage") == "shadow":
+                opt = option_shadow_outcome(sh, bars_by.get(sh["option"]["key"]))
+                stats["option priced" if opt else "option not priced"] += 1
             stats["target first" if label else "not target first"] += 1
             stats[f"saved by {sh['stage']}" if r < 0 else f"missed by {sh['stage']}"] += 1
             out.setdefault(sh["strategy"], []).append({
@@ -4082,6 +4163,10 @@ class Trader:
                 "timeframe": sh.get("timeframe"), "entry_minute": sh.get("entry_minute"), "rr": sh.get("rr"), "cost_r": sh.get("cost_r"),
                 "moved": moved, "rejected_at": sh["stage"], "rejected_why": str(sh.get("reason"))[:200], "version": sh.get("version"), "stop_check": sh.get("stop_check"),
                 "mode": self.mode,  # a replay's shadows are replaced when the same day is replayed again
+                **({"option_symbol": sh["option"].get("symbol"), "option_entry": sh["option"].get("entry"), "option_gross_r": round(opt[0], 4) if opt else None,
+                    "option_cost_r": None if sh["option"].get("cost_r") is None else round(float(sh["option"]["cost_r"]), 4),
+                    "option_exit_reason": opt[1] if opt else None, "option_exit": opt[2] if opt else None} if sh.get("option") and sh.get("stage") == "shadow" else {}),
+                **({"setups": sh["setups"]} if sh.get("setups") is not None else {}),
             })
         for sid, rows in out.items():
             if self.learn:

@@ -1192,8 +1192,14 @@ from ..intelligence.library import TEMPLATES as _LIBRARY  # noqa: E402
 
 LIBRARY_IDS = [k for k in _LIBRARY if k not in BUILTINS]
 BUILTINS.update({k: v for k, v in _LIBRARY.items() if k in LIBRARY_IDS})
+# NIFTY Options 5-Layer (app/trading/nifty_options.py, the owner's design of 22 Dec 2026): NIFTY options only, off until
+# switched on, not in a trader's default set.
+from .nifty_options import DEFINITION as _NIFTY_OPTIONS, SID as NIFTY_OPTIONS_ID  # noqa: E402
+
+BUILTINS[NIFTY_OPTIONS_ID] = _NIFTY_OPTIONS
+OPTIONS_IDS = [NIFTY_OPTIONS_ID]
 INTRADAY_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding", "intraday") == "intraday"]
-DEFAULT_INTRADAY = [k for k in INTRADAY_BUILTINS if k not in LIBRARY_IDS]  # a trader's strategies unless chosen otherwise
+DEFAULT_INTRADAY = [k for k in INTRADAY_BUILTINS if k not in LIBRARY_IDS and k not in OPTIONS_IDS]  # a trader's strategies unless chosen otherwise
 SWING_BUILTINS = [k for k, v in BUILTINS.items() if v.get("holding") == "swing"]
 
 

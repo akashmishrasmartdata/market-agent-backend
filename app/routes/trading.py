@@ -602,7 +602,7 @@ async def list_strategies() -> dict:
             "single_strategy": config.SINGLE_STRATEGY, "trades_with": [r.id for r in items if store.is_on(r)] if config.SINGLE_STRATEGY else None,
             "paper_trades_with": [o["id"] for o in outs if o["governance"]["mode"] == "paper" and o.get("trading")] if config.SINGLE_STRATEGY else None,
             "shadow_only": [o["id"] for o in outs if o["governance"]["mode"] == "shadow"] if config.SINGLE_STRATEGY else None,
-            "validated_gate": bool(config.REQUIRE_VALIDATED_STRATEGY), "master": list(atps.IDS)}
+            "validated_gate": bool(config.REQUIRE_VALIDATED_STRATEGY), "master": list(atps.IDS), "may_be_approved": list(discovery.masters())}
 
 
 @router.get("/strategies/{sid}/shadow")
@@ -843,7 +843,7 @@ async def tradable_markets(request: Request) -> dict:
     members = await _nifty500(request)
     return {"indices": [{"id": u, "name": n, "exchange": ex, "options": o, "future": f}
                         for (u, (n, ex, o)), f in zip(markets_mod.INDICES.items(), futs)],
-            "default_index": markets_mod.DEFAULT_INDEX, "max_stocks": markets_mod.MAX_STOCKS,
+            "default_index": markets_mod.DEFAULT_INDEX, "max_stocks": markets_mod.MAX_STOCKS, "fixed_index": markets_mod.FIXED_INDEX,
             "stocks": [{"symbol": m.symbol, "name": m.name, "industry": m.industry} for m in members],
             "not_tradable": "Sector indices such as Nifty IT or Nifty Pharma have no options or futures, so they cannot be traded."}
 
@@ -862,6 +862,9 @@ async def strategy_markets(sid: str, body: MarketsIn, request: Request) -> dict:
             members = {m.symbol for m in await _nifty500(request)}
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(503, f"The Nifty 500 list could not be read ({exc}); try again in a minute.") from exc
+    fixed = markets_mod.FIXED_INDEX.get(sid)
+    if fixed and body.index is not None and body.index != fixed:
+        raise HTTPException(400, f"This strategy trades {', '.join(fixed)} options only; its index cannot be changed.")
     try:
         change = markets_mod.check(body.index, body.stocks, members)
     except markets_mod.MarketsError as exc:

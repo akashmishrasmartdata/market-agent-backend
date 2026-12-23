@@ -288,6 +288,13 @@ class LiveView:
     async def index_future(self, underlying: str) -> Optional[dict]:
         return await self.market.index_future(underlying)
 
+    async def option_legs(self, underlying: str, side: str) -> List[dict]:
+        """NIFTY Options 5-Layer's Layer 4 candidates: at the money and one strike in the money, nearest expiry after
+        today (nifty_options.legs)."""
+        from . import nifty_options
+
+        return await nifty_options.legs(self.options, underlying, side)
+
     async def option_for(self, underlying: str, side: str) -> Optional[dict]:
         """The at-the-money call (long) or put (short) of the nearest expiry more than a day away (expiry-day options
         swing too fast for these stops)."""
@@ -498,6 +505,9 @@ class ReplayView:
 
     async def option_for(self, underlying: str, side: str) -> Optional[dict]:
         return None  # past options cannot be priced: the replay trades the futures
+
+    async def option_legs(self, underlying: str, side: str) -> List[dict]:
+        return []
 
     def session(self) -> Tuple[float, float]:
         o = datetime(self.day.year, self.day.month, self.day.day, 9, 15, tzinfo=IST).timestamp()

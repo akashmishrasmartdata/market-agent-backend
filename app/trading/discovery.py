@@ -1067,13 +1067,22 @@ def validated(approved: Optional[dict], sid: str, version: Optional[int]) -> boo
 # shadow only (each signal goes through every check and its would-be outcome is recorded, no paper trade). Real orders
 # stay off (config.LIVE_TRADING_ENABLED).
 FAILED_VERDICTS = ("losing", "unproven")
+# The strategies that may be approved to paper-trade on their own: the master (ATPS, through the strategy research and
+# the shadow paper test) and NIFTY Options 5-Layer (through its own shadow record on option premiums,
+# nifty_options.VALIDATION, which its routes check before the owner's approval is taken).
+OPTIONS_MASTERS = ("nifty-options-5layer",)
+
+
+def masters() -> tuple:
+    """Read at each call (atps.IDS may change at run time, as the tests change it)."""
+    return tuple(atps.IDS) + OPTIONS_MASTERS
 
 GOVERNANCE_TEXT = {
     "approved": "Approved: passed the research, the shadow paper test and your approval. Switched on, it paper-trades on its own.",
     "failed": "Validation failed: it is watched in shadow only when switched on (every signal is checked and its would-be outcome "
               "recorded, no paper trade).",
     "unvalidated": "Not validated: research and backtests only. Switched on, it is watched in shadow only (no paper trade).",
-    "not_master": "Only the master strategy (ATPS) can be approved to trade on its own; this one is watched in shadow only when switched on.",
+    "not_master": "Only the master strategy (ATPS) and NIFTY Options 5-Layer can be approved to trade on their own; this one is watched in shadow only when switched on.",
 }
 
 
@@ -1084,7 +1093,7 @@ def permission(row: Any, approved: Optional[dict], gate: bool = True, replay: bo
     sid, version = getattr(row, "id", None), getattr(row, "version", None)
     on = bool(getattr(row, "trading", None))
     verdict = (getattr(row, "backtest", None) or {}).get("verdict")
-    master = tuple(atps.IDS)
+    master = masters()
     if validated(approved, sid, version) and sid in master:
         status = "approved"
     elif sid not in master:

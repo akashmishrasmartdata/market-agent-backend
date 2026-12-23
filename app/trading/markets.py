@@ -27,6 +27,8 @@ INDICES: Dict[str, tuple] = {
 INDEX_IDS: List[str] = list(INDICES)
 DEFAULT_INDEX: List[str] = ["NIFTY", "BANKNIFTY"]
 MAX_STOCKS = 50
+# Strategies made for one index only (NIFTY Options 5-Layer: NIFTY options): that index, whatever is stored.
+FIXED_INDEX: Dict[str, List[str]] = {"nifty-options-5layer": ["NIFTY"]}
 
 
 class MarketsError(ValueError):
@@ -45,7 +47,10 @@ def of(row: Any) -> dict:
     """The choice as stored, filled in: {"index": "all" | [ids], "stocks": "all" | [symbols]}."""
     m = getattr(row, "markets", None) or {}
     idx = m.get("index")
-    if idx != "all":
+    fixed = FIXED_INDEX.get(getattr(row, "id", None) or "")
+    if fixed:
+        idx = list(fixed)
+    elif idx != "all":
         idx = [x for x in INDEX_IDS if x in (idx or [])] or list(DEFAULT_INDEX)
     st = m.get("stocks")
     if st != "all":

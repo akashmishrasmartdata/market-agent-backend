@@ -378,7 +378,8 @@ def _clauses(rule: dict) -> list:
 # exercised, causal, the engines' own unit tests); the mirror and the backtest checks below cover them too.
 from app.intelligence.library import TEMPLATES as _LIBRARY  # noqa: E402
 
-ORIGINAL = [k for k in strategies.BUILTINS if k not in _LIBRARY]
+# NIFTY Options 5-Layer also reads the detectors: its own tests are in tests/test_nifty_options.py.
+ORIGINAL = [k for k in strategies.BUILTINS if k not in _LIBRARY and k not in strategies.OPTIONS_IDS]
 
 
 @pytest.mark.parametrize("sid", ORIGINAL)
@@ -442,10 +443,10 @@ _PAIRS = [(("bbands", "lower"), ("bbands", "upper")), (("donchian", "upper"), ("
 PAIR = {**dict(_PAIRS), **{b: a for a, b in _PAIRS}}
 SIGNED = {("roc", "value"), ("ema_slope", "pct"), ("ema_slope", "atr"), ("ma_dist", "atr"), ("ma_dist", "pct"), ("squeeze", "momentum"),
           ("structure", "trend"), ("supertrend", "direction"), ("day", "change_pct"), ("macd", "macd"), ("macd", "signal"), ("macd", "hist"),
-          ("obv", "value"), ("obv", "signal"), ("ctx", "model_expected_return_pct"), ("ctx", "news_sentiment")}
+          ("obv", "value"), ("obv", "signal"), ("ctx", "model_expected_return_pct"), ("ctx", "news_sentiment"), ("regime_state", "bias")}
 CENTRED = {("rsi", "value"): 100.0, ("ctx", "model_prob_up"): 1.0}  # mirrored: centre - x
 SWAPPED = {("adx", "plus_di"), ("adx", "minus_di")}  # mirrored: the other one, not negated
-SAME = {("adx", "adx"), ("rvol", "value"), ("rvol_tod", "value"), ("volume_z", "value"), ("price", "body_pct"), ("squeeze", "fired")}
+SAME = {("adx", "adx"), ("rvol", "value"), ("rvol_tod", "value"), ("volume_z", "value"), ("price", "body_pct"), ("squeeze", "fired"), ("chop", "value")}
 DISCRETE = {("supertrend", "direction"), ("structure", "trend")}  # +1 / -1: "is" means above 0
 # Distances that are both positive, one each way: the mirror reads the other one against the same number.
 PAIRED_VALUE = {("sr_zones", "room_down_atr"), ("sr_zones", "room_up_atr")}
@@ -455,9 +456,23 @@ FORMULA_MIRROR = {"(lowest(low, 6) - ema(21)) / atr(14)": "(ema(21) - highest(hi
                   "lowest(close, 6) - ema(50)": "ema(50) - highest(close, 6)",
                   "avg(prev(volume, 1), 5) / avg(prev(volume, 6), 20)": "avg(prev(volume, 1), 5) / avg(prev(volume, 6), 20)",
                   "(close - low) / (high - low)": "(high - close) / (high - low)",
-                  "(close - ema(21)) / atr(14)": "(ema(21) - close) / atr(14)"}
+                  "(close - ema(21)) / atr(14)": "(ema(21) - close) / atr(14)",
+                  # NIFTY Options 5-Layer (app/trading/nifty_options.py): its detectors' long and short outputs
+                  'min(abs(regime_state(out="regime") - 4), 1)': 'min(abs(regime_state(out="regime") - 4), 1)',
+                  'min(abs(regime_state(out="regime") - 3), 1)': 'min(abs(regime_state(out="regime") - 3), 1)',
+                  'highest(smc(strength=3, displacement=1.5, out="mss_down"), 4)': 'highest(smc(strength=3, displacement=1.5, out="mss_up"), 4)',
+                  'highest(price_action(lookback=20, retest_bars=10, tolerance=0.25, out="retest_up"), 3)':
+                      'highest(price_action(lookback=20, retest_bars=10, tolerance=0.25, out="retest_down"), 3)',
+                  "highest(rvol(20), 12)": "highest(rvol(20), 12)",
+                  'highest(liquidity(strength=3, tolerance=0.15, out="bsl_swept"), 3)': 'highest(liquidity(strength=3, tolerance=0.15, out="ssl_swept"), 3)',
+                  'highest(liquidity(strength=3, tolerance=0.15, out="ssl_swept"), 6)': 'highest(liquidity(strength=3, tolerance=0.15, out="bsl_swept"), 6)',
+                  'highest(structure(strength=3, out="choch_up"), 6)': 'highest(structure(strength=3, out="choch_down"), 6)',
+                  'highest(structure(strength=3, out="bos_up"), 3)': 'highest(structure(strength=3, out="bos_down"), 3)',
+                  "close - highest(prev(high, 1), 3)": "lowest(prev(low, 1), 3) - close",
+                  "(min(open, close) - low) / atr(14)": "(high - max(open, close)) / atr(14)",
+                  "(close - lowest(low, 5)) / atr(14)": "(highest(high, 5) - close) / atr(14)"}
 # A level's mirror: the level on the mirror image is the mirror of the other side's level.
-LEVEL_MIRROR = {"lowest(low, 6) - 0.15 * atr(14)": "highest(high, 6) + 0.15 * atr(14)"}
+LEVEL_MIRROR = {"lowest(low, 6) - 0.15 * atr(14)": "highest(high, 6) + 0.15 * atr(14)", "lowest(low, 5) - 0.1 * atr(14)": "highest(high, 5) + 0.1 * atr(14)"}
 
 
 def _key(o: dict):
@@ -605,7 +620,7 @@ def test_each_builtin_runs_without_look_ahead_and_with_sound_levels(sid):
 
 
 def test_every_builtin_is_counted():
-    assert len(strategies.BUILTINS) == 27 + len(_LIBRARY) == 46
+    assert len(strategies.BUILTINS) == 27 + len(_LIBRARY) + len(strategies.OPTIONS_IDS) == 47
     assert list(strategies.BUILTINS)[:2] == list(strategies.ATPS_IDS) and set(strategies.ATPS_IDS) <= set(strategies.INTRADAY_BUILTINS)
     assert set(strategies.INTRADAY_BUILTINS) | set(strategies.SWING_BUILTINS) == set(strategies.BUILTINS)
     assert {k for k in strategies.BUILTINS if strategies.builtin(k).live_only} == {"ai-prediction", "news-momentum"}

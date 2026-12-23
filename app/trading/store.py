@@ -173,6 +173,8 @@ def is_validated(r: Any) -> bool:
 # on their own, kept apart from the paper portfolio and its trades (newest last, at most SHADOW_KEEP per strategy).
 SHADOW_KEY = "governance:shadow:"  # + strategy id
 SHADOW_KEEP = 2000
+# An index signal's option, priced on the contract's own bars, and the 5m setups behind it (NIFTY Options 5-Layer).
+SHADOW_OPTION_FIELDS = ("option_symbol", "option_entry", "option_gross_r", "option_cost_r", "option_exit_reason", "option_exit", "setups")
 
 
 async def add_shadow_trades(cache: "Cache", sid: str, agent_id: Optional[str], rows: List[dict]) -> None:
@@ -180,13 +182,23 @@ async def add_shadow_trades(cache: "Cache", sid: str, agent_id: Optional[str], r
     have = await cache.get(key) or []
     for r in rows:
         have.append({k: r.get(k) for k in ("symbol", "side", "day", "entry_minute", "timeframe", "r", "cost_r", "rr", "exit_reason",
-                                             "label_target_first", "regime")} | {"agent": agent_id, "version": r.get("version")})
+                                             "label_target_first", "regime")}
+                    | {k: r[k] for k in SHADOW_OPTION_FIELDS if k in r} | {"agent": agent_id, "version": r.get("version")})
     await cache.put(key, have[-SHADOW_KEEP:])
 
 
+def shadow_net(r: dict) -> Optional[float]:
+    """A would-be trade's result in R after costs: on the option premium when it was priced on the contract's own bars
+    (an index signal buys an option), else on the watched price (engine.shadow_outcome already took its costs off)."""
+    if r.get("option_gross_r") is not None:
+        return float(r["option_gross_r"]) - float(r.get("option_cost_r") or 0)
+    return None if r.get("r") is None else float(r["r"])
+
+
 def shadow_summary(rows: List[dict]) -> dict:
-    """The shadow record in R after costs (the cost of each would-be trade, in R, taken off its result)."""
-    net = [float(r["r"]) - float(r.get("cost_r") or 0) for r in rows if r.get("r") is not None]
+    """The shadow record in R after costs. Each row's r already has its costs taken off (engine.shadow_outcome); an
+    option trade priced on its own bars counts on the premium (shadow_net)."""
+    net = [x for x in (shadow_net(r) for r in rows) if x is not None]
     wins = [x for x in net if x > 0]
     losses = [-x for x in net if x < 0]
     days = sorted({r.get("day") for r in rows if r.get("day")})
@@ -194,8 +206,9 @@ def shadow_summary(rows: List[dict]) -> dict:
             "win_rate": round(len(wins) / len(net), 4) if net else None, "avg_net_r": round(sum(net) / len(net), 4) if net else None,
             "total_net_r": round(sum(net), 3) if net else None,
             "profit_factor": round(sum(wins) / sum(losses), 3) if losses and wins else (None if not net else (0.0 if not wins else None)),
+            "priced_on_option_premiums": sum(1 for r in rows if r.get("option_gross_r") is not None),
             "note": "Would-be trades of a strategy watched in shadow only: never placed, so no fill, slippage or queue is real. "
-                    "In R after the estimated costs; not a validation."}
+                    "In R after the estimated costs (on the option premium where it was priced); not a validation."}
 
 
 def switch_refusal(r: Any, sd: Optional[strategies.StrategyDef] = None) -> Optional[str]:

@@ -98,7 +98,8 @@ def test_the_shadow_record_is_kept_apart_and_summarised(client):
     out = client.get("/v1/trading/strategies/ema-crossover/shadow", headers=KEY).json()
     s = out["summary"]
     assert s["trades"] == 3 and s["sessions"] == 2 and s["win_rate"] == pytest.approx(1 / 3, abs=1e-4)
-    assert s["total_net_r"] == pytest.approx(1.9 - 2.2) and s["profit_factor"] == pytest.approx(1.9 / 2.2, abs=1e-3)
+    # r is already after costs (engine.shadow_outcome takes cost_r off): the summary must not take it off again
+    assert s["total_net_r"] == pytest.approx(0.0) and s["profit_factor"] == pytest.approx(2.0 / 2.0, abs=1e-3)
     assert [t["symbol"] for t in out["trades"]] == ["CCC", "BBB", "AAA"] and out["trades"][0]["version"] == 2 and "not a validation" in s["note"]
     # Nothing of it is a paper trade or a learning sample.
 
@@ -111,3 +112,12 @@ def test_the_shadow_record_is_kept_apart_and_summarised(client):
 
 def test_real_orders_stay_off():
     assert app_config.LIVE_TRADING_ENABLED is False
+
+
+def test_an_option_shadow_counts_on_its_premium():
+    rows = [{"symbol": "NIFTY", "side": "long", "day": "2026-12-23", "r": 1.8, "cost_r": 0.1, "option_gross_r": -1.0, "option_cost_r": 0.12,
+             "option_symbol": "NIFTY 2026-12-30 25500 CE", "setups": ["trend_pullback"]},
+            {"symbol": "NIFTY", "side": "short", "day": "2026-12-23", "r": -1.1, "cost_r": 0.1}]
+    s = store.shadow_summary(rows)
+    assert s["trades"] == 2 and s["priced_on_option_premiums"] == 1
+    assert s["total_net_r"] == pytest.approx(-1.12 - 1.1)  # the premium's result, not the index's +1.8

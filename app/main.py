@@ -55,6 +55,7 @@ from .routes import paper as paper_routes
 from .routes import research as research_routes
 from .routes import intelligence as intelligence_routes
 from .routes import trading as trading_routes
+from .routes import nifty_options as nifty_options_routes
 from .routes import validation as validation_routes
 from .routes.agents import new_schedule
 from .scheduler import Scheduler
@@ -213,6 +214,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.include_router(paper_routes.router)
     app.include_router(research_routes.router)
     app.include_router(intelligence_routes.router)
+    app.include_router(nifty_options_routes.router)  # before /v1/trading's own routes (its paths are longer)
     app.include_router(trading_routes.router)
     app.include_router(events_routes.router)
     app.include_router(insights_routes.router)
