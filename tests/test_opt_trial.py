@@ -506,6 +506,111 @@ def test_an_entry_the_book_s_capital_cannot_carry_is_refused(monkeypatch):
     assert b["state"][DAY.isoformat()]["skips"] == 1  # final: not tried again every look
 
 
+class MarginFeed(FakeFeed):
+    """The fake market with Upstox's margin calculator: it answers `answer` (or raises `error`); every call is kept."""
+
+    def __init__(self, *a, answer=None, error=None, **k) -> None:
+        super().__init__(*a, **k)
+        self.answer, self.error, self.asked = answer, error, []
+
+    async def margin(self, legs):
+        self.asked.append([dict(l) for l in legs])
+        if self.error is not None:
+            raise self.error
+        return self.answer
+
+
+UPSTOX_ANSWER = {"margins": [{"span_margin": 120000.0, "exposure_margin": 33000.0, "net_buy_premium": 0.0, "total_margin": 153000.0}] * 2,
+                 "required_margin": 306000.0, "final_margin": 185000.0}
+
+
+def test_a_sold_structure_is_checked_on_upstox_s_margin_calculator_and_blocks_its_final_margin():
+    feed = MarginFeed(history() + session(DAY, [F0] * 375), daily_rows(), answer=UPSTOX_ANSWER)
+    tr = trial_with(feed, SID)
+    run_day(tr, feed, frm=(9, 19, 0), to=(9, 21, 0))
+    b = tr.books[SID]
+    pos = b["position"]
+    assert pos is not None and len(feed.asked) == 1
+    asked = feed.asked[0]
+    assert sorted(l["side"] for l in asked) == ["sell", "sell"] and all(l["qty"] == 65 and l["price"] > 0 and l["key"] for l in asked)  # both legs together
+    assert pos["margin"] == 185000.0 and pos["margin_basis"] == "upstox" and pos["margin_how"] == O.UPSTOX_HOW
+    up = pos["upstox_margin"]
+    assert up == {"final": 185000.0, "required": 306000.0, "product": "I",
+                  "legs": [{"span": 120000.0, "exposure": 33000.0, "premium": 0.0, "additional": 0.0, "total": 153000.0}] * 2}
+    assert O.position_out(pos, tr.quotes)["upstox_margin"] == up and tr.status["margin"]["source"] == "upstox"
+    run_day(tr, feed, frm=(9, 21, 5), to=(15, 25, 0), every=30)
+    t = b["trades"][-1]
+    assert t["margin"] == 185000.0 and t["margin_basis"] == "upstox" and t["upstox_margin"] == up and t["margin_how"] == O.UPSTOX_HOW
+    row = O.day_report(b, tr.strats[SID], DAY.isoformat())["trades"][-1]
+    assert row["upstox_margin"] == up and row["margin_how"] == O.UPSTOX_HOW and row["margin_basis"] == "upstox"
+    assert len(feed.asked) == 1  # asked once, at the entry
+
+
+def test_upstox_s_margin_is_what_the_capital_check_uses_and_a_larger_one_than_the_book_refuses_the_entry():
+    feed = MarginFeed(history() + session(DAY, [F0] * 375), daily_rows(), answer={"margins": [], "required_margin": 700000.0, "final_margin": 650000.0})
+    tr = trial_with(feed, SID)
+    run_day(tr, feed, frm=(9, 19, 0), to=(9, 30, 0))
+    b = tr.books[SID]
+    assert b["position"] is None and b["trades"] == []
+    assert any("insufficient capital" in e["text"] and "Upstox's margin calculator" in e["text"] and "Rs 650," in e["text"] for e in b["events"])
+    assert O.margin_for([{"side": "sell", "type": t, "qty": 65, "entry": 100.0, "strike": 25500.0} for t in ("CE", "PE")], F0)[0] < O.CAPITAL  # the estimate fits
+
+
+def test_when_upstox_s_margin_cannot_be_read_the_estimate_is_used_and_the_trade_says_so():
+    from app.market.upstox import UpstoxError
+
+    feed = MarginFeed(history() + session(DAY, [F0] * 375), daily_rows(), error=UpstoxError("Upstox's margin calculator refused this token (401)", 401))
+    tr = trial_with(feed, SID)
+    run_day(tr, feed, frm=(9, 19, 0), to=(9, 21, 0))
+    pos = tr.books[SID]["position"]
+    assert pos is not None and pos["margin_basis"] == "estimated" and pos["upstox_margin"] is None
+    assert pos["margin"] == pytest.approx(O.margin_for(pos["legs"], pos["under_entry"])[0], abs=0.01)
+    assert pos["margin_how"].startswith("estimated:") and "refused this server's token" in pos["margin_how"]
+    assert tr.status["margin"]["source"] == "estimated" and "refused" in tr.status["margin"]["why"]
+    legs, n = pos["legs"], len(feed.asked)
+    assert n == 1
+    assert asyncio.run(tr._upstox_margin(legs, feed.now + 60)) == (None, tr._margin_off_why) and len(feed.asked) == n  # not asked again soon
+    feed.error, feed.answer = None, {"final_margin": 100000.0}
+    up, why = asyncio.run(tr._upstox_margin(legs, feed.now + O.MARGIN_OFF_S + 1))
+    assert up["final"] == 100000.0 and up["legs"] == [] and why is None and len(feed.asked) == n + 1
+    for bad in ({"status": "error"}, {"final_margin": 0}, {"final_margin": "185000"}, {"final_margin": True}, None):
+        feed.answer = bad
+        assert asyncio.run(tr._upstox_margin(legs, feed.now + O.MARGIN_OFF_S + 2)) == (None, "Upstox's margin answer had no final margin")
+    feed.error = RuntimeError("connection reset")
+    up, why = asyncio.run(tr._upstox_margin(legs, feed.now + O.MARGIN_OFF_S + 3))
+    assert up is None and "could not be read: connection reset" in why and tr._margin_off_until < feed.now + O.MARGIN_OFF_S + 3 + 60  # not switched off for long
+
+
+def test_a_bought_option_alone_blocks_its_premium_and_upstox_is_not_asked():
+    feed = MarginFeed(history() + session(DAY, [F0] * 375), daily_rows(), answer=UPSTOX_ANSWER)
+    tr = trial_with(feed)
+    legs = [{"key": "NSE_FO|1", "side": "buy", "type": "CE", "qty": 65, "entry": 120.0, "strike": 25500.0}]
+    assert asyncio.run(tr._upstox_margin(legs, feed.now)) == (None, None) and feed.asked == []
+    assert O.OptionsTrial._margin(legs, F0, None, None) == (pytest.approx(120.0 * 65), O.PREMIUM_HOW, "premium")
+    plain = trial_with(FakeFeed(history() + session(DAY, [F0] * 375), daily_rows()))  # a feed without the calculator: the estimate, nothing said
+    sold = [{**legs[0], "side": "sell"}]
+    assert asyncio.run(plain._upstox_margin(sold, feed.now)) == (None, None)
+    m, how, basis = O.OptionsTrial._margin(sold, F0, None, None)
+    assert basis == "estimated" and how.startswith("estimated:") and "(" not in how.split(")")[-1]
+
+
+def test_the_margin_check_asks_upstox_once_for_a_sample_iron_fly_and_saves_nothing():
+    feed = MarginFeed(history() + session(DAY, [F0] * 375), daily_rows(),
+                      answer={"margins": [{"total_margin": 1.0}] * 4, "required_margin": 310000.0, "final_margin": 48000.0})
+    cache = LeaseCache()
+    tr = trial_with(feed, cache=cache)
+    before = copy.deepcopy(cache.d)
+    out = asyncio.run(tr.margin_check(now=ep(DAY, 16, 0, 0)))
+    assert out["ok"] is True and out["upstox"]["final"] == 48000.0 and out["upstox"]["required"] == 310000.0 and len(out["upstox"]["legs"]) == 4
+    assert [l["side"] for l in out["legs"]] == ["sell", "sell", "buy", "buy"] and all(l["qty"] == 65 for l in out["legs"])
+    sells = {l["symbol"].split()[-2] for l in out["legs"] if l["side"] == "sell"}
+    assert len(sells) == 1 and out["estimate"] is not None and out["real_orders"] is False and out["paper_only"] is True
+    assert len(feed.asked) == 1 and cache.d == before and all(not b.get("trades") for b in tr.books.values())
+    feed.error = RuntimeError("Upstox's margin calculator refused this token (401)")
+    bad = asyncio.run(tr.margin_check(now=ep(DAY, 16, 0, 5)))
+    assert bad["ok"] is False and "refused this token" in bad["why"]
+
+
 def test_the_calendar_of_24_dec_2026_and_the_next_expiry():
     """24 Dec 2026 is a Thursday (NSE's holiday is Christmas, Friday 25 Dec); the trial reads the exchange's own calendar
     at runtime and makes no entry until Upstox confirms the day. The nearest NIFTY expiry from 24 Dec is Tuesday 29 Dec
@@ -647,6 +752,39 @@ def test_a_leg_with_no_offer_waits_and_the_other_leg_s_rules_go_on():
     run_day(tr, feed, frm=(11, 2, 10), to=(15, 25, 0), every=30)
     t = b["trades"][0]
     assert next(l for l in t["legs"] if l["type"] == "PE")["exit_reason"] == "time 15:15"
+
+
+def test_a_manual_exit_closes_every_open_leg_at_the_next_look_at_its_book_s_price_and_is_marked_manual():
+    feed = FakeFeed(history() + session(DAY, [F0] * 375), daily_rows())
+    tr = trial_with(feed, SID)
+    run_day(tr, feed, frm=(9, 19, 0), to=(10, 0, 0))
+    b = tr.books[SID]
+    assert b["position"] is not None
+    with pytest.raises(ValueError):
+        asyncio.run(tr.request_exit("opt-iron-fly"))  # it holds nothing
+    ce = next(l for l in b["position"]["legs"] if l["type"] == "CE")
+    feed.no_ask.add(ce["key"])  # nobody offers the call for a moment
+    feed.now = ep(DAY, 10, 0, 2)
+    out = asyncio.run(tr.request_exit(SID, now=feed.now))
+    assert out["position"] == b["position"]["id"] and O.position_out(b["position"], tr.quotes)["manual_exit"] == feed.now
+    assert all(l.get("exit") is None for l in b["position"]["legs"])  # nothing is closed by the request itself
+    run_day(tr, feed, frm=(10, 0, 5), to=(10, 0, 5))
+    pos = b["position"]
+    pe = next(l for l in pos["legs"] if l["type"] == "PE")
+    assert pe["exit_reason"] == O.MANUAL_EXIT and pe["exit"] == pytest.approx(feed.q(pe["key"]).asks[0][0])  # bought back at the offer
+    leg = next(l for l in pos["legs"] if l["type"] == "CE")
+    assert leg.get("exit") is None and leg["closing"] == O.MANUAL_EXIT  # no offer: it waits, no price is made up
+    assert O.status_of(tr, SID, feed.now)["label"] == "Exit pending"
+    feed.no_ask.clear()
+    run_day(tr, feed, frm=(10, 0, 10), to=(10, 0, 10))
+    assert b["position"] is None
+    t = b["trades"][-1]
+    assert t["manual"] is True and t["exit_reason"] == O.MANUAL_EXIT and t["net"] == pytest.approx(t["gross"] - t["charges"])
+    row = O.day_report(b, tr.strats[SID], DAY.isoformat())["trades"][-1]
+    assert row["manual"] is True and row["time_exit"] == "15:15" and row["exit_reason"] == O.MANUAL_EXIT
+    assert any("manual exit asked" in e["text"] for e in b["events"]) and tr.is_on(SID)  # the strategy stays on
+    run_day(tr, feed, frm=(10, 0, 15), to=(15, 25, 0), every=30)
+    assert len(b["trades"]) == 1  # one 9:20 straddle a day: no second entry after the manual exit
 
 
 def test_a_price_gap_through_a_stop_fills_at_the_next_executable_price_never_at_the_stop():
@@ -910,6 +1048,12 @@ def test_the_options_trial_routes(client):
     assert r["archived"]
     assert len(client.get("/v1/trading/options-trial/opt-iron-fly", headers=KEY).json()["archived"]) == 1
     assert client.get("/v1/trading/options-trial/nope", headers=KEY).status_code == 404
+    assert client.get("/v1/trading/options-trial", headers=KEY).json()["can_exit"] is False  # no trial runs in the test app
+    assert client.post("/v1/trading/options-trial/opt-iron-fly/exit", json={}, headers=KEY).status_code == 400
+    r = client.post("/v1/trading/options-trial/opt-iron-fly/exit", json={"confirm": True}, headers=KEY)
+    assert r.status_code == 409 and "not running the options trial" in r.json()["detail"]
+    assert client.post("/v1/trading/options-trial/nope/exit", json={"confirm": True}, headers=KEY).status_code == 404
+    assert client.get("/v1/trading/options-trial/margin-check", headers=KEY).status_code == 409  # no running trial here (not a strategy id)
 
 
 def test_the_daily_summary_route():
@@ -964,10 +1108,18 @@ def test_no_options_trial_path_can_place_modify_or_cancel_an_order(monkeypatch, 
         assert client.post(path, json=body, headers=KEY).status_code == 200
     for path in ("/v1/trading/options-trial", "/v1/trading/options-trial/opt-iron-fly", "/v1/trading/options-trial/daily"):
         assert client.get(path, headers=KEY).status_code == 200
+    assert client.post("/v1/trading/options-trial/opt-iron-fly/exit", json={"confirm": True}, headers=KEY).status_code == 409  # refused, nothing sent
+    feed2 = FakeFeed(history() + session(DAY, [F0] * 375), daily_rows())  # the owner's manual exit: paper, through the same exits
+    tr2 = trial_with(feed2, SID)
+    run_day(tr2, feed2, frm=(9, 19, 0), to=(10, 0, 0))
+    asyncio.run(tr2.request_exit(SID, now=feed2.now))
+    run_day(tr2, feed2, frm=(10, 0, 5), to=(10, 0, 5))
+    assert tr2.books[SID]["position"] is None and tr2.books[SID]["trades"][-1]["manual"] is True and not tr2.status["errors"]
 
 
 def test_the_live_feed_only_reads_market_data():
-    """UpstoxFeed's every call: the market data client's reads (GET), never anything else."""
+    """UpstoxFeed's every call: the market data client's reads (GET) and its margin calculator, never anything else (the
+    client itself refuses any other request that is not a read: test_upstox)."""
     calls = []
 
     class Market:
@@ -993,6 +1145,10 @@ def test_the_live_feed_only_reads_market_data():
             calls.append(("timings", day))
             return None
 
+        async def margin(self, legs, product="I"):
+            calls.append(("margin", product, tuple(l["key"] for l in legs)))
+            return {"final_margin": 1.0}
+
     class Options:
         async def expiries(self, u):
             calls.append(("expiries", u))
@@ -1013,11 +1169,13 @@ def test_the_live_feed_only_reads_market_data():
         assert (await f.timings(DAY))[1] is True and (await f.timings(date(2026, 12, 24)))[1] is False
         await f.expiries()
         await f.chain("2026-12-29")
+        await f.margin([{"key": "NSE_FO|1", "qty": 65, "side": "sell", "price": 100.0}])
 
     asyncio.run(go())
     gets = [c[1] for c in calls if c[0] == "GET"]
     assert gets and all(g.startswith("/v3/historical-candle/") for g in gets)
-    assert {c[0] for c in calls} <= {"index_future", "full_quotes", "key_bars", "GET", "timings", "expiries", "chain"}
+    assert {c[0] for c in calls} <= {"index_future", "full_quotes", "key_bars", "GET", "timings", "expiries", "chain", "margin"}
+    assert ("margin", "I", ("NSE_FO|1",)) in calls  # Upstox's margin calculator, intraday: it computes, it places nothing
     from app.market import upstox
 
     assert not [n for n in dir(upstox.UpstoxMarketData) if n.lower().startswith(("_post", "post", "_put", "place", "order"))]

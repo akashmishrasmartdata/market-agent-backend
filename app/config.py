@@ -159,6 +159,15 @@ STRATEGY_TRIAL = _on("STRATEGY_TRIAL")
 # traded live in market hours on Upstox's quotes (with the scheduler and Upstox). Every one starts switched off; the owner
 # switches them on one by one. Paper only: it never places an order. On unless set to 0 / off.
 OPTIONS_TRIAL = _on("OPTIONS_TRIAL")
+# SHADOW mode (app/trading/opt_trial.py ShadowTrial): a strategy the owner puts in shadow mode is evaluated on the same
+# quotes and rules in a book of its own whose outcomes are hypothetical (no paper trade; apart from every P&L). Every
+# strategy starts off; with none in shadow mode it reads nothing. Runs with the options trial; on unless set to 0 / off.
+OPTIONS_SHADOW = _on("OPTIONS_SHADOW")
+# Trade intelligence (app/tradeintel): the market every minute of the session (NIFTY, its 50 members, sectors, the option
+# chain, indicators, the 13 engines, news, global markets) and the options trial's signals, trades, legs and marks, kept
+# on MongoDB for analysis and research datasets. It records only: it never trades or changes a strategy. On unless set
+# to 0 / off (with the scheduler and Upstox). TI_QUOTA_MB (480) is the database's budget for its storage guard.
+TRADE_INTEL = _on("TRADE_INTEL")
 
 # On first start, with no agent in the database, create the Stock Market Intelligence agent (app/agent/defaults.py).
 SEED_DEFAULT_AGENT = _on("SEED_DEFAULT_AGENT")

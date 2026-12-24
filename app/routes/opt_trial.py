@@ -40,6 +40,24 @@ def _running(request: Request) -> bool:
     return getattr(request.app.state, "opt_trial", None) is not None
 
 
+async def _shadow(request: Request) -> O.ShadowTrial:
+    """The running shadow trial, or one that only reads and switches its books."""
+    t = getattr(request.app.state, "opt_shadow", None)
+    if t is None:
+        t = getattr(request.app.state, "opt_shadow_passive", None)
+        if t is None:
+            t = O.ShadowTrial(None, store.Cache())
+            request.app.state.opt_shadow_passive = t
+        t.loaded = False
+    await t.load()
+    return t
+
+
+SHADOW_NOTE = ("SHADOW mode: the strategy's own rules on the live quotes, with the paper trial's simulated fills and charges, in "
+               "a book of its own. HYPOTHETICAL outcomes: no paper trade was made; never in a paper book's, the trial's or any "
+               "portfolio's P&L.")
+
+
 def _row(t: O.OptionsTrial, sid: str, now: float) -> dict:
     s = t.strats[sid]
     b = t.books.get(sid)
@@ -68,7 +86,10 @@ async def overview(request: Request) -> dict:
     t = await _trial(request)
     now = time.time()
     rows = [_row(t, sid, now) for sid in opt_strats.IDS]
-    return {"engine": O.VERSION, "running": _running(request), "paper_only": True, "real_orders": False, "note": O.PAPER,
+    sh = await _shadow(request)
+    for r in rows:
+        r["mode"] = O.mode_of(t, sh, r["id"])
+    return {"engine": O.VERSION, "running": _running(request), "can_exit": _running(request), "paper_only": True, "real_orders": False, "note": O.PAPER,
             "capital": O.CAPITAL, "lots_per_leg": O.LOTS, "status": t.status, "strategies": rows, "comparison": _compare(rows),
             "on": sum(1 for r in rows if r["on"]), "as_of": now,
             "warning": "No strategy's profitability is validated: a day's or a week's result does not pick the best one."}
@@ -100,6 +121,48 @@ async def daily(request: Request, day: Optional[str] = None) -> dict:
             "note": "Paper results of unvalidated strategies: one day's result never picks the best strategy."}
 
 
+@router.get("/margin-check")
+async def margin_check(request: Request) -> dict:
+    """Asks Upstox's margin calculator once for a sample (an at-the-money NIFTY iron fly, wings 5 strikes out, one lot,
+    the nearest expiry): whether this server's token reads it and its answer next to the trial's estimate. Nothing is
+    placed or saved. Only the server instance running the trial asks (it holds the market feed)."""
+    t = getattr(request.app.state, "opt_trial", None)
+    if t is None or t.feed is None:
+        raise HTTPException(409, "This server is not running the options trial, so it has no market feed to ask.")
+    try:
+        return await t.margin_check()
+    except Exception as exc:  # noqa: BLE001 - the chain or the expiries could not be read: said as it is
+        raise HTTPException(502, f"The sample could not be built: {type(exc).__name__}: {exc}"[:300]) from exc
+
+
+@router.get("/modes")
+async def modes(request: Request) -> dict:
+    """Each strategy's mode: off (nothing evaluated, nothing traded), shadow (signals evaluated, hypothetical outcomes
+    recorded apart, no paper trade) or paper (the paper trial's live paper trades). One mode at a time; all start off."""
+    t, sh = await _trial(request), await _shadow(request)
+    return {"modes": {sid: O.mode_of(t, sh, sid) for sid in opt_strats.IDS}, "choices": list(O.MODES),
+            "shadow_runs": getattr(request.app.state, "opt_shadow", None) is not None, "paper_runs": _running(request),
+            "note": "Every strategy starts off. Shadow outcomes are hypothetical and kept apart from the paper books."}
+
+
+@router.get("/shadow")
+async def shadow_overview(request: Request) -> dict:
+    """The shadow books: each strategy's hypothetical trades and open hypothetical position (never a paper trade)."""
+    sh = await _shadow(request)
+    now = time.time()
+    rows = []
+    for sid in opt_strats.IDS:
+        r = _row(sh, sid, now)
+        b = sh.books.get(sid)
+        live = b is not None and not r["book_stale"]
+        rows.append({**r, "mode": "shadow" if sh.is_on(sid) else None, "hypothetical": True,
+                     "trades": (b.get("trades") or [])[::-1][:100] if live else []})
+    return {"engine": O.VERSION, "running": getattr(request.app.state, "opt_shadow", None) is not None, "hypothetical": True,
+            "paper_only": True, "real_orders": False, "note": SHADOW_NOTE, "capital": O.CAPITAL, "lots_per_leg": O.LOTS,
+            "status": sh.status, "strategies": rows, "on": sum(1 for r in rows if r["on"]), "as_of": now,
+            "warning": "Hypothetical outcomes of unvalidated strategies: they prove nothing about profitability."}
+
+
 @router.get("/{sid}")
 async def detail(sid: str, request: Request) -> dict:
     """One book in full: its rules, open position, every closed trade, its days, its events and its archived books."""
@@ -128,8 +191,31 @@ async def switch(sid: str, body: SwitchIn, request: Request) -> dict:
     if sid not in opt_strats.ALL:
         raise HTTPException(404, "That is not one of the NIFTY options trial's strategies.")
     t = await _trial(request)
+    if body.on:  # one mode at a time: paper on takes the strategy out of shadow mode
+        sh = await _shadow(request)
+        if sh.is_on(sid):
+            await sh.set_on(sid, False)
     out = await t.set_on(sid, body.on)
     return {**out, "running": _running(request)}
+
+
+class ModeIn(BaseModel):
+    mode: str
+
+
+@router.post("/{sid}/mode")
+async def set_mode(sid: str, body: ModeIn, request: Request) -> dict:
+    """One strategy into one mode (off / shadow / paper). The mode it leaves is switched off first: an open position
+    there still leaves on its own rules, as at any switch-off."""
+    if sid not in opt_strats.ALL:
+        raise HTTPException(404, "That is not one of the NIFTY options trial's strategies.")
+    t, sh = await _trial(request), await _shadow(request)
+    try:
+        mode = await O.set_mode(t, sh, sid, body.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"id": sid, "mode": mode, "running": _running(request), "hypothetical": mode == "shadow",
+            "note": SHADOW_NOTE if mode == "shadow" else None}
 
 
 class AllIn(BaseModel):
@@ -143,8 +229,37 @@ async def switch_all(body: AllIn, request: Request) -> dict:
     if not body.confirm:
         raise HTTPException(400, "Switching every strategy needs confirm: true.")
     t = await _trial(request)
+    if body.on:  # one mode at a time
+        sh = await _shadow(request)
+        for sid in opt_strats.IDS:
+            if sh.is_on(sid):
+                await sh.set_on(sid, False)
     out = [await t.set_on(sid, body.on) for sid in opt_strats.IDS]
     return {"switched": out, "on": body.on, "running": _running(request)}
+
+
+class ExitIn(BaseModel):
+    confirm: bool = False
+
+
+@router.post("/{sid}/exit")
+async def manual_exit(sid: str, body: ExitIn, request: Request) -> dict:
+    """The owner's manual exit of a configuration's open position (confirm: true). Paper only: no order is sent. Every
+    open leg closes at the next look (within about 5 s, in market hours) at its book's bid / offer, as any exit; the
+    trade is marked manual. Only the server instance running the trial can do it (it holds the books)."""
+    if sid not in opt_strats.ALL:
+        raise HTTPException(404, "That is not one of the NIFTY options trial's strategies.")
+    if not body.confirm:
+        raise HTTPException(400, "A manual exit needs confirm: true.")
+    t = getattr(request.app.state, "opt_trial", None)
+    if t is None:
+        raise HTTPException(409, "This server is not running the options trial, so it cannot close a position here.")
+    try:
+        out = await t.request_exit(sid)
+    except ValueError as exc:
+        raise HTTPException(409, f"Nothing to exit: {exc}.") from exc
+    return {**out, "paper_only": True, "real_orders": False,
+            "note": "Closes at the next market look, at each leg's bid / offer (a leg with no bid / offer waits); marked as a manual exit."}
 
 
 class ResetIn(BaseModel):

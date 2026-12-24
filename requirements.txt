@@ -10,6 +10,7 @@ croniter==5.0.1
 tzdata==2026.6
 numpy==2.2.6
 pandas==2.3.3
+pyarrow==25.0.1  # Parquet: trade intelligence's exports and archive (app/tradeintel)
 optuna==4.9.0  # the strategy research's parameter search (app/trading/discovery.py); without it a seeded random search runs
 # Market data (Yahoo Finance; free data, its terms limit commercial use)
 yfinance==1.8.0

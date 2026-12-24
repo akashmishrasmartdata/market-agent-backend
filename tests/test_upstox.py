@@ -8,6 +8,7 @@ import gzip
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
+from typing import Optional
 from urllib.parse import unquote
 
 import httpx
@@ -263,37 +264,164 @@ def test_chart_bars_route_daily_everywhere_intraday_with_upstox(client):
 # --- the request budget: the trader's bar refreshes can never lock the prices out --------------------------------------
 
 
-def _limited(status: dict):
-    """An Upstox that answers 429 while status["limited"] is true."""
+def _limited(status: dict, headers: Optional[dict] = None, error: Optional[dict] = None):
+    """An Upstox that answers 429 to the kinds status names as limited: status["quotes"], status["candles"]."""
     seen: list = []
     inner = upstox_server(seen)
 
     async def handle(request: httpx.Request) -> httpx.Response:
-        if status["limited"] and "/v2/market-quote/" in request.url.path or status["limited"] and "historical-candle" in request.url.path:
+        quote, bars = "/v2/market-quote/" in request.url.path, "historical-candle" in request.url.path
+        if status.get("quotes") and quote or status.get("candles") and bars:
             seen.append(request)
-            return httpx.Response(429, json={"status": "error", "errors": [{"message": "Too many requests"}]})
+            return httpx.Response(429, headers=headers or {}, json={"status": "error", "errors": [error or {"message": "Too many requests"}]})
         return await inner.handle_async_request(request)
 
     return UpstoxMarketData("test-token", fallback=FakeMarket(), transport=httpx.MockTransport(handle)), seen
 
 
-def test_after_a_refusal_only_a_quote_probe_is_sent_until_upstox_answers_again():
+def _bar_calls(seen: list) -> int:
+    return len([r for r in seen if "historical-candle" in r.url.path])
+
+
+def test_a_refused_bar_request_holds_back_only_bars_and_only_a_bar_probe_ends_the_wait():
     from app.market import upstox as U
 
-    status = {"limited": True}
+    status = {"candles": True}
     m, seen = _limited(status)
     with pytest.raises(MarketDataError):
         asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))
-    assert m.refused >= 1 and m.requests()["waiting_s"] > 0
+    r = m.requests()
+    assert m.refused == 1 and r["refused_by_kind"] == {"candles": 1} and r["waiting_by_kind"].keys() == {"candles"} and r["waiting_s"] > 0
+    assert r["last_refusal"]["kind"] == "candles" and "historical-candle" in r["last_refusal"]["path"]
+    n = _bar_calls(seen)
+    with pytest.raises(MarketDataError, match="for bars; asking again in"):
+        asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "1m", name="RELIANCE.NS"))  # bars: not even sent while they wait
+    assert _bar_calls(seen) == n and m.held >= 1
+    got = asyncio.run(m.live(["RELIANCE.NS"]))  # the prices still flow while the bars wait
+    assert got["RELIANCE.NS"].price == 1282.5  # Upstox's price (the fallback has none of this)
+    assert m.requests()["waiting_by_kind"].keys() == {"candles"}  # a quote's answer does not release the bars
+    status["candles"] = False
+    with pytest.raises(MarketDataError):
+        asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "1m", name="RELIANCE.NS"))  # still within the probe interval
+    assert _bar_calls(seen) == n
+    m._probe["candles"] = time.time() - U.PROBE_SECONDS - 1
+    assert asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "1m", name="RELIANCE.NS"))  # the probe: answered, so the bars' wait ends
+    assert m.requests()["waiting_s"] == 0 and m.requests()["waiting_by_kind"] == {}
+    assert asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))  # bars flow again
+
+
+def test_a_refused_quote_holds_back_every_kind_and_only_a_quote_probes():
+    from app.market import upstox as U
+
+    status = {"quotes": True, "candles": True}
+    m, seen = _limited(status)
+    asyncio.run(m.live(["RELIANCE.NS"]))  # refused: Yahoo answers for the moment
+    assert m.requests()["refused_by_kind"] == {"quotes": 1} and "all" in m.requests()["waiting_by_kind"]
+    status.update(quotes=False, candles=False)
+    m._probe["candles"] = time.time() - U.PROBE_SECONDS - 1
     n = len(seen)
     with pytest.raises(MarketDataError, match="asking again in"):
-        asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "1m", name="RELIANCE.NS"))  # bars: not even sent while waiting
-    assert len(seen) == n and m.held >= 1
-    status["limited"] = False
-    m._probe_at = time.time() - U.QUOTE_PROBE_SECONDS - 1
-    got = asyncio.run(m.live(["RELIANCE.NS"]))  # a quote is sent as the probe; Upstox answers, so the wait ends
+        asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))  # no bar probe while the prices are refused
+    assert len(seen) == n
+    m._probe["quotes"] = time.time() - U.QUOTE_PROBE_SECONDS - 1
+    got = asyncio.run(m.live(["RELIANCE.NS"]))  # a quote probe: answered, so every kind's wait ends
     assert got["RELIANCE.NS"].price == 1282.5 and m.requests()["waiting_s"] == 0
-    assert asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "1m", name="RELIANCE.NS"))  # bars flow again
+    assert asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "1m", name="RELIANCE.NS"))
+
+
+def test_a_refusal_keeps_what_upstox_said_and_waits_its_retry_after():
+    m, _ = _limited({"candles": True}, headers={"Retry-After": "120"}, error={"errorCode": "UDAPI10005", "message": "Too Many Request Sent"})
+    with pytest.raises(MarketDataError):
+        asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))
+    last = m.describe()["requests"]["last_refusal"]
+    assert last["detail"] == "UDAPI10005 Too Many Request Sent" and last["retry_after"] == 120.0 and last["wait_s"] == 120
+    assert last["at"].endswith("+00:00") and 110 <= m.requests()["waiting_by_kind"]["candles"] <= 120
+    assert "for bars" in (m.last_error or "") and "prices still flow" in m.last_error
+
+
+def test_a_burst_waits_its_turn_under_the_per_second_limit():
+    from app.market import upstox as U
+
+    m, seen = market()
+    start = time.time()
+    m._sent = [(start - 0.7, "candles")] * U.PER_SECOND  # a full second's worth went out 0.7 s ago
+    asyncio.run(m.live(["RELIANCE.NS"]))
+    sent_at = m._sent[-1][0]
+    assert sent_at >= start - 0.7 + 1.0 - 0.01  # held until the oldest of them was a second old, then sent
+    assert m._sent[-1][1] == "quotes" and len(m._sent) == U.PER_SECOND + 1
+
+    async def burst():
+        m._sent = []
+        await asyncio.gather(*[m._admit("candles") for _ in range(U.PER_SECOND * 2 + 5)])
+
+    t0 = time.time()
+    asyncio.run(burst())
+    times = sorted(t for t, _ in m._sent)
+    for i in range(len(times) - U.PER_SECOND):
+        assert times[i + U.PER_SECOND] - times[i] >= 1.0 - 0.01  # never more than PER_SECOND in any second
+    assert time.time() - t0 >= 1.0
+
+
+def test_a_restart_counts_the_requests_sent_before_it_and_keeps_upstoxs_wait():
+    from app.market import upstox as U
+
+    now = time.time()
+    old, _ = market()
+    old._sent = [(now - 900 + k * 0.5, "candles") for k in range(U.LIMIT_30_MIN - U.QUOTE_RESERVE_30_MIN)] + [(now - 5, "quotes")]
+    old._cool["options"] = now + 40
+    snap = json.loads(json.dumps(old.log_snapshot(now)))  # as the store keeps it
+    new, seen = market()
+    stale = {"at": now - 4000, "sent": {"candles": [[int(now - 3990), 900]]}, "cool": {"candles": now + 100}}
+    assert new.seed_log([snap, stale], now) == U.LIMIT_30_MIN - U.QUOTE_RESERVE_30_MIN + 1  # the stale one is not counted
+    r = new.requests()
+    assert r["by_kind_30_min"] == {"candles": U.LIMIT_30_MIN - U.QUOTE_RESERVE_30_MIN, "quotes": 1}
+    assert r["waiting_by_kind"].keys() == {"options"} and 30 <= r["waiting_by_kind"]["options"] <= 40  # Upstox's wait, kept
+    n = len(seen)
+    with pytest.raises(MarketDataError, match="at their limit"):
+        asyncio.run(new.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))  # the reload waits: the last process used the budget
+    assert len(seen) == n
+    assert asyncio.run(new.live(["RELIANCE.NS"]))["RELIANCE.NS"].price == 1282.5  # prices still go
+
+
+def test_the_request_log_is_saved_and_read_across_a_restart():
+    from app.main import UpstoxLog
+
+    class Box:  # the store's cache, in memory
+        def __init__(self) -> None:
+            self.d: dict = {}
+
+        async def prefix(self, p: str) -> dict:
+            return {k: v for k, v in self.d.items() if k.startswith(p)}
+
+        async def drop_prefix(self, p: str, keep=()) -> int:
+            gone = [k for k in self.d if k.startswith(p) and k not in keep]
+            for k in gone:
+                del self.d[k]
+            return len(gone)
+
+        async def put(self, k: str, v) -> None:
+            self.d[k] = json.loads(json.dumps(v))
+
+    box = Box()
+    box.d["upstox:requests:old"] = {"at": time.time() - 4000, "sent": {"candles": [[int(time.time() - 3990), 5]]}, "cool": {}}
+    a, _ = market()
+    la = UpstoxLog(a, box)
+
+    async def first():
+        await la.seed()
+        a._sent = [(time.time() - 30, "candles")] * 7
+        la.start()
+        await asyncio.sleep(0)
+        await la.stop()  # saved at shutdown
+
+    asyncio.run(first())
+    assert list(box.d) == [la.key] and a.requests()["last_30_min"] == 7
+    b, _ = market()
+    lb = UpstoxLog(b, box)
+    asyncio.run(lb.seed())
+    assert b.requests()["by_kind_30_min"] == {"candles": 7} and box.d == {}  # counted once, in b's own log from now on
+    asyncio.run(lb.save())
+    assert list(box.d) == [lb.key] and sum(n for _, n in box.d[lb.key]["sent"]["candles"]) == 7
 
 
 def test_bars_keep_a_reserve_of_the_budget_for_quotes_and_the_counts_show():
@@ -313,6 +441,30 @@ def test_bars_keep_a_reserve_of_the_budget_for_quotes_and_the_counts_show():
     assert m.requests()["last_30_min"] == 0
 
 
+def test_index_bars_and_the_options_trial_keep_a_reserve_a_reload_of_stock_bars_cannot_use():
+    from app.market import upstox as U
+
+    m, seen = market()
+    now = time.time()
+    m._sent = [(now - 100 + k * 0.01, "candles") for k in range(U.LIMIT_30_MIN - U.QUOTE_RESERVE_30_MIN - U.PRIORITY_RESERVE_30_MIN)]
+    n = _bar_calls(seen)
+    with pytest.raises(MarketDataError, match="at their limit"):
+        asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))  # a stock's bars: over their share
+    assert _bar_calls(seen) == n
+
+    async def trial_bars(interval: str = "5m"):
+        with U.priority():  # what the options trial's feed does (app/trading/opt_trial.py UpstoxFeed)
+            return await m.key_bars("NSE_EQ|INE002A01018", interval, name="RELIANCE.NS")
+
+    assert asyncio.run(trial_bars()) and _bar_calls(seen) > n  # inside priority(): the reserve
+    assert not U.PRIORITY.get()  # and only inside it
+    assert asyncio.run(m.key_bars("NSE_INDEX|Nifty 50", "5m", name="^NSEI"))  # index bars: the reserve too
+    m._sent += [(now - 50, "candles")] * U.PRIORITY_RESERVE_30_MIN  # the reserve used up as well
+    with pytest.raises(MarketDataError, match="at their limit"):
+        asyncio.run(trial_bars("15m"))  # not asked for yet (5m is kept)
+    assert asyncio.run(m.live(["RELIANCE.NS"]))["RELIANCE.NS"].price == 1282.5  # the quotes' own reserve still answers
+
+
 def test_earlier_days_bars_are_fetched_once_a_day():
     m, seen = market()
     asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))
@@ -323,3 +475,48 @@ def test_earlier_days_bars_are_fetched_once_a_day():
     asyncio.run(m.key_bars("NSE_EQ|INE002A01018", "5m", name="RELIANCE.NS"))
     assert len([r for r in seen if "/intraday/" not in r.url.path and "historical-candle" in r.url.path]) == n  # not again
     assert len([r for r in seen if "/intraday/" in r.url.path]) == 2  # today's bars: again
+
+
+def test_the_margin_calculator_gets_every_leg_together_and_is_the_client_s_only_request_that_is_not_a_read():
+    from app.market import upstox as U
+
+    seen: list = []
+    answer = {"status": "success", "data": {"margins": [{"net_buy_premium": 1985.75, "total_margin": 1985.75},
+                                                          {"span_margin": 120000.0, "exposure_margin": 33000.0, "total_margin": 153000.0}],
+                                            "required_margin": 154985.75, "final_margin": 41000.0}}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=answer)
+
+    m = UpstoxMarketData("test-token", fallback=FakeMarket(), transport=httpx.MockTransport(handle))
+    legs = [{"key": "NSE_FO|1", "qty": 65, "side": "buy", "price": 30.55}, {"key": "NSE_FO|2", "qty": 65, "side": "sell", "price": 112.05}]
+    assert asyncio.run(m.margin(legs)) == answer["data"]
+    (r,) = seen
+    assert r.method == "POST" and r.url.path == U.MARGIN_PATH == "/v2/charges/margin" and r.headers["authorization"] == "Bearer test-token"
+    assert json.loads(r.content) == {"instruments": [
+        {"instrument_key": "NSE_FO|1", "quantity": 65, "product": "I", "transaction_type": "BUY", "price": 30.55},
+        {"instrument_key": "NSE_FO|2", "quantity": 65, "product": "I", "transaction_type": "SELL", "price": 112.05}]}
+    assert [k for _, k in m._sent] == ["margin"]  # counted in the request budget, as its own kind
+    for method, path in (("POST", "/v2/order/place"), ("PUT", "/v2/order/modify"), ("DELETE", "/v2/order/cancel"), ("POST", "/v2/charges/brokerage"),
+                         ("POST", "/v3/order/place"), ("PATCH", U.MARGIN_PATH)):
+        with pytest.raises(U.UpstoxError, match="refused: the market data client sends no"):
+            asyncio.run(m._ask(method, path, body={}))
+    assert len(seen) == 1  # none of them was sent
+    assert m.last_error is None
+
+
+def test_a_margin_calculator_that_refuses_the_token_or_the_rate_is_not_the_market_data_s_problem():
+    for status in (401, 403):
+        m = UpstoxMarketData("test-token", fallback=FakeMarket(), transport=httpx.MockTransport(
+            lambda r, s=status: httpx.Response(s, json={"status": "error", "errors": [{"message": "Invalid token used to access API"}]})))
+        with pytest.raises(Exception) as e:
+            asyncio.run(m.margin([{"key": "NSE_FO|2", "qty": 65, "side": "sell", "price": 112.05}]))
+        assert e.value.status == status and "margin calculator refused this token" in str(e.value)
+        assert m.last_error is None and m.describe().get("error") is None  # the market data's token is not marked expired
+    m2 = UpstoxMarketData("test-token", fallback=FakeMarket(), transport=httpx.MockTransport(
+        lambda r: httpx.Response(429, json={"status": "error", "errors": [{"message": "Too many requests"}]}) if r.url.path == "/v2/charges/margin"
+        else httpx.Response(200, json={"status": "success", "data": {}})))
+    with pytest.raises(Exception):
+        asyncio.run(m2.margin([{"key": "NSE_FO|2", "qty": 65, "side": "sell", "price": 112.05}]))
+    assert m2.requests()["waiting_by_kind"].keys() == {"margin"}  # only the margin figures wait; prices and bars do not

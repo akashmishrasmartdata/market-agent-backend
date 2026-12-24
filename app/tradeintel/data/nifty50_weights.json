@@ -1,0 +1,11 @@
+{
+  "source": "NSE Indices Limited, NIFTY 50 factsheet (https://www.niftyindices.com/Factsheet/ind_nifty50.pdf), 'Top constituents by weightage'",
+  "as_of": "2026-11-30",
+  "covers": "the 10 largest members only: the factsheet does not publish the other 40 members' weights",
+  "weights_pct": {"HDFCBANK": 11.09, "ICICIBANK": 9.99, "RELIANCE": 7.65, "BHARTIARTL": 5.40, "LT": 4.07, "SBIN": 3.98, "INFY": 3.46,
+                  "AXISBANK": 3.31, "KOTAKBANK": 3.12, "M&M": 2.59},
+  "sector_weights_pct": {"Financial Services": 39.18, "Oil, Gas & Consumable Fuels": 9.15, "Information Technology": 7.91,
+                         "Automobile and Auto Components": 6.41, "Fast Moving Consumer Goods": 5.44, "Telecommunication": 5.40, "Healthcare": 4.52,
+                         "Construction": 4.07, "Metals & Mining": 4.05, "Consumer Services": 3.20, "Consumer Durables": 2.56, "Power": 2.37,
+                         "Construction Materials": 2.27, "Services": 2.26, "Capital Goods": 1.22}
+}

@@ -25,10 +25,12 @@ import gzip
 import json
 import logging
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -53,8 +55,40 @@ LIMIT_MINUTE = 450
 LIMIT_30_MIN = 1800
 QUOTE_RESERVE_MINUTE = 60  # of LIMIT_MINUTE, for quotes only
 QUOTE_RESERVE_30_MIN = 250  # of LIMIT_30_MIN, for quotes only
-COOL_SECONDS = 60  # after Upstox refuses (429): nothing else is sent for this long ...
-QUOTE_PROBE_SECONDS = 5  # ... except one quote request this often, which ends the wait once Upstox answers again
+# Of what is left, the last part is kept for the few requests that must not wait behind a reload of every stock's bars:
+# index bars (NSE_INDEX / BSE_INDEX) and whatever runs inside `with priority():` (the NIFTY options trial's futures bars,
+# its legs' bars and its option chains).
+PRIORITY_RESERVE_MINUTE = 15
+PRIORITY_RESERVE_30_MIN = 200
+PRIORITY: ContextVar[bool] = ContextVar("upstox_priority", default=False)
+
+
+@contextmanager
+def priority():
+    """Upstox requests made inside it (and in tasks started inside it) may use the priority reserve."""
+    token = PRIORITY.set(True)
+    try:
+        yield
+    finally:
+        PRIORITY.reset(token)
+
+# A refusal (429) holds back only the kind of request Upstox refused (bars, option chains, the rest), so the bars'
+# refusal never stops the prices; a refused quote holds back every kind (the account is locked out). While a kind waits,
+# one request of it goes out every so often as a probe, and only its own answer ends its wait: a quote that is answered
+# never releases a burst of bar requests into a refusal again.
+COOL_SECONDS = 60  # a refused kind waits this long (longer if Upstox says Retry-After) ...
+QUOTE_PROBE_SECONDS = 5  # ... except one quote request this often ...
+PROBE_SECONDS = 10  # ... or one request of another kind this often (none while the quotes are refused too)
+MAX_COOL_SECONDS = 900  # the most a Retry-After is waited for
+PER_SECOND = 20  # requests sent in any one second, every kind together (Upstox allows about 50): a burst waits its turn
+KIND_TEXT = {"quotes": "prices", "candles": "bars", "options": "option chains", "feed": "the live feed's sign-in", "margin": "margin figures", "other": "requests"}
+# Upstox's margin calculator (the SDK's ChargeApi.post_margin): it computes what a basket of orders would block, SPAN +
+# exposure with the hedge counted; it places nothing. The only request this client sends that is not a GET.
+MARGIN_PATH = "/v2/charges/margin"
+# Each process keeps its last 30 minutes of requests in the store under LOG_KEY + its own id (every LOG_SECONDS and at
+# shutdown); the next one counts them at start, so a restart's reload (every bar again) stays inside Upstox's limits.
+LOG_KEY = "upstox:requests:"
+LOG_SECONDS = 20
 
 INDEX_KEYS = {sym: key for sym, (key, _) in symbols.INDICES.items()}
 # Index futures the trading agent reads (their volume and VWAP) and can paper-trade: name -> the dashboard's spot symbol.
@@ -297,9 +331,11 @@ class UpstoxMarketData:
         self.last_ok: Optional[float] = None
         self.last_error: Optional[str] = None
         self._sent: List[Tuple[float, str]] = []  # (time, kind) of the requests sent in the last 30 minutes
-        self._cool_until = 0.0
-        self._probe_at = 0.0
+        self._cool: Dict[str, float] = {}  # kind -> waiting until, after Upstox refused it; "all": a quote was refused
+        self._probe: Dict[str, float] = {}  # kind -> when its last probe went out
         self.refused = 0  # refused by Upstox (429) since the start
+        self.refused_by: Dict[str, int] = {}  # ... by kind
+        self.last_refusal: Optional[dict] = None  # the last 429: when, which kind and path, Upstox's own words, Retry-After
         self.held = 0  # not sent: over this server's budget, or while waiting after a refusal
 
     def requests(self, now: Optional[float] = None) -> dict:
@@ -309,8 +345,13 @@ class UpstoxMarketData:
         kinds: Dict[str, int] = {}
         for _, k in self._sent:
             kinds[k] = kinds.get(k, 0) + 1
+        waits = {k: max(1, round(v - now)) for k, v in self._cool.items() if v > now}
+        last = dict(self.last_refusal) if self.last_refusal else None
+        if last:
+            last["at"] = datetime.fromtimestamp(last["at"], timezone.utc).isoformat()
         return {"last_minute": self._last_minute(now), "last_30_min": len(self._sent), "budget_minute": LIMIT_MINUTE, "budget_30_min": LIMIT_30_MIN,
-                "by_kind_30_min": kinds, "refused": self.refused, "held": self.held, "waiting_s": max(0, round(self._cool_until - now))}
+                "per_second": PER_SECOND, "by_kind_30_min": kinds, "refused": self.refused, "refused_by_kind": dict(self.refused_by), "held": self.held,
+                "waiting_s": max(waits.values(), default=0), "waiting_by_kind": waits, "last_refusal": last}
 
     def describe(self) -> dict:
         return {
@@ -360,6 +401,8 @@ class UpstoxMarketData:
             return "options"
         if path.startswith("/v3/feed/"):
             return "feed"  # the live feed's sign-in: always let through, as quotes are
+        if path.startswith("/v2/charges/"):
+            return "margin"
         return "other"
 
     def _trim(self, now: float) -> None:
@@ -370,54 +413,168 @@ class UpstoxMarketData:
     def _last_minute(self, now: float) -> int:
         return len(self._sent) - bisect.bisect_left(self._sent, (now - 60.0,))
 
-    def _admit(self, kind: str) -> None:
-        """Counts a request about to be sent, or refuses it (UpstoxError 429, nothing sent) when it would go over the
-        budget or Upstox refused a moment ago."""
+    @staticmethod
+    def _priority(kind: str, path: str) -> bool:
+        if kind in ("quotes", "feed"):
+            return False
+        return PRIORITY.get() or any(k in unquote(path) for k in ("NSE_INDEX|", "BSE_INDEX|"))
+
+    def _check(self, kind: str, path: str = "") -> None:
+        """Refuses a request about to be sent (UpstoxError 429, nothing sent) when it would go over the budget, or while
+        Upstox refuses its kind (all kinds after a refused quote), unless it goes out as that kind's probe."""
         now = time.time()
         self._trim(now)
         quotes = kind in ("quotes", "feed")
-        if now < self._cool_until and kind != "feed":
-            if not quotes or now - self._probe_at < QUOTE_PROBE_SECONDS:
-                self.held += 1
-                raise UpstoxError(f"Upstox's rate limit was reached; asking again in {max(1, round(self._cool_until - now))} s", 429)
-            self._probe_at = now
-        reserve_m, reserve_h = (0, 0) if quotes else (QUOTE_RESERVE_MINUTE, QUOTE_RESERVE_30_MIN)
+        if kind != "feed":
+            all_until = self._cool.get("all", 0.0)
+            until = max(all_until, self._cool.get(kind, 0.0))
+            if now < until:
+                every = QUOTE_PROBE_SECONDS if kind == "quotes" else PROBE_SECONDS
+                if (kind != "quotes" and now < all_until) or now - self._probe.get(kind, 0.0) < every:
+                    self.held += 1
+                    what = "" if kind == "quotes" or now < all_until else f" for {KIND_TEXT.get(kind, kind)}"
+                    raise UpstoxError(f"Upstox's rate limit was reached{what}; asking again in {max(1, round(until - now))} s", 429)
+                self._probe[kind] = now
+        if quotes:
+            reserve_m, reserve_h = 0, 0
+        elif self._priority(kind, path):
+            reserve_m, reserve_h = QUOTE_RESERVE_MINUTE, QUOTE_RESERVE_30_MIN
+        else:
+            reserve_m, reserve_h = QUOTE_RESERVE_MINUTE + PRIORITY_RESERVE_MINUTE, QUOTE_RESERVE_30_MIN + PRIORITY_RESERVE_30_MIN
         if self._last_minute(now) >= LIMIT_MINUTE - reserve_m or len(self._sent) >= LIMIT_30_MIN - reserve_h:
             self.held += 1
             raise UpstoxError("this server's Upstox requests are at their limit for the moment (kept under Upstox's); asked again shortly", 429)
-        self._sent.append((now, kind))
+
+    async def _pace(self) -> None:
+        """Waits until fewer than PER_SECOND requests went out in the last second: a burst (the trader's bar refreshes at
+        the turn of a minute, a start-up) is spread out instead of going over Upstox's per-second limit."""
+        while True:
+            now = time.time()
+            i = bisect.bisect_left(self._sent, (now - 1.0,))
+            if len(self._sent) - i < PER_SECOND:
+                return
+            await asyncio.sleep(min(1.0, max(0.005, self._sent[i][0] + 1.0 - now)))
+
+    async def _admit(self, kind: str, path: str = "") -> None:
+        """Counts a request about to be sent (after _check and _pace)."""
+        self._check(kind, path)
+        await self._pace()
+        self._sent.append((time.time(), kind))
+
+    def _refused(self, kind: str, path: str, r: httpx.Response) -> str:
+        """A 429: its kind waits (all kinds when a quote was refused), with what Upstox said kept for /health."""
+        now = time.time()
+        self.refused += 1
+        self.refused_by[kind] = self.refused_by.get(kind, 0) + 1
+        try:
+            err = ((r.json() or {}).get("errors") or [{}])[0]
+            detail = " ".join(str(x) for x in (err.get("errorCode") or err.get("error_code"), err.get("message")) if x) or r.text[:200]
+        except Exception:  # noqa: BLE001 - not JSON
+            detail = r.text[:200]
+        retry: Optional[float] = None
+        try:
+            retry = float(r.headers.get("Retry-After")) if r.headers.get("Retry-After") else None
+        except ValueError:
+            retry = None
+        wait = max(float(COOL_SECONDS), min(retry or 0.0, float(MAX_COOL_SECONDS)))
+        scope = "all" if kind == "quotes" else kind
+        self._cool[scope] = max(self._cool.get(scope, 0.0), now + wait)
+        self._probe[kind] = now  # the refused request was this kind's probe: the next one goes after its interval
+        self.last_refusal = {"at": now, "kind": kind, "path": path.split("?")[0][:120], "detail": detail[:200], "retry_after": retry,
+                             "wait_s": round(wait), "last_minute": self._last_minute(now), "last_second": len(self._sent) - bisect.bisect_left(self._sent, (now - 1.0,))}
+        logger.warning("Upstox refused a %s request (429, %s): %s; that kind waits %.0f s", kind, path.split("?")[0][:80], detail[:200], wait)
+        if kind == "quotes":
+            return "Upstox's rate limit was reached; prices come from Yahoo for a moment"
+        return f"Upstox's rate limit was reached for {KIND_TEXT.get(kind, kind)}; asked again in about {round(wait)} s (prices still flow)"
+
+    # --- the request log across a restart (LOG_KEY in the store; app/main.py saves and reads it) ------------------------
+
+    def log_snapshot(self, now: Optional[float] = None) -> dict:
+        """This process's requests of the last 30 minutes, counted by kind and second, and any wait Upstox imposed."""
+        now = time.time() if now is None else now
+        self._trim(now)
+        per: Dict[str, Dict[int, int]] = {}
+        for t, k in self._sent:
+            row = per.setdefault(k, {})
+            row[int(t)] = row.get(int(t), 0) + 1
+        return {"at": now, "sent": {k: [[s, n] for s, n in sorted(v.items())] for k, v in per.items()},
+                "cool": {k: v for k, v in self._cool.items() if v > now}}
+
+    def seed_log(self, snapshots: List[dict], now: Optional[float] = None) -> int:
+        """Counts the requests of the process before a restart (its last 30 minutes) in this one's budget, and keeps any
+        wait Upstox imposed on it: a restart's reloads never start from zero and run over Upstox's 30-minute limit.
+        Returns how many requests were counted."""
+        now = time.time() if now is None else now
+        added: List[Tuple[float, str]] = []
+        for snap in snapshots:
+            if not isinstance(snap, dict) or now - float(snap.get("at") or 0) > 1800:
+                continue
+            for kind, rows in (snap.get("sent") or {}).items():
+                for s, n in rows or []:
+                    if 0 <= now - float(s) < 1800:
+                        added.extend([(float(s), str(kind))] * int(n))
+            for kind, until in (snap.get("cool") or {}).items():
+                if float(until) > now:
+                    self._cool[str(kind)] = max(self._cool.get(str(kind), 0.0), min(float(until), now + MAX_COOL_SECONDS))
+        if added:
+            self._sent = sorted(self._sent + added)
+        return len(added)
 
     async def _get(self, path: str, params: Optional[dict] = None, timeout: float = 20.0) -> dict:
+        return await self._ask("GET", path, params=params, timeout=timeout)
+
+    async def margin(self, legs: List[dict], product: str = "I") -> dict:
+        """What Upstox would block for these legs together (its margin calculator; nothing is placed): {margins: one
+        per leg (span_margin, exposure_margin, net_buy_premium, total_margin, ...), required_margin, final_margin}.
+        legs: {key, qty (units), side "buy" | "sell", price}."""
+        body = {"instruments": [{"instrument_key": l["key"], "quantity": int(l["qty"]), "product": product,
+                                 "transaction_type": "BUY" if l["side"] == "buy" else "SELL",
+                                 **({"price": round(float(l["price"]), 2)} if l.get("price") else {})} for l in legs]}
+        return await self._ask("POST", MARGIN_PATH, body=body, timeout=10.0)
+
+    async def _ask(self, method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None, timeout: float = 20.0) -> dict:
+        if method != "GET" and (method, path) != ("POST", MARGIN_PATH):
+            # this client reads market data and asks the margin calculator: an order, or any other write, is never sent from here
+            raise UpstoxError(f"refused: the market data client sends no {method} to {path}")
         if self._sem is None:
             self._sem = asyncio.Semaphore(AT_ONCE)
         headers = {"Accept": "application/json", "Authorization": f"Bearer {self.token}"}
         kind = self._kind(path)
+        fail = self._fail if kind != "margin" else (lambda message, status=None: UpstoxError(message, status))
         try:
             async with self._sem:
-                self._admit(kind)
+                await self._admit(kind, path)
                 async with httpx.AsyncClient(base_url=API, timeout=timeout, transport=self._transport, headers=headers) as client:
-                    r = await client.get(path, params=params)
+                    r = await (client.get(path, params=params) if method == "GET" else client.post(path, json=body))
         except httpx.TimeoutException as exc:
-            raise self._fail(f"Upstox did not answer within {int(timeout)} s") from exc
+            raise fail(f"Upstox did not answer within {int(timeout)} s") from exc
         except httpx.HTTPError as exc:
-            raise self._fail(unreachable(exc)) from exc
+            raise fail(unreachable(exc)) from exc
+        if r.status_code in (401, 403) and kind == "margin":
+            # the token may read market data and still not the margin calculator: not a token problem for the rest
+            raise fail(f"Upstox's margin calculator refused this token ({r.status_code})", r.status_code)
         if r.status_code == 401:
-            raise self._fail(f"Upstox refused the token (expired or revoked): {TOKEN_HELP}", 401)
+            raise fail(f"Upstox refused the token (expired or revoked): {TOKEN_HELP}", 401)
         if r.status_code == 429:
-            self.refused += 1
-            self._cool_until = time.time() + COOL_SECONDS
-            raise self._fail("Upstox's rate limit was reached; prices come from Yahoo for a moment", 429)
+            raise fail(self._refused(kind, path, r), 429)
         try:
-            body = r.json()
+            answer = r.json()
         except ValueError:
-            body = {}
-        if r.status_code >= 400 or body.get("status") != "success":
-            errors = body.get("errors") or [{}]
-            detail = errors[0].get("message") or r.text[:200]
-            raise self._fail(f"Upstox {r.status_code}: {detail}", r.status_code)
+            answer = {}
+        if not isinstance(answer, dict):
+            answer = {}
+        if r.status_code >= 400 or answer.get("status") != "success":
+            errors = answer.get("errors") or [{}]
+            detail = (errors[0] or {}).get("message") or r.text[:200]
+            raise fail(f"Upstox {r.status_code}: {detail}", r.status_code)
+        if kind == "margin":  # the margin calculator's answer says nothing about the market data's own health
+            self._cool.pop(kind, None)
+            return answer.get("data") or {}
         self.last_ok, self.last_error = time.time(), None
-        self._cool_until = 0.0  # Upstox answers again
-        return body.get("data") or {}
+        self._cool.pop(kind, None)  # Upstox answers this kind again (only its own answer ends its wait)
+        if kind == "quotes":
+            self._cool.pop("all", None)
+        return answer.get("data") or {}
 
     async def _book(self, exchange: str) -> dict:
         """The exchange's instruments (NSE, BSE or MCX; NSE's file also holds its currency futures), downloaded once a day."""

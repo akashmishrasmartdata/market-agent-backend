@@ -227,6 +227,31 @@ full prediction, so gold and silver forecasts use the NSE ETFs GOLDBEES/SILVERBE
 "dollar", "euro"... mean these Indian prices. Company facts and the name search stay on Yahoo Finance, and NSE/BSE
 fall back to Yahoo when Upstox fails (an expired token, the rate limit, an outage); futures have no other source.
 `/health` says which is in use.
+
+Upstox's rate limit (`app/market/upstox.py`). The server stays under Upstox's limits with:
+- a budget of 450 requests a minute and 1,800 per 30 minutes, the last part kept for price quotes;
+- at most 20 requests in any one second (a burst waits its turn);
+- a priority reserve: the last 200 (30 min) and 15 (minute) of what the quotes leave are kept for index bars
+  (NSE_INDEX / BSE_INDEX) and for requests inside `upstox.priority()`. Those are the NIFTY options trial's futures bars,
+  its legs' bars, its calendar and its option chains (`app/trading/opt_trial.py` `UpstoxFeed`). A reload of every
+  stock's bars can never starve them.
+
+A refusal (429) holds back only the kind Upstox refused: bars, option chains or other requests. The prices keep flowing
+while the bars wait. A refused quote holds back every kind. While a kind waits, one request of it goes out as a probe
+(quotes every 5 s, other kinds every 10 s), and only its own answer ends its wait. The wait is 60 s, or Upstox's
+Retry-After when longer (at most 15 minutes).
+
+A restart does not start the budget from zero. Each process saves its last 30 minutes of requests (by kind and second)
+and any wait Upstox imposed to the store, every 20 s and at shutdown, under `upstox:requests:<process>`. The next
+process counts them at start (`app/main.py` `UpstoxLog`). Its reload of every bar therefore stays inside the limits,
+instead of running over Upstox's 30-minute limit, which locked the bars out for about 20 minutes after the restarts of
+23 and 24 Dec.
+
+`/health` `market_data.requests` shows:
+- the counts by kind;
+- `refused_by_kind` and `waiting_by_kind`;
+- `last_refusal`: when, which kind and path, Upstox's own message, Retry-After, and the requests in the last second
+  and minute at that moment.
 Without the token everything comes from Yahoo (spark endpoint, 20 symbols a request): NSE seconds old, BSE about 15
 minutes late, COMEX about 10, no MCX.
 
@@ -861,9 +886,21 @@ None of them is validated.
   - **Expired legs:** a leg still open after its expiry settles at intrinsic value on NIFTY's close of the expiry
     day (STT on an exercised bought leg).
   - **Charges:** brokerage and every statutory charge (`costs.py`).
-  - **Margin: ESTIMATED**, not the broker's figure (Upstox's margin documentation could not be read from here): the
-    premium for a bought option, the largest loss for defined risk, or about NSE's margin for a naked sale (9% of the
-    lot's futures value). An entry the book's capital cannot carry is refused.
+  - **Margin: Upstox's own margin calculator** for every structure with a sold leg (`UpstoxMarketData.margin`,
+    `POST /v2/charges/margin`, the one request the market data client sends that is not a read: it computes and
+    places nothing; any other write is refused in the client before it is sent). All the legs are asked together at
+    their planned prices, intraday product (`I`), so the hedge is counted. Upstox's `final_margin` is what the trade
+    blocks and what the capital check uses (`margin_basis: "upstox"`). Each leg's SPAN, exposure, premium and total, and
+    Upstox's `required_margin`, are kept on the trade (`upstox_margin`). The request and answer fields come from Upstox's
+    published Python SDK (2.33.0, `ChargeApi.post_margin`, models `Instrument`, `MarginData`, `Margin`), because Upstox's
+    documentation could not be read from here.
+    - A bought option alone blocks its premium (`margin_basis: "premium"`); Upstox is not asked.
+    - When the calculator cannot be read (no answer in 6 s, an error, an answer without a positive `final_margin`), the
+      trial's own estimate is used and the trade says why (`margin_basis: "estimated"`): the largest loss for defined
+      risk, or about NSE's margin for a naked sale (9% of the lot's futures value). A token the calculator refuses
+      (401 / 403) is not asked again for 6 hours, and it does not mark the market data's token as expired.
+    - An entry the book's capital (5,00,000 plus what it booked) cannot carry is refused.
+    - `status.margin` in the overview says whether the last ask was answered by Upstox, or why not.
 - **Guards.**
   - **Stale data:** no entry on a contract whose last trade is over 30 s old, or while the futures' quote or bars are
     stale. A refused entry is tried again within its own rule's window. Open positions are still checked on their
@@ -876,20 +913,207 @@ None of them is validated.
     calendar is confirmed.
 - **Switches.** Every configuration starts off; the owner switches each one on (`optrial:switch`). Books are under
   `optrial:book:<id>`. A reset, or a change of engine or rules, archives the book under `optrial:archive:<id>:<ms>`.
+- **Modes: off, shadow, paper** (24 Dec 2026). Each configuration is in one mode at a time, and every one starts off.
+  - Off: nothing is evaluated or traded.
+  - Paper: the trial above (its switch).
+  - Shadow (`ShadowTrial`): the same strategy, rules, one-lot sizing and simulated fills and charges, in a book of its
+    own (`optshadow:*` keys, its own lease). Its outcomes are HYPOTHETICAL: no paper trade is made, and they are never
+    in a paper book's, the trial's or any portfolio's P&L. Its records go to `shadow_signals` and `shadow_trades`
+    (marked `hypothetical`), never to the paper trades' analytics or dataset.
+  - With no strategy in shadow mode, the shadow trial reads nothing. A test checks that a paper book's trades are the
+    same with a strategy in shadow mode beside it.
+  - Putting a strategy in a mode switches the other mode off first; an open position there still leaves on its own
+    rules. The paper switch on takes a strategy out of shadow mode.
 - **Separation.** Paper only: nothing imports the broker. The auto trader, ATPS, the 5-Layer trader, the stock trial
   and the validated-strategy gate never read these books.
+- **Trade intelligence.** Every signal, trade, leg and mark is also kept by the trade intelligence recorder, with
+  the market around it (see "Trade intelligence" below). The trial only hands it notes; it never waits for them.
 - **Routes** (all need X-API-Key):
   - `GET /v1/trading/options-trial`: every configuration, its status, open position, book and the comparison table.
   - `GET /v1/trading/options-trial/daily?day=YYYY-MM-DD`: the day's summary of every book. It gives each trade's
     entry, exit, stop loss, target, gross P&L, charges, net P&L and holding time. It also gives the day's win rate
     and drawdown, the book's drawdown, and why entries were refused, skipped or blocked.
   - `GET /v1/trading/options-trial/{id}`: trades, days, events and archived books.
+  - `GET /v1/trading/options-trial/margin-check`: asks Upstox's margin calculator once for a sample (an at-the-money
+    iron fly, wings 5 strikes out, one lot, the nearest expiry). It returns whether this server's token reads it,
+    Upstox's answer and the trial's estimate. Nothing is placed or saved; only the instance running the trial asks (409
+    otherwise).
   - `POST /v1/trading/options-trial/{id}/switch`.
+  - `GET /v1/trading/options-trial/modes`, `POST /v1/trading/options-trial/{id}/mode` (`{"mode": "off" | "shadow" |
+    "paper"}`), `GET /v1/trading/options-trial/shadow` (the shadow books, hypothetical).
   - `POST /v1/trading/options-trial/switch-all` (confirm).
   - `POST /v1/trading/options-trial/{id}/reset` (confirm).
-- **Settings.** `OPTIONS_TRIAL` (on by default) runs it with the scheduler and Upstox.
-- **Rollback.** The trial writes only its own `optrial:*` keys in `trading_cache`, with no migration. Deploying the
-  previous commit stops it, and nothing else reads those keys.
+  - `POST /v1/trading/options-trial/{id}/exit` (confirm): the owner's manual exit (paper; no order is sent). Every open
+    leg closes at the next look (about 5 s, in market hours) at its book's bid / offer, through the same exits as the
+    rules; a leg with no bid / offer waits. The trade is marked `manual` and its exit reason is "manual exit (the
+    owner)", so it is never read as the strategy's own exit. The strategy stays on. Only the instance running the trial
+    takes it (409 otherwise); the overview's `can_exit` says so.
+- **Settings.** `OPTIONS_TRIAL` (on by default) runs it with the scheduler and Upstox. `OPTIONS_SHADOW` (on by
+  default, with the trial) runs the shadow trial.
+- **Rollback.** The trial writes only its own `optrial:*` and `optshadow:*` keys in `trading_cache`, with no
+  migration. Deploying the previous commit stops it, and nothing else reads those keys.
+
+### Trade intelligence (24 Dec 2026)
+
+`app/tradeintel/` records the market and the options trial's decisions so that they can be studied later: which
+strategy did well in which market, why a trade won or lost, and research datasets for models. It only records. It
+never trades, never changes a strategy or its rules, and nothing it computes is used by the trial, ATPS, the 5-Layer
+trader or the autonomous engine.
+
+- **Recorder** (`recorder.py`). It runs in market hours, whether or not a strategy is on, on one server instance at a
+  time (the lease `tradeintel:lease`).
+  - Every minute: one Upstox quotes read covers NIFTY futures, spot, India VIX, the sector indices and the NIFTY 50.
+    It also reads the nearest expiry's chain, shared with the trial's reads. The result is one `market_snapshots`
+    document (the core) with its parts in their own collections:
+    - every minute: `market_regime_history`, and `option_chain_history` near the money (ATM ±5 strikes);
+    - every 5 minutes: the full chain, `constituent_snapshots`, `market_breadth_snapshots` and `sector_snapshots`;
+    - every 5 minutes: `indicator_snapshots` (1m–1h from the futures' finished bars, 1d from NIFTY's daily bars
+      before today) and `intelligence_snapshots` (the 13 engines);
+    - every 15 minutes: the next expiry's chain and `global_market_history` (Yahoo);
+    - every 5 minutes: `news_sentiment_history` (the aggregate, and each headline once).
+  - A snapshot is also taken before the open (from 09:05) and after the close.
+  - Right after a signal, an entry or an exit, an event snapshot is taken (quotes only; the slower parts are
+    referenced as last read).
+- **The trial's records.** `strategy_versions` (immutable, by rules hash), `strategy_signals`, `rejected_signals`,
+  `strategy_trade_history`, `trade_legs`, `trade_events` and `option_quote_history`. The last holds each open leg's
+  premium, bid / ask and book every look (5 s), one document a minute, with its depth every minute.
+- **A trade's market.** A trade refers to its market by id:
+  - `decision_snapshot_id`: the last minute's snapshot at or before the entry, so only what was known then;
+  - `entry_snapshot_id`: the one taken right after the entry;
+  - `exit_decision_snapshot_id` and `exit_snapshot_id`: the same at the exit;
+  - `signal_snapshot_id`: the one at the signal.
+  MFE / MAE come from the marks.
+- **After a trade and after the close.**
+  - `trade_learning_records`: the alignment of trend, breadth and sentiment with the trade, IV and theta estimates
+    (from Upstox's Greeks), costs and the profit kept. These are observations, not proven causes. Entry and exit
+    quality are not computed, because there is no validated definition yet.
+  - `daily_strategy_metrics`: every strategy switched on, including days with no trade.
+  - Each signal's NIFTY movement afterwards (+5 / 15 / 30 / 60 minutes and to the close).
+  - The day's `data_quality_events`, with its `day_summary` row (`dq:day_summary:<day>`).
+  - The close runs once a day: a restart after the close finds the day_summary and writes nothing again.
+  - If the server was down at a day's close, the next session's first look closes the last 7 days that have
+    snapshots but no day_summary. A day closed this way has no close snapshot and no subsequent moves, because that
+    market can no longer be read. Its day_summary says so.
+- **Point in time.** Bars count once finished. Daily values use the days before today. An opening range is given
+  once it has ended. A global quote timed after the moment is refused. The dataset leaves out (and counts) a trade
+  whose snapshot is later than its entry.
+- **Nothing is made up.** A part that cannot be read is None and named in the snapshot's `missing`.
+  - GIFT NIFTY, the India 10-year yield and FII / DII have no source this server can reach. They are listed as
+    unavailable.
+  - The NIFTY 50 weights are the factsheet's 10 largest (`data/nifty50_weights.json`, as of 30 Nov 2026).
+  - Upstox gives no rho.
+  - Order flow and the volume profile are approximations from candles, and are labelled so.
+  - The two sector keys not verified yet (NIFTY Healthcare and Consumer Durables) are asked apart. If Upstox refuses
+    them, they are said missing for the day.
+- **Never in the trading's way.** The trial's notes go into a queue in memory and are written by the recorder's own
+  loop. A failing database is counted in `/status`; the trading goes on unchanged (tested). Every document has a
+  stable `_id`, so a retry, a restart or a second instance writes the same document again.
+  - Records are written in the order they were made. A failed write stays at the head of the queue, so an older
+    version of a record never lands over a newer one.
+  - If the database cannot be reached (or Atlas is over its quota), the queue waits, with back-off up to 60 s. The
+    critical records (trades, legs, events, signals, rejected signals, learning records, days, versions, data quality,
+    shadow records; `durable.CRITICAL`) are never dropped for room. Only the raw series give way when the queue is
+    full (20,000), and each such loss is a `queue_full` gap row.
+  - A record the database refuses is tried 3 times. It is then kept whole, as JSON, in a `write_failed` row (a dead
+    letter), never silently lost.
+  - A stop writes the queue for up to 10 s. What is left is saved to a local spool file (`TI_SPOOL_DIR`, the temp
+    folder by default), which is also saved every 60 s during an outage. The next start on the same disk claims the
+    file (atomic rename) and writes it first.
+  - Render gives each deploy a new disk, so the spool does not survive a redeploy. For that case every run writes a
+    run row each minute. A run that ended uncleanly is found at the next start and counted in a `records_lost` row.
+    Every 5 minutes the trades are rebuilt from the trial's books (`rebuilt: true`) when their records are missing.
+    A closed trade is never overwritten by an open one.
+  - A trade whose market record has gaps says so: `market_complete: false` and `data_gaps`. A minute with no
+    snapshot for over 150 s is a gap row. Each `day_summary` has the day's coverage and gaps.
+  - `/v1/tradeintel/status` has a health list: the loop, the snapshots, today's gaps, the database, the storage and
+    the records kept.
+  - A signal retried at every look is written again at its 1st, 2nd, 4th, 8th … and every 60th try, and at the close.
+  - A trade's marks count, MFE / MAE and their times carry across a restart.
+- **Storage.** Measured on a test session (indicators every 15 minutes), as uncompressed JSON:
+  - about 6.2 MB a session of market data, the features and regimes (0.46 MB) included;
+  - plus about 1.9 KB a minute for each open 2-leg trade's premium marks (looks every 5 s), which is about 0.65 MB for
+    a trade held all day;
+  - with the 16 configurations on, about 8–12 MB a session, or about 40–60 sessions in 480 MB.
+  `GET /v1/tradeintel/storage` gives the real figures after each close.
+  - The storage guard reads the database's size every hour (every 15 minutes from 90%) against `TI_QUOTA_MB`
+    (480). It counts the larger of data + indexes and storage + indexes.
+  - Alerts at 70, 80, 90 and 95% (`TI_ALERT_PCTS`): each once a day, as a `storage_alert` row and an alert.
+  - From 80% the raw series are written three times less often. From 95% they stop and the snapshots' cores are
+    taken every 5 minutes. From 98% (`TI_CRITICAL_PCT`) only the trial's records are written.
+  - Each close keeps the day's size (`storage_day`). `GET storage` projects the growth: the sessions left before each
+    level and the budget, with an approximate date.
+  - **Archive** (`archive.py`, off by default). With `TI_ARCHIVE` set (`dir:/path`, `s3://bucket/prefix` or `atlas`),
+    each day older than `TI_ARCHIVE_AFTER_DAYS` (2) of the raw series and `market_snapshots` becomes one
+    zstd-compressed Parquet file with its row count and SHA-256. The file is read back and checked, then listed in
+    `archive_manifests`. S3 needs boto3, which is not in requirements.txt. Render's own disk is replaced at each
+    deploy, so `dir:` needs a mounted persistent disk.
+  - **Retention** (off by default: nothing is ever deleted). Only with `TI_RETENTION_DAYS` set, and only the
+    collections in `TI_RETENTION_COLLECTIONS` (by default the raw series except `option_quote_history`; never a
+    critical collection or `market_snapshots`). A day is deleted only when its file was verified, is read back and
+    checked again, and still matches the database's records. A file that fails is an `archive_check_failed` row; a
+    database with more records than the file is archived again (`archive_stale`). Each deletion is an
+    `archive_deleted` row.
+- **Analysis** (`analytics.py`).
+  - Results by market condition at the decision: strategy, regime, trend, VIX, gap, move, breadth, sentiment, news,
+    PCR, IV rank, days to expiry, weekday, entry time, direction, sector and exit. Each group has its count, win rate
+    with its 95% interval, net, profit factor and drawdown.
+  - A group under 20 trades draws no conclusion.
+  - The research dataset: one row a closed trade, features from its decision snapshot only, split by day oldest
+    first (train / validation / test) with an embargo between the parts. Its description can be kept in
+    `ml_dataset_versions`.
+  - It says INSUFFICIENT DATA under 60 sessions and 100 trades. No model is trained; `strategy_predictions` and
+    `ml_model_versions` stay empty until one is validated.
+  - The suitability shows how each strategy's past paper trades did in conditions like now's. It says INSUFFICIENT
+    DATA under 100 trades. It is descriptive, never a prediction.
+- **Features and regimes** (`features.py`, dataset version 2).
+  - Each minute's snapshot has its features (`x_*`): returns over 1 / 5 / 15 / 30 minutes; distances to VWAP, the
+    5-minute EMAs, PDH / PDL and the day's high / low; ATR and VIX percentiles (from earlier sessions only, 20 at
+    least); breadth, PCR, OI, IV, straddle and spread changes over 5 / 15 minutes; heavyweight and sector alignment;
+    minutes since the open and to expiry.
+  - 14 regime dimensions (`REGIME_RULES`), each a number and a class: trend direction and strength, volatility,
+    market structure, opening, breadth, concentration, IV level and change, liquidity, sentiment, session, expiry,
+    event.
+  - Each entry keeps its contracts' own premium and spread changes, from the chains recorded before it.
+  - The strategy's recent results (`s_*`) count only its trades closed before the entry.
+  - The retrospective day (`retro_day`: how the day turned out) is kept in the learning records only, never as a
+    feature.
+  - The dataset purges a row whose exit reaches into the next part, can leave out trades with gaps
+    (`complete_only`), and can be filtered by regime and feature group. Its `independence` says how many trades
+    overlap in time (16 strategies trade the same market).
+- **Research** (`research.py`, research only).
+  - The preliminary ranking. Per metric a percentile among the strategies past the gates (20 closed trades, 80% of
+    trades with a complete market record), then weighted: net expectancy 25, return on capital 15, profit factor 15,
+    max drawdown 15, regime consistency 10, risk-adjusted 10, win rate 5, execution 5 (`weights=`). It shows each
+    strategy's expectancy interval (day-block bootstrap) and the overlap between strategies. It is PRELIMINARY, it
+    never selects a strategy, and one day's result is never a choice.
+  - The model families (logistic regression, random forest, XGBoost, LightGBM, CatBoost). The dataset is prepared as
+    each takes it, every parameter fitted on the train part only.
+  - Readiness. The stage the data allows (5 / 20 / 60 / 120 / 250 / 500 sessions) and the validation plan:
+    chronological parts, purging, embargo, a forward test, calibration, Brier, log loss, expected net and drift
+    (PSI). Prediction stays DISABLED; the 60-session and 100-trade threshold only opens exploratory research.
+- **Routes** (`/v1/tradeintel/...`, all need X-API-Key, all read only except `POST dataset/version`):
+  - `status`, `storage`;
+  - `trades?from=&to=&sid=&result=` (flat rows with the market at the decision, m_*);
+  - `trade?id=` (record, legs, events, marks, market at signal / decision / entry / exit with breadth, sectors and
+    the near chain, analysis);
+  - `snapshots?day=`, `snapshot?id=|at=&parts=`;
+  - `signals`, `rejected`, `days`, `learning`, `data-quality`;
+  - `analytics?by=`, `dataset?regime=&feature_groups=&complete_only=`, `dataset/matrix?family=`,
+    `POST dataset/version`, `datasets`, `suitability`, `predictions`, `features`, `ml/readiness`,
+    `ranking?period=day|week|month|all&weights=`, `shadow`;
+  - `export?dataset=trades|legs|events|signals|rejected|days|learning|snapshots|data_quality|ml&format=csv|json|parquet`
+    with `regime`, `feature_groups`, `complete_only` and (ml) `family`. A Parquet file (pyarrow, in
+    requirements.txt) carries its metadata: schema version, feature definitions, regime rules, strategy versions,
+    source times and data quality. A JSON file carries it with `meta=true`.
+  - `archive`, `POST archive/run` (confirm), `archive/read?collection=&day=`.
+- **Settings.** `TRADE_INTEL` (on by default, with the scheduler and Upstox). The cadences are `TI_SNAP_S`,
+  `TI_CONSTITUENTS_S`, `TI_DETAIL_S`, `TI_NEAR_CHAIN_S`, `TI_FULL_CHAIN_S`, `TI_NEXT_CHAIN_S`, `TI_INDICATORS_S`,
+  `TI_GLOBAL_S`, `TI_NEWS_S`, `TI_MARK_S` and `TI_DEPTH_S`. The storage guard uses `TI_QUOTA_MB`, `TI_GUARD_PCT`,
+  `TI_STOP_PCT`, `TI_CRITICAL_PCT` and `TI_ALERT_PCTS`. The spool is `TI_SPOOL_DIR` (`off` for none). The archive
+  uses `TI_ARCHIVE`, `TI_ARCHIVE_AFTER_DAYS` and `TI_ARCHIVE_S3_ENDPOINT`; the retention uses `TI_RETENTION_DAYS`
+  and `TI_RETENTION_COLLECTIONS`.
+- **Rollback.** Its own 27 collections only, and the lease key. Deploying the previous commit stops it; nothing else
+  reads them.
 
 ## The 17 engines
 

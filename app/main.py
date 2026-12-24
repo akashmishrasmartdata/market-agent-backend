@@ -58,6 +58,7 @@ from .routes import trading as trading_routes
 from .routes import nifty_options as nifty_options_routes
 from .routes import trial as trial_routes
 from .routes import opt_trial as opt_trial_routes
+from .routes import tradeintel as tradeintel_routes
 from .routes import validation as validation_routes
 from .routes.agents import new_schedule
 from .scheduler import Scheduler
@@ -83,6 +84,54 @@ async def seed_default_agent() -> Optional[str]:
         return a.id
 
 
+class UpstoxLog:
+    """Keeps the market data client's request log (app/market/upstox.py LOG_KEY) in the store: read at start, so a restart
+    counts the requests its predecessor sent in the last 30 minutes, and saved every LOG_SECONDS and at shutdown."""
+
+    def __init__(self, market, cache) -> None:
+        import uuid
+
+        from .market.upstox import LOG_KEY, LOG_SECONDS
+
+        self.market, self.cache, self.key, self.every = market, cache, LOG_KEY + uuid.uuid4().hex[:12], LOG_SECONDS
+        self.prefix = LOG_KEY
+        self.task: Optional[asyncio.Task] = None
+
+    async def seed(self) -> None:
+        import time
+
+        try:
+            snaps = await self.cache.prefix(self.prefix)
+            now = time.time()
+            fresh = [k for k, v in snaps.items() if isinstance(v, dict) and now - float(v.get("at") or 0) < 1800]
+            n = self.market.seed_log([snaps[k] for k in fresh], now)
+            await self.cache.drop_prefix(self.prefix)  # now in this process's own log (saved under its own key)
+            if n:
+                logger.info("Upstox: %d requests of the last 30 minutes before this start are counted in the budget", n)
+        except Exception as exc:  # noqa: BLE001 - the budget then starts from zero, as before
+            logger.warning("Upstox request log not read (%s)", exc)
+
+    async def save(self) -> None:
+        try:
+            await self.cache.put(self.key, self.market.log_snapshot())
+        except Exception as exc:  # noqa: BLE001 - tried again at the next save
+            logger.debug("Upstox request log not saved (%s)", exc)
+
+    async def _run(self) -> None:
+        while True:
+            await asyncio.sleep(self.every)
+            await self.save()
+
+    def start(self) -> None:
+        self.task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        await self.save()
+
+
 def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool] = None) -> FastAPI:
     services = with_engines(services or default_services())
     runtime = Runtime(services)
@@ -99,6 +148,10 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             logger.info("MongoDB database '%s' found (%d collections missing were made now)",
                         setup["database"], len(setup["made_now"]))
         await validation.mark_interrupted()
+        upstox_log = UpstoxLog(services.market, trading_store.Cache()) if run_scheduler and hasattr(services.market, "seed_log") else None
+        if upstox_log:
+            await upstox_log.seed()  # before anything asks Upstox: a restart's reloads count what the last process sent
+            upstox_log.start()
         if config.SEED_DEFAULT_AGENT:
             await seed_default_agent()
         scheduler = Scheduler(runtime, services.market, notifier=notifier) if run_scheduler else None
@@ -127,13 +180,36 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             trial = Trial(services.market, trading_store.Cache())
             trial.start()  # the strategy trial's books, after each close (app/trading/trial.py)
         app.state.trial = trial
-        opt_trial = None
-        if run_scheduler and config.OPTIONS_TRIAL and getattr(services, "options", None) is not None and hasattr(services.market, "index_future"):
+        opt_trial = intel = shadow = None
+        upstox_ok = getattr(services, "options", None) is not None and hasattr(services.market, "index_future")
+        if run_scheduler and upstox_ok and (config.OPTIONS_TRIAL or config.TRADE_INTEL):
             from .trading.opt_trial import OptionsTrial, UpstoxFeed
 
-            opt_trial = OptionsTrial(UpstoxFeed(services.market, services.options), trading_store.Cache(), events=services.events)
-            opt_trial.start()  # the NIFTY options trial's paper books, in market hours (app/trading/opt_trial.py)
+            feed = UpstoxFeed(services.market, services.options)
+            if config.TRADE_INTEL:
+                from .tradeintel.recorder import Recorder as IntelRecorder
+                from .tradeintel.store import MongoStore as IntelStore
+
+                intel = IntelRecorder(feed, IntelStore(), trading_store.Cache(), sentiment=services.sentiment, yahoo=getattr(services.market, "yahoo", None))
+            if config.OPTIONS_TRIAL:
+                opt_trial = OptionsTrial(feed, trading_store.Cache(), events=services.events, intel=intel)
+                opt_trial.start()  # the NIFTY options trial's paper books, in market hours (app/trading/opt_trial.py)
+            if config.OPTIONS_TRIAL and config.OPTIONS_SHADOW:
+                from .trading.opt_trial import ShadowTrial
+
+                notes = None
+                if intel is not None:
+                    from .tradeintel.shadow import ShadowNotes
+
+                    notes = ShadowNotes(intel)
+                shadow = ShadowTrial(feed, trading_store.Cache(), events=services.events, intel=notes)
+                shadow.start()  # SHADOW mode: hypothetical outcomes in books of their own, apart from every P&L
+            if intel is not None:
+                intel.trial = opt_trial
+                intel.start()  # trade intelligence: the market every minute and the trial's records (app/tradeintel/recorder.py)
         app.state.opt_trial = opt_trial
+        app.state.opt_shadow = shadow
+        app.state.trade_intel = intel
         await services.events.seed_official()  # the verified RBI / CPI / GDP dates
         if run_scheduler:
             services.events.start()  # Yahoo, Upstox expiries and holidays: now and every morning
@@ -156,6 +232,10 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
                 await trial.stop()
             if opt_trial:
                 await opt_trial.stop()
+            if shadow:
+                await shadow.stop()
+            if intel:
+                await intel.stop()  # after the trial: its last records are written first
             await trading.shutdown()
             await services.events.stop()
             for w in (engine, worker):
@@ -168,6 +248,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             for task in list(app.state.background):
                 task.cancel()
             await asyncio.gather(*app.state.background, return_exceptions=True)
+            if upstox_log:
+                await upstox_log.stop()
             await db.dispose()
 
     app = FastAPI(title="Agentic AI Stock Market Intelligence", version=config.VERSION, lifespan=lifespan)
@@ -175,7 +257,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.state.background = set()  # validation runs
     notifier = services.notifier or Notifier()
     app.state.notifier = notifier
-    app.state.alerts = app.state.paper = app.state.keep_awake = app.state.trial = app.state.opt_trial = None
+    app.state.alerts = app.state.paper = app.state.keep_awake = app.state.trial = app.state.opt_trial = app.state.opt_shadow = app.state.trade_intel = None
     trading = TradingManager(services)
     app.state.trading = trading
     if config.CORS_ORIGINS:
@@ -237,6 +319,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.include_router(nifty_options_routes.router)  # before /v1/trading's own routes (its paths are longer)
     app.include_router(trial_routes.router)
     app.include_router(opt_trial_routes.router)
+    app.include_router(tradeintel_routes.router)
     app.include_router(trading_routes.router)
     app.include_router(events_routes.router)
     app.include_router(insights_routes.router)
