@@ -155,6 +155,10 @@ RETIRE_OLD_STRATEGIES = _on("RETIRE_OLD_STRATEGIES")
 # The strategy trial (app/trading/trial.py): each switched-on trial strategy's paper book, run after each close (with the
 # scheduler). On unless set to 0 / off.
 STRATEGY_TRIAL = _on("STRATEGY_TRIAL")
+# The NIFTY options trial (app/trading/opt_trial.py): sixteen NIFTY options configurations, each in its own paper book,
+# traded live in market hours on Upstox's quotes (with the scheduler and Upstox). Every one starts switched off; the owner
+# switches them on one by one. Paper only: it never places an order. On unless set to 0 / off.
+OPTIONS_TRIAL = _on("OPTIONS_TRIAL")
 
 # On first start, with no agent in the database, create the Stock Market Intelligence agent (app/agent/defaults.py).
 SEED_DEFAULT_AGENT = _on("SEED_DEFAULT_AGENT")

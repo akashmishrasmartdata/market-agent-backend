@@ -1,0 +1,1300 @@
+"""
+The NIFTY options trial (the owner's request of 23 Dec 2026): the fifteen NIFTY options strategies of the owner's
+research, the 9:20 straddle twice (25% and 40% stops), so sixteen configurations, each in its own paper book, traded
+live in market hours on Upstox's quotes, one lot a leg. Paper only: nothing here can send an order (it never imports
+the broker); the auto trader and its validated-strategy gate never read these books; every strategy starts switched off
+and only its owner switches it on (manual activation of an isolated research book).
+
+How a trade is simulated:
+- Signals: each strategy's own rules (opt_strats.py) on NIFTY's front-month futures: its finished 1-minute bars (grouped
+  into 5 and 15 minutes from 09:15), its daily bars, and its last trade, looked at every POLL_S seconds.
+- The contract: from the live option chain (strike by the rule: at the money, by delta, or a distance from it), the
+  expiry by the rule, the lot size from Upstox's contract list; one lot a leg.
+- Fills: a buy walks the offers and a sell the bids of the contract's 5-level order book at that moment. One lot a leg
+  is the exchange's smallest order (NSE F&O quantities are lot multiples), so an order fills whole or not at all. No
+  entry is made on a quote older than STALE_S seconds, or when the futures' last trade or finished bars are not fresh.
+- A structure's legs are checked together on one snapshot first (no leg is sent unless every leg can fill), then sent
+  one by one, hedges first, each on a fresh read of its own book. A leg that cannot fill then leaves the legs already
+  filled unhedged for a moment: they are closed at once at their next executable price, and that round trip is a
+  trade of the book with its cost (an entry not completed).
+- Exits: always at the order book's next executable price, never at the stop's own price; with no bid / offer for a
+  leg, no price is made up: its exit waits and is tried again at every look. A stop the last trades did not show (a
+  gap between looks, a restart, a failed read) is caught on the 1-minute bars since the last full look, and the leg
+  is closed at its next executable price.
+- Charges: brokerage per order and the statutory charges (costs.py, options); the P&L is the option premiums' own.
+- Margin (ESTIMATED, not the broker's figure): a bought option needs its premium; a defined-risk structure its largest
+  loss at expiry; a sold option without a hedge an estimate of NSE's margin (MARGIN_PCT of the futures' value of the
+  lot; a straddle's second leg at its premium). Upstox's own margin calculator is not used: its documentation could
+  not be read from here. A trade the book's capital (CAPITAL plus its realised P&L) cannot carry is refused.
+- One position a book at a time, at most the rule's trades a day; anything still open at the rule's exit time (15:15)
+  is closed, and nothing is held after FLAT_MIN.
+- The exchange's calendar (Upstox's market timings) decides whether a day trades.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import logging
+import math
+import time
+import uuid
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote as urlquote
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from . import costs
+from .indicators import Frame
+from .scanner import Quote, quote_from_upstox
+
+logger = logging.getLogger("trading.opt_trial")
+IST = ZoneInfo("Asia/Kolkata")
+
+VERSION = "2026-12-24-v1"  # the engine's version: a book of another is archived (kept), never reset
+UNDERLYING = "NIFTY"
+SPOT_KEY = "NSE_INDEX|Nifty 50"
+VIX_KEY = "NSE_INDEX|India VIX"
+CAPITAL = 500_000.0  # each book's paper capital (a short straddle's margin fits)
+LOTS = 1  # lots a leg
+POLL_S = 5.0  # how often the market is looked at in market hours
+STALE_S = 30.0  # an entry is never made on a contract whose last trade is older than this
+GAP_S = 20.0  # a look this long after the last full one: the bars in between are checked for a stop the looks missed
+BARS_FRESH_S = 150.0  # the last finished 1-minute bar at most this old for a bar rule to act
+OPEN_MIN, CLOSE_MIN = 9 * 60 + 15, 15 * 60 + 30
+EXIT_MIN = 15 * 60 + 15  # the published square-off
+FLAT_MIN = 15 * 60 + 20  # nothing is held after it
+MARGIN_PCT = 0.09  # NSE's SPAN + exposure for a NIFTY option sold without a hedge, about (an approximation, not the broker's figure)
+HISTORY_DAYS = 10  # calendar days of 1-minute bars (indicator warm-up)
+DAILY_DAYS = 200  # calendar days of the futures' daily bars
+TICK = 0.05
+KEEP_EVENTS = 200
+KEEP_REJECTED = 30  # a day's refused entries kept for the daily summary (the last 10 days)
+
+BOOK_KEY = "optrial:book:"  # + sid -> the book
+SWITCH_KEY = "optrial:switch"  # -> {sid: {"on": bool, "at": epoch}}
+ARCHIVE_KEY = "optrial:archive:"  # + sid:ms -> an archived book
+LEASE_KEY = "optrial:lease"  # -> {owner, until}: one server instance runs the books (a deploy overlaps two for a while)
+LEASE_S = 30.0
+IV_KEY = "intel:iv:" + UNDERLYING  # the options recorder's daily at-the-money IV ({date: IV}), for the ORB's IV rank
+EVENT_KINDS = ["rbi_policy", "budget"]  # the events calendar's kinds that make an ORB event day
+
+PAPER = "Paper only: no order is ever sent; the auto trader never trades these books."
+
+
+# --- time and bars --------------------------------------------------------------------------------------------------
+
+
+def ist(ts: float) -> datetime:
+    return datetime.fromtimestamp(ts, IST)
+
+
+def minute_of(ts: float) -> int:
+    d = ist(ts)
+    return d.hour * 60 + d.minute
+
+
+def day_of(ts: float) -> str:
+    return ist(ts).date().isoformat()
+
+
+def hhmm(m: int) -> str:
+    return "%02d:%02d" % divmod(int(m), 60)
+
+
+def finished(rows: List[list], now: float, minutes: int = 1) -> List[list]:
+    """Bars that have ended by `now` (the newest one still forming is left out)."""
+    return [r for r in rows if r[0] + minutes * 60 <= now + 0.5]
+
+
+def in_session(rows: List[list]) -> List[list]:
+    return [r for r in rows if OPEN_MIN <= minute_of(r[0]) < CLOSE_MIN]
+
+
+def group(rows: List[list], minutes: int) -> List[list]:
+    """Finished in-session 1-minute bars -> `minutes`-minute bars aligned to 09:15. A group counts once its last minute is
+    in, or a later bar has started (a minute the exchange did not print)."""
+    out: List[list] = []
+    cur: Optional[list] = None
+    key = None
+    last_min = -1
+    for r in rows:
+        t = int(r[0])
+        m = minute_of(t)
+        k = ((t + 19800) // 86400, (m - OPEN_MIN) // minutes)
+        if k != key:
+            if cur is not None:
+                out.append(cur)
+            key, cur = k, [t - (m - OPEN_MIN) % minutes * 60, r[1], r[2], r[3], r[4], r[5]]
+        else:
+            cur[2], cur[3], cur[4], cur[5] = max(cur[2], r[2]), min(cur[3], r[3]), r[4], cur[5] + r[5]
+        last_min = m
+    if cur is not None:
+        start = (key[1] * minutes) + OPEN_MIN
+        if last_min >= min(start + minutes, CLOSE_MIN) - 1:
+            out.append(cur)
+    return out
+
+
+def frame(rows: List[list], minutes: int, name: str = "") -> Frame:
+    return Frame(rows, minutes, name)
+
+
+# --- the market, as the trial sees it (UpstoxFeed in production; a fake in tests) -------------------------------------
+
+
+class UpstoxFeed:
+    """What the trial reads from the server's market data (app/market/upstox.py) and option chains (options.py)."""
+
+    def __init__(self, market, options) -> None:
+        self.market, self.options = market, options
+        self._daily: Dict[str, Tuple[str, List[list]]] = {}
+
+    async def future(self) -> Optional[dict]:
+        return await self.market.index_future(UNDERLYING)
+
+    async def quotes(self, keys: List[str]) -> Dict[str, Quote]:
+        raw = await self.market.full_quotes(keys)
+        out = {}
+        for k, e in (raw or {}).items():
+            q = quote_from_upstox(k, e)
+            if q is not None:
+                out[k] = q
+        return out
+
+    async def bars(self, key: str, name: str) -> List[list]:
+        return await self.market.key_bars(key, "1m", HISTORY_DAYS, name=name, today_ttl=2.0)
+
+    async def daily(self, key: str, today: date) -> List[list]:
+        """The futures contract's finished daily bars (before today), once a day."""
+        hit = self._daily.get(key)
+        if hit and hit[0] == today.isoformat():
+            return hit[1]
+        from ..market.upstox import bars_from
+
+        frm = today - timedelta(days=DAILY_DAYS)
+        data = await self.market._get(f"/v3/historical-candle/{urlquote(key, safe='')}/days/1/{today.isoformat()}/{frm.isoformat()}")
+        rows = bars_from((data or {}).get("candles") or [])
+        out = [rows[t] for t in sorted(rows) if ist(t).date() < today]
+        self._daily[key] = (today.isoformat(), out)
+        return out
+
+    async def today_bars(self, key: str) -> List[list]:
+        """Today's 1-minute bars of any contract (an option leg's), from Upstox's intraday candles."""
+        from ..market.upstox import bars_from
+
+        data = await self.market._get(f"/v3/historical-candle/intraday/{urlquote(key, safe='')}/minutes/1")
+        rows = bars_from((data or {}).get("candles") or [])
+        return [rows[t] for t in sorted(rows)]
+
+    async def timings(self, day: date) -> Tuple[Optional[tuple], bool]:
+        """(the session, or None when closed; whether Upstox's calendar said so: False when it could not be read and
+        regular hours were assumed)."""
+        span = await self.market.timings(day)
+        return span, day in getattr(self.market, "_timings", {})
+
+    async def expiries(self) -> List[dict]:
+        return (await self.options.expiries(UNDERLYING))["expiries"]
+
+    async def chain(self, expiry: str) -> dict:
+        return await self.options.chain(UNDERLYING, expiry)
+
+
+# --- what a strategy sees ---------------------------------------------------------------------------------------------
+
+
+class Ctx:
+    """The market at one look: the futures' last trade, finished bars (1, 5, 15 minutes; daily before today), the
+    spot, India VIX, the session's minute and the IV history (for a rank)."""
+
+    def __init__(self, now: float, fut: dict, ltp: float, ltp_time: float, rows1: List[list], daily: List[list],
+                 spot: Optional[float] = None, vix: Optional[float] = None, vix_prev: Optional[float] = None,
+                 iv_hist: Optional[List[float]] = None, atm_iv: Optional[float] = None, event_today: Optional[str] = None,
+                 spot_prev: Optional[float] = None) -> None:
+        self.now, self.fut, self.ltp, self.ltp_time = now, fut, ltp, ltp_time
+        self.event_today, self.spot_prev = event_today, spot_prev
+        self.day = day_of(now)
+        self.date = ist(now).date()
+        self.minute = minute_of(now)
+        self.spot, self.vix, self.vix_prev, self.iv_hist, self.atm_iv = spot, vix, vix_prev, iv_hist or [], atm_iv
+        rows1 = in_session(finished(rows1, now))
+        self.rows1 = rows1
+        self.f1 = frame(rows1, 1, fut.get("contract", ""))
+        self.f5 = frame(group(rows1, 5), 5)
+        self.f15 = frame(group(rows1, 15), 15)
+        self.d1 = frame(daily, 1440)
+        today_rows = [r for r in rows1 if day_of(r[0]) == self.day]
+        self.today = today_rows
+        self.day_open = float(today_rows[0][1]) if today_rows else None
+        self.bars_age = (now - (rows1[-1][0] + 60)) if rows1 else None
+        self.bars_fresh = self.bars_age is not None and self.bars_age <= BARS_FRESH_S and bool(today_rows)
+        self.fresh = (now - ltp_time) <= STALE_S if ltp_time else False
+
+    def today_frame(self, minutes: int) -> Frame:
+        f = self.f5 if minutes == 5 else self.f15 if minutes == 15 else self.f1
+        return f
+
+    def new_bar(self, st: dict, minutes: int) -> Optional[int]:
+        """The index of the latest finished `minutes` bar when it has not been looked at yet (st remembers), else None;
+        a bar that ended more than BARS_FRESH_S ago (a late or failed read) is passed over, never acted on."""
+        f = self.f5 if minutes == 5 else self.f15 if minutes == 15 else self.f1
+        if not f.n or ist(float(f.t[-1])).date() != self.date:
+            return None
+        t = int(f.t[-1])
+        k = f"seen{minutes}"
+        if st.get(k) == t:
+            return None
+        st[k] = t
+        if not self.bars_fresh or self.now - (t + minutes * 60) > BARS_FRESH_S:
+            return None
+        return f.n - 1
+
+
+# --- fills, charges, margin -------------------------------------------------------------------------------------------
+
+
+def walk(levels: List[tuple], qty: float) -> Optional[float]:
+    """The average price of `qty` taken from these (price, quantity) levels, best first; None if they hold less."""
+    left, cost = float(qty), 0.0
+    for px, q in levels:
+        if px <= 0 or q <= 0:
+            continue
+        take = min(left, float(q))
+        cost += take * float(px)
+        left -= take
+        if left <= 1e-9:
+            return cost / qty
+    return None
+
+
+def exit_price(q: Optional[Quote], side: str, qty: float) -> Tuple[Optional[float], str]:
+    """What closing `qty` gets now on the order book: a bought leg sells into the bids, a sold leg buys back from the
+    offers. None, with why, when the book cannot take it (no quote, no bid / offer, or less than qty): no price is
+    ever made up."""
+    if q is None:
+        return None, "no quote"
+    levels = q.bids if side == "buy" else q.asks
+    px = walk(levels, qty)
+    if px is not None:
+        return px, ""
+    if not any(p > 0 and x > 0 for p, x in levels):
+        return None, "no bid" if side == "buy" else "no offer"
+    return None, f"its book holds less than {qty:g}"
+
+
+def order_charges(side: str, value: float) -> Dict[str, float]:
+    return costs.charges("options", side, max(0.0, float(value)))
+
+
+def payoff_at(legs: List[dict], s: float) -> float:
+    """The legs' P&L at expiry with NIFTY at s (premiums included)."""
+    total = 0.0
+    for l in legs:
+        intrinsic = max(0.0, s - l["strike"]) if l["type"] == "CE" else max(0.0, l["strike"] - s)
+        sign = 1.0 if l["side"] == "buy" else -1.0
+        total += sign * (intrinsic - l["entry"]) * l["qty"]
+    return total
+
+
+def risk_of(legs: List[dict], fut_px: float) -> dict:
+    """The structure's largest loss and gain at expiry (None = unlimited), on a grid of NIFTY prices."""
+    strikes = sorted({l["strike"] for l in legs})
+    lo, hi = min(strikes[0], fut_px) * 0.5, max(strikes[-1], fut_px) * 1.5
+    grid = sorted(set(strikes + [lo, hi] + list(np.linspace(lo, hi, 61))))
+    vals = [payoff_at(legs, s) for s in grid]
+    # beyond the grid the payoff goes on in a straight line: unlimited when it slopes the wrong way at an end
+    net = {t: sum((1 if l["side"] == "buy" else -1) * l["qty"] for l in legs if l["type"] == t) for t in ("CE", "PE")}
+    unlimited_loss = net["CE"] < 0 or net["PE"] < 0
+    unlimited_gain = net["CE"] > 0 or net["PE"] > 0
+    return {"max_loss": None if unlimited_loss else max(0.0, -min(vals)), "max_gain": None if unlimited_gain else max(vals)}
+
+
+def margin_for(legs: List[dict], fut_px: float) -> Tuple[float, str]:
+    """The capital a position blocks (an approximation of what a broker asks; see the module's notes)."""
+    sold = [l for l in legs if l["side"] == "sell"]
+    debit = sum(l["entry"] * l["qty"] for l in legs if l["side"] == "buy") - sum(l["entry"] * l["qty"] for l in sold)
+    if not sold:
+        return max(0.0, debit), "estimated: the premium paid"
+    r = risk_of(legs, fut_px)
+    if r["max_loss"] is not None:
+        return max(r["max_loss"], 0.0), "estimated: the structure's largest loss at expiry"
+    naked = {}
+    for t in ("CE", "PE"):
+        net = sum((1 if l["side"] == "buy" else -1) * l["qty"] for l in legs if l["type"] == t)
+        if net < 0:
+            naked[t] = -net
+    qty = max(naked.values())
+    m = MARGIN_PCT * fut_px * qty
+    if len(naked) == 2:  # a straddle / strangle: the second side at its premium (NSE's offset), about
+        prem = {t: sum(l["entry"] * l["qty"] for l in sold if l["type"] == t) for t in naked}
+        m += min(prem.values())
+    return m, f"estimated: about NSE's margin for an option sold without a hedge ({MARGIN_PCT:.0%} of the futures' value of the lot)"
+
+
+# --- the contract -------------------------------------------------------------------------------------------------------
+
+
+def pick_expiry(expiries: List[dict], today: date, rule: str) -> Optional[dict]:
+    """nearest: the nearest expiry (today's on an expiry day); next_on_expiry_day: the nearest, the next one on its own
+    day; min_dte:N: the nearest at least N days away; today: the one expiring today (None on any other day)."""
+    ex = sorted((e for e in expiries if date.fromisoformat(e["date"]) >= today), key=lambda e: e["date"])
+    if not ex:
+        return None
+    if rule == "nearest":
+        return ex[0]
+    if rule == "today":
+        return ex[0] if date.fromisoformat(ex[0]["date"]) == today else None
+    if rule == "next_on_expiry_day":
+        return ex[1] if date.fromisoformat(ex[0]["date"]) == today and len(ex) > 1 else ex[0]
+    if rule.startswith("min_dte:"):
+        n = int(rule.split(":")[1])
+        return next((e for e in ex if (date.fromisoformat(e["date"]) - today).days >= n), None)
+    raise ValueError(f"unknown expiry rule {rule}")
+
+
+def strike_step(rows: List[dict]) -> float:
+    ks = sorted(r["strike"] for r in rows)
+    steps = [b - a for a, b in zip(ks, ks[1:]) if b > a]
+    return float(min(steps)) if steps else 50.0
+
+
+def resolve_legs(specs: List[dict], chain: dict) -> Tuple[List[dict], str]:
+    """Leg specs ({type, side, strike: {atm: 0} | {delta: x} | {from_atm: n} | {strike: k} | {from_leg: [i, n]}}) ->
+    the chain's contracts. '' or why not."""
+    rows = chain.get("rows") or []
+    if not rows:
+        return [], "the option chain is empty"
+    atm = (chain.get("summary") or {}).get("atm_strike")
+    by = {r["strike"]: r for r in rows}
+    step = strike_step(rows)
+    ks = sorted(by)
+    out: List[dict] = []
+    for s in specs:
+        t, how = s["type"], s["strike"]
+        side = "ce" if t == "CE" else "pe"
+        if "strike" in how:
+            k = how["strike"]
+        elif "atm" in how:
+            k = atm
+        elif "from_atm" in how:
+            k = atm + how["from_atm"] * step if atm is not None else None
+        elif "from_leg" in how:
+            i, n = how["from_leg"]
+            k = out[i]["strike"] + n * step if i < len(out) else None
+        elif "delta" in how:
+            near = [r for r in rows if atm is not None and abs(r["strike"] - atm) <= 6 * step and (r.get(side) or {}).get("delta")]
+            if not near:
+                return [], f"no {t} with a delta near the money"
+            k = min(near, key=lambda r: (abs(abs(r[side]["delta"]) - how["delta"]), abs(r["strike"] - atm)))["strike"]
+        else:
+            return [], f"unknown strike rule {how}"
+        if k is None or k not in by:
+            return [], f"no {t} at strike {k}"
+        leg = by[k].get(side) or {}
+        if not leg.get("key"):
+            return [], f"the {t} {k:g} has no instrument key"
+        out.append({"type": t, "side": s["side"], "strike": float(k), "key": leg["key"], "delta": leg.get("delta"), "iv": leg.get("iv"),
+                    "chain_bid": leg.get("bid"), "chain_ask": leg.get("ask"), "chain_ltp": leg.get("ltp")})
+    _ = ks
+    return out, ""
+
+
+def symbol_of(leg: dict, expiry: str) -> str:
+    d = date.fromisoformat(expiry)
+    return f"NIFTY {d.strftime('%d %b %y').upper()} {leg['strike']:g} {leg['type']}"
+
+
+# --- books ---------------------------------------------------------------------------------------------------------
+
+
+def new_book(sid: str, name: str, now: float, rules_version: int) -> dict:
+    return {"sid": sid, "name": name, "version": VERSION, "rules_version": rules_version, "started_at": now, "started_day": day_of(now),
+            "capital": CAPITAL, "realized": 0.0, "charges": 0.0, "slippage": 0.0, "position": None, "trades": [], "state": {},
+            "events": [], "marks": {}}
+
+
+def event(book: dict, now: float, kind: str, text: str) -> None:
+    book["events"] = (book.get("events") or [])[-(KEEP_EVENTS - 1):] + [{"at": now, "kind": kind, "text": text}]
+
+
+def leg_value(leg: dict, q: Optional[Quote]) -> Optional[float]:
+    """What the open leg would get to close now (its lot, on the order book), or None."""
+    px, _ = exit_price(q, leg["side"], leg["qty"])
+    return px
+
+
+def open_pnl(pos: dict, quotes: Dict[str, Quote]) -> Tuple[Optional[float], Dict[str, float], bool]:
+    """The position's P&L now, its charges so far taken off: closed legs at their exits, open ones at what closing
+    would get now (else their last such mark). None when an open leg was never priced; live: every open leg priced now."""
+    total, marks, live = 0.0, {}, True
+    for l in pos["legs"]:
+        if l.get("exit") is not None:
+            px = l["exit"]
+        else:
+            px = leg_value(l, quotes.get(l["key"]))
+            if px is None:
+                live = False
+                px = l.get("mark")
+            if px is None:
+                return None, marks, False
+            marks[l["key"]] = px
+        sign = 1.0 if l["side"] == "buy" else -1.0
+        total += sign * (px - l["entry"]) * l["qty"]
+    return total - sum(l.get("charges", 0.0) for l in pos["legs"]), marks, live
+
+
+def summary(book: dict, quotes: Optional[Dict[str, Quote]] = None) -> dict:
+    """The book's record: every number the dashboard shows (trades are whole positions)."""
+    tr = book.get("trades") or []
+    nets = [t["net"] for t in tr]
+    wins = [x for x in nets if x > 0]
+    losses = [x for x in nets if x <= 0]
+    eq, peak, dd = CAPITAL, CAPITAL, 0.0
+    for x in nets:
+        eq += x
+        peak = max(peak, eq)
+        dd = min(dd, eq - peak)
+    unreal = None
+    pos = book.get("position")
+    if pos is not None:
+        unreal = open_pnl(pos, quotes or {})[0]
+        if unreal is None:
+            unreal = pos.get("last_pnl")
+    holds = [t["held_min"] for t in tr if t.get("held_min") is not None]
+    by_day: Dict[str, dict] = {}
+    for t in tr:
+        d = by_day.setdefault(t["day"], {"day": t["day"], "trades": 0, "wins": 0, "net": 0.0, "charges": 0.0})
+        d["trades"] += 1
+        d["wins"] += 1 if t["net"] > 0 else 0
+        d["net"] = round(d["net"] + t["net"], 2)
+        d["charges"] = round(d["charges"] + t["charges"], 2)
+    cum, daily = 0.0, []
+    for d in sorted(by_day):
+        cum += by_day[d]["net"]
+        daily.append({**by_day[d], "cumulative": round(cum, 2)})
+    gross_w, gross_l = sum(wins), -sum(losses)
+    realized = round(sum(nets), 2)
+    return {
+        "sid": book["sid"], "name": book.get("name"), "started_day": book.get("started_day"), "version": book.get("version"),
+        "rules_version": book.get("rules_version"), "capital": CAPITAL, "trades": len(tr), "wins": len(wins), "losses": len(losses),
+        "win_rate": round(100 * len(wins) / len(tr), 1) if tr else None,
+        "profit_factor": round(gross_w / gross_l, 2) if gross_l > 0 else None, "no_losses": bool(wins) and gross_l == 0,
+        "gross": round(sum(t["gross"] for t in tr), 2), "charges": round(sum(t["charges"] for t in tr), 2),
+        "brokerage": round(sum(t.get("brokerage", 0.0) for t in tr), 2), "statutory": round(sum(t["charges"] - t.get("brokerage", 0.0) for t in tr), 2),
+        "realized": realized,
+        "unrealized": None if unreal is None else round(unreal, 2), "net": round(realized + (unreal or 0.0), 2),
+        "value": round(CAPITAL + realized + (unreal or 0.0), 2), "max_drawdown": round(dd, 2),
+        "max_drawdown_pct": round(100 * dd / CAPITAL, 2), "avg_hold_min": round(sum(holds) / len(holds), 1) if holds else None,
+        "last_exit_reason": tr[-1]["exit_reason"] if tr else None, "daily": daily, "open": pos is not None,
+        "incomplete_entries": sum(1 for t in tr if t.get("incomplete")),
+    }
+
+
+def position_out(pos: Optional[dict], quotes: Optional[Dict[str, Quote]] = None) -> Optional[dict]:
+    if pos is None:
+        return None
+    pnl, marks, _ = open_pnl(pos, quotes or {})
+    legs = []
+    for l in pos["legs"]:
+        q = (quotes or {}).get(l["key"])
+        legs.append({k: l.get(k) for k in ("symbol", "type", "side", "strike", "qty", "entry", "entry_bid", "entry_ask", "entry_at", "exit", "exit_reason",
+                                            "exit_at", "charges", "brokerage", "delta", "stop", "closing", "mark_at")}
+                    | {"now": marks.get(l["key"], l.get("mark")), "ltp": q.ltp if q else l.get("ltp")})
+    return {k: pos.get(k) for k in ("id", "opened_at", "day", "why", "expiry", "lot_size", "lots", "under_entry", "under_stop", "under_target",
+                                     "plan", "margin", "margin_how", "margin_basis", "exit_min", "max_hold_min", "target_rs", "stop_rs", "seen_at",
+                                     "incomplete")} | {
+        "legs": legs, "pnl": None if pnl is None else round(pnl, 2), "exit_time": hhmm(pos.get("exit_min") or EXIT_MIN)}
+
+
+# --- the trial ---------------------------------------------------------------------------------------------------------
+
+
+
+
+class OptionsTrial:
+    """Runs every switched-on book in market hours: its strategy's entries (POLL_S seconds apart), its exits, its marks.
+    One server instance at a time (LEASE_KEY): while a deploy overlaps two, the newer waits for the older to stop."""
+
+    def __init__(self, feed, cache, strategies: Optional[Dict[str, Any]] = None, events=None) -> None:
+        from . import opt_strats
+
+        self.feed, self.cache, self.events = feed, cache, events
+        self.strats = strategies if strategies is not None else opt_strats.ALL
+        self.books: Dict[str, dict] = {}
+        self.switch: Dict[str, dict] = {}
+        self.loaded = False
+        self.me = uuid.uuid4().hex
+        self._task: Optional[asyncio.Task] = None
+        self._lock = asyncio.Lock()
+        self._fut: Optional[dict] = None
+        self._last_fq: Optional[Quote] = None
+        self._rows: List[list] = []
+        self._rows_at = 0.0
+        self._daily: List[list] = []
+        self._inputs_day: Optional[str] = None
+        self._lease_until = 0.0
+        self.iv_hist: List[float] = []
+        self.event_today: Optional[str] = None
+        self.quotes: Dict[str, Quote] = {}
+        self.status: dict = {"running": False, "loops": 0, "last_at": None, "last_error": None, "errors": 0, "calendar": None,
+                             "future": None, "fut_age_s": None, "bars_age_s": None, "note": None, "lease": None}
+        self._dirty: set = set()
+        self._saved_at = 0.0
+
+    # persistence
+    async def load(self) -> None:
+        if self.loaded:
+            return
+        self.switch = await self.cache.get(SWITCH_KEY) or {}
+        self.books = {}
+        for sid in self.strats:
+            b = await self.cache.get(BOOK_KEY + sid)
+            if b:
+                self.books[sid] = b
+        self.loaded = True
+
+    async def save(self, force: bool = False) -> None:
+        now = time.time()
+        for sid in list(self._dirty):
+            if sid in self.books:
+                await self.cache.put(BOOK_KEY + sid, self.books[sid])
+        self._dirty.clear()
+        if force or now - self._saved_at > 60:
+            for sid, b in self.books.items():
+                if b.get("position") is not None:
+                    await self.cache.put(BOOK_KEY + sid, b)  # its marks
+            self._saved_at = now
+
+    def is_on(self, sid: str) -> bool:
+        return bool((self.switch.get(sid) or {}).get("on"))
+
+    async def set_on(self, sid: str, on: bool, now: Optional[float] = None) -> dict:
+        """The owner's switch: on starts its book (a book of other rules or another engine is archived first, kept); off
+        stops new entries (an open position still leaves on its own rules)."""
+        now = now or time.time()
+        await self.load()
+        async with self._lock:
+            s = self.strats[sid]
+            self.switch = await self.cache.get(SWITCH_KEY) or self.switch
+            self.switch[sid] = {"on": bool(on), "at": now}
+            await self.cache.put(SWITCH_KEY, self.switch)
+            b = self.books.get(sid)
+            if on and (b is None or self.stale(b, s)):
+                if b is not None:
+                    if b.get("position") is not None:
+                        return {"id": sid, "on": True, "why": "its book holds a position of the earlier rules: a new book starts once it is closed"}
+                    await self.archive(b, self.stale(b, s) or "")
+                self.books[sid] = new_book(sid, s.name, now, s.version)
+                self._dirty.add(sid)
+            await self.save()
+            return {"id": sid, "on": bool(on)}
+
+    def stale(self, book: dict, s) -> Optional[str]:
+        if book.get("version") != VERSION:
+            return "the trial's engine changed"
+        if book.get("rules_version") != s.version:
+            return f"the strategy's rules changed (version {book.get('rules_version')} -> {s.version})"
+        return None
+
+    async def archive(self, book: dict, why: str) -> str:
+        now = time.time()
+        key = f"{ARCHIVE_KEY}{book['sid']}:{int(now * 1000)}"
+        await self.cache.put(key, {**book, "archived_at": now, "archived_why": why})
+        return key
+
+    async def reset(self, sid: str) -> Optional[str]:
+        """A new book from CAPITAL; the old one is archived (kept). Refused while it holds a position."""
+        await self.load()
+        async with self._lock:
+            b = self.books.get(sid)
+            if b is not None and b.get("position") is not None:
+                raise ValueError("its book holds a position: reset it once the position is closed")
+            key = await self.archive(b, "reset by the owner") if b is not None else None
+            self.books[sid] = new_book(sid, self.strats[sid].name, time.time(), self.strats[sid].version)
+            self._dirty.add(sid)
+            await self.save()
+            return key
+
+    async def archived(self, sid: str) -> List[dict]:
+        rows = await self.cache.prefix(f"{ARCHIVE_KEY}{sid}:")
+        return [{"key": k, "archived_at": b.get("archived_at"), "why": b.get("archived_why"), **summary(b)}
+                for k, b in sorted(rows.items(), key=lambda kv: -(kv[1].get("archived_at") or 0))]
+
+    # the loop
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._loop())
+            self.status["running"] = True
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        self.status["running"] = False
+        if self.loaded:
+            await self.save(force=True)
+        try:
+            if hasattr(self.cache, "release_lease"):
+                await self.cache.release_lease(LEASE_KEY, self.me)
+            else:
+                lease = await self.cache.get(LEASE_KEY) or {}
+                if lease.get("owner") == self.me:
+                    await self.cache.put(LEASE_KEY, {"owner": None, "until": 0, "at": time.time()})
+            self._lease_until = 0.0
+        except Exception:  # noqa: BLE001 - shutting down
+            pass
+
+    async def _loop(self) -> None:
+        await self.load()
+        while True:
+            wait = POLL_S
+            try:
+                wait = await self.tick(time.time())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the trial never stops on one failure
+                self.status["errors"] += 1
+                self.status["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                logger.warning("options trial: %s", exc)
+            await asyncio.sleep(wait)
+
+    async def session(self, now: float) -> Tuple[Optional[Tuple[int, int]], bool]:
+        """Today's NSE session in minutes (None: closed) and whether the exchange's calendar (Upstox) confirmed it. Read
+        once a day; a calendar that could not be read is read again every 5 minutes, and no entry is made until it is."""
+        d = ist(now).date()
+        cal = self.status.get("calendar") or {}
+        if cal.get("day") != d.isoformat() or (not cal.get("confirmed") and now - (cal.get("read_at") or 0) >= 300):
+            span, confirmed = await self.feed.timings(d)
+            if span:
+                a, b = (ist(x.timestamp()) for x in span)
+                cal = {"day": d.isoformat(), "open": True, "from": a.hour * 60 + a.minute, "to": b.hour * 60 + b.minute, "confirmed": confirmed}
+            else:
+                cal = {"day": d.isoformat(), "open": False, "confirmed": confirmed}
+            cal["read_at"] = now
+            cal["text"] = (f"NSE open {hhmm(cal['from'])}-{hhmm(cal['to'])} IST" if cal["open"] else "NSE closed") + (
+                " (Upstox's market calendar)" if confirmed else " (the calendar could not be read: regular hours assumed, no entries until it is)")
+            self.status["calendar"] = cal
+        return ((cal["from"], cal["to"]) if cal.get("open") else None), bool(cal.get("confirmed"))
+
+    async def lease(self, now: float) -> bool:
+        """This instance runs the books (True), or another one does (its lease is still running). The lease is taken in
+        one atomic step on MongoDB (store.Cache.take_lease), so two instances can never both hold it. A lease newly
+        taken reads the books again: the other instance may have traded since this one loaded them."""
+        if now < self._lease_until - LEASE_S / 2:
+            return True
+        until = now + LEASE_S
+        if hasattr(self.cache, "take_lease"):
+            prev = await self.cache.get(LEASE_KEY) or {}
+            if not await self.cache.take_lease(LEASE_KEY, self.me, now, until):
+                self.status["lease"] = "another server instance runs the books (a deploy in progress?)"
+                self._lease_until = 0.0
+                return False
+            fresh = prev.get("owner") != self.me  # another instance held it meanwhile (or none had it): its books are read again
+        else:  # a cache without atomic updates (not MongoDB): read, then write
+            l = await self.cache.get(LEASE_KEY) or {}
+            if l.get("owner") not in (None, self.me) and (l.get("until") or 0) > now:
+                self.status["lease"] = "another server instance runs the books (a deploy in progress?)"
+                return False
+            fresh = l.get("owner") != self.me
+            await self.cache.put(LEASE_KEY, {"owner": self.me, "until": until, "at": now})
+        if fresh:
+            self.loaded = False
+            await self.load()
+        self._lease_until = until
+        self.status["lease"] = "this instance"
+        return True
+
+    def inputs(self) -> dict:
+        """What a strategy's own data needs are checked against (Strategy.blocked)."""
+        return {"iv_days": len(self.iv_hist)}
+
+    async def daily_inputs(self, now: float) -> None:
+        """Once a day: the at-the-money IV history (the ORB's IV rank) and whether today is an event day (Budget, RBI)."""
+        d = day_of(now)
+        if self._inputs_day == d:
+            return
+        try:
+            iv = await self.cache.get(IV_KEY) or {}
+            self.iv_hist = [float(v) for k, v in sorted(iv.items()) if k < d and v]
+        except Exception as exc:  # noqa: BLE001
+            self.status["last_error"] = f"IV history: {exc}"[:300]
+        self.event_today = None
+        if self.events is not None:
+            try:
+                day = ist(now).date()
+                ev = await self.events.list(day, day, kinds=EVENT_KINDS)
+                self.event_today = ", ".join(e.get("title") or e.get("kind_label") or e.get("kind") for e in ev) or None
+            except Exception as exc:  # noqa: BLE001 - read again tomorrow; the ORB then trades as on a normal day
+                self.status["last_error"] = f"events calendar: {exc}"[:300]
+        self._inputs_day = d
+
+    async def tick(self, now: float) -> float:
+        """One look at the market (market hours only); returns how long to wait before the next."""
+        await self.load()
+        self.switch = await self.cache.get(SWITCH_KEY) or self.switch  # a switch made on another instance
+        live = [sid for sid in self.strats if self.is_on(sid) or (self.books.get(sid) or {}).get("position")]
+        if not live:
+            self.status["note"] = "no strategy of the options trial is switched on"
+            return 30.0
+        span, confirmed = await self.session(now)
+        m = minute_of(now)
+        if span is None:
+            self.status["note"] = f"NSE is closed on {day_of(now)} (the exchange's calendar)"
+            return 300.0
+        if not (span[0] <= m < span[1]):
+            self.status["note"] = f"outside market hours ({hhmm(span[0])}-{hhmm(span[1])} IST)"
+            return 30.0
+        if not await self.lease(now):
+            self.status["note"] = self.status["lease"]
+            return 10.0
+        for sid in live:
+            if sid not in self.books:  # switched on on another instance
+                b = await self.cache.get(BOOK_KEY + sid)
+                if b:
+                    self.books[sid] = b
+        await self.daily_inputs(now)
+        async with self._lock:
+            ctx = await self.look(now, live)
+            if ctx is None:
+                return POLL_S
+            ctx.calendar_ok = confirmed
+            for sid in live:
+                b = self.books.get(sid)
+                if b is None:
+                    continue
+                try:
+                    await self.step(sid, b, ctx)
+                except Exception as exc:  # noqa: BLE001 - one book's failure leaves the others
+                    event(b, now, "error", f"{type(exc).__name__}: {exc}"[:200])
+                    self._dirty.add(sid)
+                    logger.warning("options trial %s: %s", sid, exc)
+            await self.save()
+        self.status.update({"loops": self.status["loops"] + 1, "last_at": now, "note": None})
+        return POLL_S
+
+    async def look(self, now: float, live: List[str]) -> Optional[Ctx]:
+        if self._fut is None or self._fut.get("expires_ms", 0) <= now * 1000:
+            old = (self._fut or {}).get("key")
+            self._fut = await self.feed.future()
+            if not self._fut:
+                self.status["note"] = "NIFTY's futures contract could not be found"
+                return None
+            if self._fut.get("key") != old:  # a new front month: its own bars, never the expired contract's
+                self._rows, self._rows_at, self._daily = [], 0.0, []
+        fut = self._fut
+        legs = [l["key"] for sid in live for l in ((self.books.get(sid) or {}).get("position") or {}).get("legs", []) if l.get("exit") is None]
+        q = await self.feed.quotes([fut["key"], SPOT_KEY, VIX_KEY] + legs)
+        self.quotes = q
+        fq = q.get(fut["key"])
+        if fq is not None:
+            self._last_fq = fq
+        else:  # no entry (the futures are not fresh); open positions are still checked on their own quotes
+            fq = self._last_fq if self._last_fq is not None and self._last_fq.key == fut["key"] else None
+            if fq is None and not self._rows:
+                self.status["note"] = "no quote for NIFTY's futures"
+                return None
+            if fq is None:
+                fq = Quote(fut["key"], float(self._rows[-1][4]), 0.0, 0.0, 0.0, 0.0, 0.0, None, 0.0, 0.0, [], [], 0.0)
+        # 1-minute bars: read again at the first look of each new minute (a bar has just finished) and every 15 s
+        new_minute = int(now // 60) != int(self._rows_at // 60) and now % 60 >= 2
+        if not self._rows or new_minute or now - self._rows_at >= 15:
+            try:
+                self._rows = await self.feed.bars(fut["key"], fut.get("contract", ""))
+                self._rows_at = now
+            except Exception as exc:  # noqa: BLE001 - the tick rules can still run; bar rules wait (bars_fresh)
+                self.status["last_error"] = f"bars: {exc}"[:300]
+        try:
+            self._daily = await self.feed.daily(fut["key"], ist(now).date())
+        except Exception as exc:  # noqa: BLE001
+            self.status["last_error"] = f"daily bars: {exc}"[:300]
+        vix = q.get(VIX_KEY)
+        spot = q.get(SPOT_KEY)
+        ctx = Ctx(now, fut, fq.ltp, fq.time, self._rows, self._daily, spot=spot.ltp if spot else None, vix=vix.ltp if vix else None,
+                  vix_prev=vix.prev_close if vix else None, iv_hist=self.iv_hist, event_today=self.event_today,
+                  spot_prev=spot.prev_close if spot else None)
+        self.status.update({"future": fut.get("contract"), "fut_age_s": round(now - fq.time, 1) if fq.time else None,
+                            "bars_age_s": None if ctx.bars_age is None else round(ctx.bars_age, 1)})
+        return ctx
+
+    async def step(self, sid: str, b: dict, ctx: Ctx) -> None:
+        s = self.strats[sid]
+        st = b["state"].setdefault(ctx.day, {"trades": 0})
+        for d in sorted(k for k in b["state"] if k < ctx.day)[:-4]:
+            b["state"].pop(d, None)  # the last few days' state is kept
+        pos = b.get("position")
+        if pos is not None:
+            await self.manage(sid, b, s, pos, ctx)
+            return
+        if not self.is_on(sid) or self.stale(b, s):
+            return
+        blocked = s.blocked(self.inputs())
+        if blocked:  # the strategy's own rule needs data that is not there yet: it never trades without it
+            if st.get("blocked") != blocked:
+                st["blocked"] = blocked
+                event(b, ctx.now, "blocked", f"no entry: {blocked}")
+                self._dirty.add(sid)
+            return
+        if st["trades"] >= s.max_trades or ctx.minute >= min(s.exit_min, FLAT_MIN):
+            return
+        if not getattr(ctx, "calendar_ok", True):
+            return
+        if not ctx.fresh:
+            if not st.get("stale_said"):
+                event(b, ctx.now, "wait", f"no entry: NIFTY futures' last trade is {ctx.now - ctx.ltp_time:.0f}s old")
+                st["stale_said"] = True
+                self._dirty.add(sid)
+            return
+        st.pop("stale_said", None)
+        before = copy.deepcopy(st)
+        sig = s.decide(ctx, st)
+        if st.pop("_dirty", None):
+            self._dirty.add(sid)
+        if not sig:
+            return
+        pos = await self.enter(sid, b, s, sig, ctx, st)
+        if pos is None and st.pop("_retry", None):
+            # not made for a passing reason (a stale quote, a thin book, a read that failed): the strategy's state goes
+            # back to before this look, so the same signal is tried again on the next (its own rules bound how long)
+            before["last_skip"] = st.get("last_skip")
+            b["state"][ctx.day] = before
+
+    def _check_leg(self, l: dict, lq: Optional[Quote], qty: float, now: float, expiry: str) -> Tuple[Optional[float], str]:
+        """The price this leg would fill at now (its lot on the order book), or None and why not."""
+        sym = symbol_of(l, expiry)
+        if lq is None:
+            return None, f"no quote for {sym}"
+        if not lq.time or now - lq.time > STALE_S:
+            return None, f"{sym}: its last trade is {now - (lq.time or 0):.0f}s old (stale)"
+        px = walk(lq.asks if l["side"] == "buy" else lq.bids, qty)
+        if px is None:
+            return None, f"{sym}: the order book's 5 levels hold less than {qty:g} to {l['side']}"
+        return px, ""
+
+    async def enter(self, sid: str, b: dict, s, sig: dict, ctx: Ctx, st: dict) -> Optional[dict]:
+        now = ctx.now
+        self._dirty.add(sid)
+        rule = sig.get("expiry", "nearest")
+        try:
+            exps = await self.feed.expiries()
+            exp = pick_expiry(exps, ctx.date, rule)
+            if exp is None:
+                return self._skip(b, st, now, "today is not a NIFTY expiry day (the exchange's expiry list)" if rule == "today" else f"no expiry matches the rule ({rule})")
+            chain = await self.feed.chain(exp["date"])
+        except Exception as exc:  # noqa: BLE001
+            return self._skip(b, st, now, f"the option chain could not be read ({exc})", final=False)
+        if sig.get("pick") is not None:
+            specs, why = sig["pick"](chain, ctx)
+            if not specs:
+                return self._skip(b, st, now, why or "no contract met the rule")
+        else:
+            specs = sig["legs"]
+        legs, why = resolve_legs(specs, chain)
+        if not legs:
+            return self._skip(b, st, now, why)
+        lot = int(chain.get("lot_size") or exp.get("lot_size") or 0)
+        if lot <= 0:
+            return self._skip(b, st, now, "the lot size is unknown")
+        qty = lot * LOTS
+        # 1. every leg checked on one snapshot: no leg is sent unless all of them can fill now
+        try:
+            q = await self.feed.quotes([l["key"] for l in legs])
+        except Exception as exc:  # noqa: BLE001
+            return self._skip(b, st, now, f"the contracts' quotes could not be read ({exc})", final=False)
+        for l in legs:
+            px, why = self._check_leg(l, q.get(l["key"]), qty, now, exp["date"])
+            if px is None:
+                return self._skip(b, st, now, why, final=False)
+            l.update({"symbol": symbol_of(l, exp["date"]), "qty": qty, "entry": round(px, 2)})
+        margin, how = margin_for(legs, ctx.ltp)
+        entry_charges = sum(order_charges(l["side"], l["entry"] * qty)["total"] for l in legs)
+        free = CAPITAL + sum(t["net"] for t in b.get("trades") or [])
+        if margin + entry_charges > free:
+            return self._skip(b, st, now, f"insufficient capital: needs about Rs {margin + entry_charges:,.0f} ({how}), the book has Rs {free:,.0f}")
+        credit = -sum((1 if l["side"] == "buy" else -1) * l["entry"] * l["qty"] for l in legs)
+        tg, sp = sig.get("target"), sig.get("stop")
+        if ((tg and tg["of"] == "credit") or (sp and sp["of"] == "credit")) and credit <= 0:
+            return self._skip(b, st, now, f"the structure would not take in a credit (Rs {credit:,.0f} at these prices)")
+        # 2. sent one by one, hedges first, each filled on a fresh read of its own book
+        filled: List[dict] = []
+        failed = None
+        for l in sorted(legs, key=lambda x: 0 if x["side"] == "buy" else 1):
+            try:
+                lq = (await self.feed.quotes([l["key"]])).get(l["key"])
+            except Exception as exc:  # noqa: BLE001
+                lq, failed = None, f"{l['symbol']}: its quote could not be read ({exc})"
+            if failed is None:
+                px, why = self._check_leg(l, lq, qty, now, exp["date"])
+                if px is None:
+                    failed = why
+            if failed is not None:
+                break
+            ch = order_charges(l["side"], px * qty)
+            mid = (lq.bid + lq.ask) / 2 if lq.bid and lq.ask else lq.ltp
+            l.update({"entry": round(px, 2), "entry_mid": round(mid, 2), "ltp": lq.ltp, "charges": ch["total"], "brokerage": ch["brokerage"],
+                      "entry_bid": lq.bid, "entry_ask": lq.ask, "entry_at": now})
+            self.quotes[l["key"]] = lq
+            filled.append(l)
+        if failed is not None and not filled:
+            return self._skip(b, st, now, failed, final=False)
+        risk = risk_of(filled, ctx.ltp)
+        credit = -sum((1 if l["side"] == "buy" else -1) * l["entry"] * l["qty"] for l in filled)
+        target_rs = stop_rs = None
+        if failed is None:
+            margin, how = margin_for(filled, ctx.ltp)
+            if tg:
+                base = {"max_gain": risk["max_gain"], "credit": credit, "debit": -credit}.get(tg["of"])
+                target_rs = None if base is None else tg["pct"] * base
+            if sp:
+                base = {"max_loss": risk["max_loss"], "credit": credit, "debit": -credit}.get(sp["of"])
+                stop_rs = None if base is None else sp["pct"] * base
+        st["trades"] += 1
+        n = st["trades"]
+        pos = {"id": f"{sid}:{ctx.day}:{n}", "opened_at": now, "day": ctx.day, "why": sig.get("why", ""), "expiry": exp["date"], "lot_size": lot, "lots": LOTS,
+               "legs": filled, "under_entry": ctx.ltp, "under_stop": sig.get("under_stop"), "under_target": sig.get("under_target"), "dir": sig.get("dir", 1),
+               "leg_stop_pct": sig.get("leg_stop_pct"), "prem_stop_pct": sig.get("prem_stop_pct"), "trail_pct": sig.get("trail_pct"),
+               "target_rs": None if target_rs is None else round(target_rs, 2), "stop_rs": None if stop_rs is None else round(stop_rs, 2),
+               "max_hold_min": sig.get("max_hold_min"), "exit_min": min(s.exit_min, FLAT_MIN), "margin": round(margin, 2), "margin_how": how,
+               "margin_basis": "estimated", "plan": sig.get("plan", ""), "best": 0.0, "credit": round(credit, 2), "max_loss": risk["max_loss"],
+               "max_gain": risk["max_gain"], "meta": sig.get("meta") or {}, "seen_at": now, "planned_legs": len(legs)}
+        for l in filled:
+            if pos["leg_stop_pct"] and l["side"] == "sell":
+                l["stop"] = round(l["entry"] * (1 + pos["leg_stop_pct"]), 2)
+        b["position"] = pos
+        b["charges"] = round(b.get("charges", 0.0) + sum(l["charges"] for l in filled), 2)
+        b["slippage"] = round(b.get("slippage", 0.0) + sum(abs(l["entry"] - l["entry_mid"]) * l["qty"] for l in filled), 2)
+        st.pop("last_skip", None)
+        event(b, now, "entry", f"{pos['why']}: " + ", ".join(f"{l['side'].upper()} {l['symbol']} x{l['qty']} @ {l['entry']:.2f}" for l in filled))
+        if failed is not None:
+            # the structure could not be completed: the legs already filled are closed at once (never left unhedged)
+            pos["incomplete"] = f"entry not completed: {failed}"
+            self._reject(b, now, pos["incomplete"])
+            try:
+                self.quotes.update(await self.feed.quotes([l["key"] for l in filled]))
+            except Exception as exc:  # noqa: BLE001 - closed at the next look's quotes
+                event(b, now, "wait", f"the filled legs' quotes could not be read ({exc}): closed at the next look")
+            await self.close_legs(sid, b, pos, filled, f"{pos['incomplete']}; the filled legs closed at their next executable price", now)
+        return pos
+
+    def _reject(self, b: dict, now: float, why: str) -> None:
+        day = day_of(now)
+        rej = b.setdefault("rejected", {})
+        rows = rej.setdefault(day, [])
+        if len(rows) < KEEP_REJECTED:
+            rows.append({"at": now, "why": why})
+        for d in sorted(rej)[:-10]:
+            rej.pop(d, None)
+
+    def _skip(self, b: dict, st: dict, now: float, why: str, final: bool = True) -> None:
+        """An entry not made. final: the signal is spent (the strategy's state keeps it); otherwise the same signal is
+        tried again on the next look (step puts the state back)."""
+        if final:
+            st["skips"] = int(st.get("skips", 0)) + 1
+            st["skipped"] = why
+        else:
+            st["_retry"] = True
+        key = why[:60]
+        if st.get("last_skip") != key:
+            event(b, now, "skip", f"no entry: {why}" + ("" if final else " (tried again on the next look)"))
+            self._reject(b, now, why + ("" if final else " (tried again)"))
+            st["last_skip"] = key
+        return None
+
+    async def settle_expired(self, sid: str, b: dict, pos: dict, ctx: Ctx) -> bool:
+        """Legs still open after their expiry (no executable price was there before it): settled at their intrinsic
+        value on NIFTY's close of the expiry day (the exchange's final settlement price), read as the index's previous
+        close on the session after it. True when the position was handled here."""
+        exp = date.fromisoformat(pos["expiry"])
+        legs = [l for l in pos["legs"] if l.get("exit") is None]
+        if not legs or ctx.date <= exp:
+            return False
+        last = ist(float(ctx.d1.t[-1])).date() if ctx.d1.n else None
+        if ctx.spot_prev is None or last != exp:
+            if not pos.get("settle_said"):
+                event(b, ctx.now, "wait", f"expired on {exp.isoformat()}: its settlement price (NIFTY's close that day) is not read yet")
+                pos["settle_said"] = True
+                self._dirty.add(sid)
+            return True
+        s_px = float(ctx.spot_prev)
+        for l in legs:
+            intrinsic = max(0.0, s_px - l["strike"]) if l["type"] == "CE" else max(0.0, l["strike"] - s_px)
+            stt = 0.00125 * intrinsic * l["qty"] if l["side"] == "buy" and intrinsic > 0 else 0.0  # STT on an exercised option
+            l.update({"exit": round(intrinsic, 2), "exit_at": ctx.now, "exit_reason": f"expired: settled at its intrinsic value on NIFTY's close {s_px:.2f}",
+                      "exit_note": "settlement", "charges": round(l["charges"] + stt, 2)})
+            b["charges"] = round(b.get("charges", 0.0) + stt, 2)
+            event(b, ctx.now, "exit", f"{l['exit_reason']}: {l['symbol']} at {intrinsic:.2f}")
+        self._finish(sid, b, pos, legs[-1]["exit_reason"], ctx.now)
+        return True
+
+    async def missed_stops(self, pos: dict, ctx: Ctx, open_legs: List[dict], last_priced: Dict[str, float]) -> Tuple[Optional[str], Dict[str, str]]:
+        """A stop the looks did not see: the futures' finished 1-minute bars since the entry (a look's last trade can
+        miss a touch in between), and a sold leg's own 1-minute bars when it was not priced for over GAP_S (a failed
+        read, no quote, a restart), read at most once a minute. (a reason for the whole position or None, {leg: reason})."""
+        d = pos.get("dir", 1)
+        whole = None
+        f = ctx.f1
+        if f.n and (pos.get("under_stop") is not None or pos.get("under_target") is not None):
+            start = math.floor(float(pos["opened_at"]) / 60) * 60 + 60  # bars that began after the entry's minute
+            for j in np.where(f.t >= start)[0]:  # every finished bar since the entry: a hit is acted on once (the position closes)
+                lo, hi, t = float(f.low[j]), float(f.high[j]), int(f.t[j])
+                if pos.get("under_stop") is not None and ((lo - pos["under_stop"]) if d > 0 else (pos["under_stop"] - hi)) <= 0:
+                    whole = f"stop: NIFTY futures reached {pos['under_stop']:.2f} at {hhmm(minute_of(t))} (its 1-minute bar); closed at the next executable price"
+                    break
+                if pos.get("under_target") is not None and ((hi - pos["under_target"]) if d > 0 else (pos["under_target"] - lo)) >= 0:
+                    whole = f"target: NIFTY futures reached {pos['under_target']:.2f} at {hhmm(minute_of(t))} (its 1-minute bar); closed at the next executable price"
+                    break
+        legs: Dict[str, str] = {}
+        if pos.get("leg_stop_pct") and hasattr(self.feed, "today_bars"):
+            for l in open_legs:
+                if l["side"] != "sell" or not l.get("stop") or l.get("closing"):
+                    continue
+                seen = float(last_priced.get(l["key"]) or l.get("entry_at") or pos["opened_at"])
+                if ctx.now - seen <= GAP_S or ctx.now - float(l.get("bars_at") or 0) < 60:
+                    continue
+                l["bars_at"] = ctx.now
+                try:
+                    rows = await self.feed.today_bars(l["key"])
+                except Exception:  # noqa: BLE001 - its book's offer is still checked at every look; read again in a minute
+                    continue
+                for r in rows:
+                    if r[0] + 60 > seen and r[0] >= math.floor(float(l.get("entry_at") or pos["opened_at"]) / 60) * 60 + 60 and r[2] >= l["stop"]:
+                        legs[l["key"]] = f"leg stop: {l['symbol']} traded at {r[2]:.2f} at {hhmm(minute_of(r[0]))} (stop {l['stop']:.2f}) while prices were not read; closed at the next executable price"
+                        break
+        return whole, legs
+
+    async def manage(self, sid: str, b: dict, s, pos: dict, ctx: Ctx) -> None:
+        now, q = ctx.now, self.quotes
+        open_legs = [l for l in pos["legs"] if l.get("exit") is None]
+        last_priced = {l["key"]: l.get("mark_at") for l in open_legs}  # before this look's marks
+        priced: Dict[str, float] = {}
+        for l in open_legs:
+            lq = q.get(l["key"])
+            if lq is not None:
+                l["ltp"] = lq.ltp
+            px = leg_value(l, lq)
+            if px is not None:
+                l["mark"], l["mark_at"] = round(px, 2), now
+                priced[l["key"]] = px
+        pnl, _, live = open_pnl(pos, q)
+        if pnl is not None:
+            pos["last_pnl"] = round(pnl, 2)
+            pos["best"] = max(pos.get("best", 0.0), pnl)
+        if await self.settle_expired(sid, b, pos, ctx):
+            return
+        pending = [l for l in open_legs if l.get("closing")]
+        if pending:  # exits already decided: closed as soon as their book can take them
+            for l in pending:
+                await self.close_legs(sid, b, pos, [l], l["closing"], now)
+            if pos.get("closed"):
+                return
+            open_legs = [l for l in pos["legs"] if l.get("exit") is None]
+            if all(l.get("closing") for l in open_legs):
+                return
+        reason = None
+        if ctx.minute >= pos["exit_min"]:
+            reason = f"time {hhmm(pos['exit_min'])}"
+        else:
+            whole, leg_hits = await self.missed_stops(pos, ctx, open_legs, last_priced)
+            # each sold leg's own stop: its book's offer now, or its own bars after a gap
+            if pos.get("leg_stop_pct"):
+                for l in open_legs:
+                    if l["side"] != "sell" or not l.get("stop") or l.get("closing"):
+                        continue
+                    lq = q.get(l["key"])
+                    offer = lq.ask if lq is not None and lq.ask else None
+                    hit = None
+                    if offer is not None and offer >= l["stop"]:
+                        hit = f"leg stop: {l['symbol']} offered at {offer:.2f} (stop {l['stop']:.2f})"
+                    elif l["key"] in leg_hits:
+                        hit = leg_hits[l["key"]]
+                    if hit:
+                        await self.close_legs(sid, b, pos, [l], hit, now)
+                if pos.get("closed"):
+                    return
+                open_legs = [l for l in pos["legs"] if l.get("exit") is None]
+                pnl, _, live = open_pnl(pos, q)
+            d = pos.get("dir", 1)
+            if whole:
+                reason = whole
+            elif ctx.fresh and pos.get("under_stop") is not None and (ctx.ltp - pos["under_stop"]) * d <= 0:
+                reason = f"stop: NIFTY futures at {ctx.ltp:.2f} (stop {pos['under_stop']:.2f})"
+            elif ctx.fresh and pos.get("under_target") is not None and (ctx.ltp - pos["under_target"]) * d >= 0:
+                reason = f"target: NIFTY futures at {ctx.ltp:.2f} (target {pos['under_target']:.2f})"
+            gross_now = None if pnl is None or not live else pnl + sum(l["charges"] for l in pos["legs"])
+            if reason is None and gross_now is not None:  # the P&L rules: only on prices every open leg can close at now
+                paid = sum(l["entry"] * l["qty"] for l in pos["legs"] if l["side"] == "buy")
+                if pos.get("prem_stop_pct") is not None and paid and gross_now <= -pos["prem_stop_pct"] * paid:
+                    reason = f"premium stop: down {pos['prem_stop_pct']:.0%} of the premium"
+                if reason is None and pos.get("trail_pct") is not None:
+                    r = pos["trail_pct"] * paid
+                    best_gross = max(pos.get("best_gross", 0.0), gross_now)
+                    pos["best_gross"] = best_gross
+                    if r > 0 and best_gross >= r and gross_now <= max(0.0, best_gross - r):
+                        reason = f"trailing stop: {gross_now:,.0f} after a best of {best_gross:,.0f} (1R = Rs {r:,.0f})"
+                if reason is None and pos.get("target_rs") is not None and gross_now >= pos["target_rs"]:
+                    reason = f"target: Rs {pos['target_rs']:,.0f} reached"
+                if reason is None and pos.get("stop_rs") is not None and gross_now <= -pos["stop_rs"]:
+                    reason = f"stop: Rs {pos['stop_rs']:,.0f} lost"
+            if reason is None and pos.get("max_hold_min") and now - pos["opened_at"] >= pos["max_hold_min"] * 60:
+                reason = f"time limit: {pos['max_hold_min']} minutes"
+            if reason is None and ctx.bars_fresh:
+                reason = s.manage(ctx, pos)
+            full = ctx.fresh and ctx.bars_fresh and all(l["key"] in priced for l in open_legs if not l.get("closing"))
+            if full:
+                pos["seen_at"] = now
+                pos.pop("wait_said", None)
+            elif reason is None and not pos.get("wait_said"):
+                missing = [l["symbol"] for l in open_legs if l["key"] not in priced]
+                event(b, now, "wait", "checks on what is there; " + (f"no executable price for {', '.join(missing)}" if missing else "NIFTY futures' data is stale")
+                      + ": a stop crossed meanwhile is caught on the bars when prices return")
+                pos["wait_said"] = True
+                self._dirty.add(sid)
+        if reason:
+            await self.close_legs(sid, b, pos, [l for l in pos["legs"] if l.get("exit") is None and not l.get("closing")], reason, now)
+        elif now - (pos.get("marked_at") or 0) > 60:
+            pos["marked_at"] = now
+
+    async def close_legs(self, sid: str, b: dict, pos: dict, legs: List[dict], reason: str, now: float) -> None:
+        """Closes these legs at their order book's executable price now. A leg its book cannot take (no quote, no bid /
+        offer) keeps `closing` and is tried again at every look: no exit price is ever made up."""
+        q = self.quotes
+        for l in legs:
+            px, why = exit_price(q.get(l["key"]), l["side"], l["qty"])
+            side = "sell" if l["side"] == "buy" else "buy"
+            if px is None:
+                if l.get("closing") != reason:
+                    event(b, now, "wait", f"{reason}: {side.upper()} {l['symbol']} waits ({why}); tried again at every look, no price is made up")
+                l["closing"] = reason
+                continue
+            ch = order_charges(side, px * l["qty"])
+            l.update({"exit": round(px, 2), "exit_at": now, "exit_reason": reason, "exit_note": "", "charges": round(l["charges"] + ch["total"], 2),
+                      "brokerage": round(l.get("brokerage", 0.0) + ch["brokerage"], 2)})
+            l.pop("closing", None)
+            b["charges"] = round(b.get("charges", 0.0) + ch["total"], 2)
+            event(b, now, "exit", f"{reason}: {side.upper()} {l['symbol']} x{l['qty']} @ {px:.2f}")
+        self._dirty.add(sid)
+        if all(l.get("exit") is not None for l in pos["legs"]):
+            self._finish(sid, b, pos, reason, now)
+
+    def _finish(self, sid: str, b: dict, pos: dict, reason: str, now: float) -> None:
+        gross = sum((1 if l["side"] == "buy" else -1) * (l["exit"] - l["entry"]) * l["qty"] for l in pos["legs"])
+        ch = sum(l["charges"] for l in pos["legs"])
+        trade = {"id": pos["id"], "day": pos["day"], "opened_at": pos["opened_at"], "closed_at": now, "held_min": round((now - pos["opened_at"]) / 60, 1),
+                 "why": pos["why"], "expiry": pos["expiry"], "legs": pos["legs"], "under_entry": pos["under_entry"], "under_stop": pos.get("under_stop"),
+                 "under_target": pos.get("under_target"), "target_rs": pos.get("target_rs"), "stop_rs": pos.get("stop_rs"), "plan": pos.get("plan"),
+                 "gross": round(gross, 2), "charges": round(ch, 2), "brokerage": round(sum(l.get("brokerage", 0.0) for l in pos["legs"]), 2),
+                 "net": round(gross - ch, 2), "exit_reason": reason, "margin": pos["margin"], "margin_basis": pos.get("margin_basis", "estimated"),
+                 "lot_size": pos["lot_size"], "lots": pos.get("lots", LOTS), "incomplete": pos.get("incomplete"),
+                 **{k: pos.get(k) for k in ("leg_stop_pct", "prem_stop_pct", "trail_pct", "max_hold_min", "exit_min", "credit", "max_loss", "max_gain")}}
+        b["trades"] = (b.get("trades") or []) + [trade]
+        b["realized"] = round(sum(t["net"] for t in b["trades"]), 2)
+        b["position"] = None
+        pos["closed"] = True
+        self._dirty.add(sid)
+
+
+def status_of(trial: "OptionsTrial", sid: str, now: Optional[float] = None, inputs: Optional[dict] = None) -> dict:
+    """What a book is doing, in a word and a line: Off, On, In a trade, Exit pending, Blocked, Done / Skipped today."""
+    now = now or time.time()
+    b = trial.books.get(sid)
+    on = trial.is_on(sid)
+    s = trial.strats[sid]
+    pos = (b or {}).get("position")
+    if pos is not None:
+        closing = [l for l in pos["legs"] if l.get("exit") is None and l.get("closing")]
+        if closing:
+            return {"state": "exiting", "label": "Exit pending", "text": f"{closing[0]['closing']}: waits for an executable price"}
+        return {"state": "in_trade", "label": "In a trade", "text": pos.get("why") or ""}
+    if not on:
+        return {"state": "off", "label": "Off", "text": "switched off: no new entries"}
+    blocked = s.blocked(inputs if inputs is not None else trial.inputs())
+    if blocked:
+        return {"state": "blocked", "label": s.blocked_label, "text": blocked}
+    if b is None:
+        return {"state": "waiting", "label": "On", "text": "its book starts at the next look"}
+    why = trial.stale(b, s)
+    if why:
+        return {"state": "waiting", "label": "On", "text": f"its book is archived and a new one started at the next switch ({why})"}
+    st = (b.get("state") or {}).get(day_of(now)) or {}
+    if st.get("trades", 0) >= s.max_trades:
+        return {"state": "done", "label": "Done for today", "text": f"{st['trades']} of {s.max_trades} trades taken today"}
+    if st.get("skipped"):
+        return {"state": "skipped", "label": "Skipped today" if s.max_trades == 1 or st.get("done") else "On", "text": st["skipped"]}
+    return {"state": "waiting", "label": "On", "text": "waiting for its signal"}
+
+
+def _stop_text(t: dict) -> Optional[str]:
+    out = []
+    if t.get("under_stop") is not None:
+        out.append(f"NIFTY futures {t['under_stop']:.2f}")
+    stops = [f"{l['symbol']} {l['stop']:.2f}" for l in t.get("legs") or [] if l.get("stop")]
+    if stops:
+        out.append("leg stops " + ", ".join(stops))
+    if t.get("prem_stop_pct"):
+        out.append(f"premium -{t['prem_stop_pct']:.0%}")
+    if t.get("trail_pct"):
+        out.append(f"trailing 1R ({t['trail_pct']:.0%} of the premium)")
+    if t.get("stop_rs") is not None:
+        out.append(f"Rs {t['stop_rs']:,.0f} lost")
+    return "; ".join(out) or None
+
+
+def _target_text(t: dict) -> Optional[str]:
+    out = []
+    if t.get("under_target") is not None:
+        out.append(f"NIFTY futures {t['under_target']:.2f}")
+    if t.get("target_rs") is not None:
+        out.append(f"Rs {t['target_rs']:,.0f} gained")
+    return "; ".join(out) or None
+
+
+def trade_row(t: dict, open_pnl_now: Optional[float] = None) -> dict:
+    """One trade (or the open position) for the daily summary: entry, exit, stop, target, P&L, charges, holding time."""
+    legs = [{k: l.get(k) for k in ("symbol", "side", "qty", "entry", "entry_at", "exit", "exit_at", "exit_reason", "stop", "charges", "closing")}
+            for l in t.get("legs") or []]
+    closed = t.get("closed_at") is not None
+    return {"id": t["id"], "open": not closed, "entry_at": t["opened_at"], "entry_time": hhmm(minute_of(t["opened_at"])),
+            "exit_at": t.get("closed_at"), "exit_time": hhmm(minute_of(t["closed_at"])) if closed else None,
+            "held_min": t.get("held_min"), "why": t.get("why"), "plan": t.get("plan"), "expiry": t.get("expiry"), "legs": legs,
+            "under_entry": t.get("under_entry"), "stop_loss": _stop_text(t), "target": _target_text(t),
+            "gross": t.get("gross"), "charges": t.get("charges"), "brokerage": t.get("brokerage"),
+            "net": t.get("net") if closed else open_pnl_now, "exit_reason": t.get("exit_reason"), "incomplete": t.get("incomplete"),
+            "margin": t.get("margin"), "margin_basis": t.get("margin_basis", "estimated")}
+
+
+def day_report(book: Optional[dict], s, day: str, quotes: Optional[Dict[str, Quote]] = None) -> dict:
+    """A book's day: every trade with its entry, exit, stop, target, gross P&L, charges, net P&L and holding time; the
+    day's win rate and drawdown; the book's drawdown to that day; and why entries were refused or the day skipped."""
+    base = {"id": s.sid, "name": s.name, "short": s.short, "verified": s.verified, "source_status": s.source_status(), "day": day}
+    if book is None:
+        return {**base, "started": False, "trades": [], "count": 0, "wins": 0, "losses": 0, "win_rate": None, "gross": 0.0, "charges": 0.0,
+                "net": 0.0, "day_drawdown": 0.0, "book_drawdown": 0.0, "avg_hold_min": None, "rejected": [], "skipped": None, "blocked": None}
+    tr = [t for t in book.get("trades") or [] if t["day"] == day]
+    rows = [trade_row(t) for t in tr]
+    pos = book.get("position")
+    if pos is not None and pos.get("day") == day:
+        rows.append(trade_row(pos, open_pnl(pos, quotes or {})[0] if quotes else pos.get("last_pnl")))
+    nets = [t["net"] for t in tr]
+    eq = peak = dd = 0.0
+    for x in nets:
+        eq += x
+        peak = max(peak, eq)
+        dd = min(dd, eq - peak)
+    beq, bpeak, bdd = CAPITAL, CAPITAL, 0.0
+    for t in book.get("trades") or []:
+        if t["day"] > day:
+            break
+        beq += t["net"]
+        bpeak = max(bpeak, beq)
+        bdd = min(bdd, beq - bpeak)
+    st = (book.get("state") or {}).get(day) or {}
+    holds = [t["held_min"] for t in tr if t.get("held_min") is not None]
+    wins = sum(1 for x in nets if x > 0)
+    return {**base, "started": True, "trades": rows, "count": len(tr), "wins": wins, "losses": len(tr) - wins,
+            "win_rate": round(100 * wins / len(tr), 1) if tr else None, "gross": round(sum(t["gross"] for t in tr), 2),
+            "charges": round(sum(t["charges"] for t in tr), 2), "net": round(sum(nets), 2), "day_drawdown": round(dd, 2),
+            "book_drawdown": round(bdd, 2), "avg_hold_min": round(sum(holds) / len(holds), 1) if holds else None,
+            "incomplete_entries": sum(1 for t in tr if t.get("incomplete")),
+            "rejected": list((book.get("rejected") or {}).get(day) or []), "skipped": st.get("skipped"), "blocked": st.get("blocked")}

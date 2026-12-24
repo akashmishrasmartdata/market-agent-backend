@@ -1,0 +1,748 @@
+{
+ "atps-index": {
+  "avoid_tags": [
+   "event",
+   "anomaly",
+   "turbulent"
+  ],
+  "description": "The single strategy, on NIFTY and BANKNIFTY (on their futures: volume and VWAP): the 15m chart's trend (21 EMA over the 50, price beyond the 200 EMA), the 5m chart's EMA 9 > 21 > 50 with ADX over 25 and higher highs and lows, the price beyond VWAP; a pullback to the 21 EMA on falling volume, then a completed 1m confirmation candle on 1.5 times the usual volume with RSI 50\u201370 (30\u201350 for a sale); entered when the price crosses that candle's high (breaks its low). Stop beyond the pullback's swing, target 2R, trailing after 1.5R. The AI validates and a quality score of 80/100 is needed.",
+  "direction": "both",
+  "entry": {
+   "expire_bars": 3,
+   "offset_atr": 0.0,
+   "type": "stop"
+  },
+  "instruments": "index",
+  "long_entry": {
+   "all": [
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "15m"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "price",
+      "out": "close",
+      "params": {},
+      "tf": "15m"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 200
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 9
+      },
+      "tf": "5m"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "5m"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "5m"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "5m"
+     }
+    },
+    {
+     "left": {
+      "ind": "adx",
+      "out": "adx",
+      "params": {},
+      "tf": "5m"
+     },
+     "op": "gt",
+     "right": 25
+    },
+    {
+     "left": {
+      "ind": "structure",
+      "out": "trend",
+      "params": {},
+      "tf": "5m"
+     },
+     "op": "is"
+    },
+    {
+     "left": "close",
+     "op": "gt",
+     "right": {
+      "ind": "vwap",
+      "out": "vwap",
+      "params": {}
+     }
+    },
+    {
+     "left": {
+      "formula": "(lowest(low, 6) - ema(21)) / atr(14)"
+     },
+     "op": "lte",
+     "right": 0.25
+    },
+    {
+     "left": {
+      "formula": "lowest(close, 6) - ema(50)"
+     },
+     "op": "gt",
+     "right": 0
+    },
+    {
+     "left": {
+      "formula": "avg(prev(volume, 1), 5) / avg(prev(volume, 6), 20)"
+     },
+     "op": "lt",
+     "right": 1
+    },
+    {
+     "left": "close",
+     "op": "gt",
+     "right": "open"
+    },
+    {
+     "left": {
+      "formula": "(close - low) / (high - low)"
+     },
+     "op": "gte",
+     "right": 0.5
+    },
+    {
+     "left": {
+      "ind": "rvol",
+      "params": {
+       "period": 20
+      }
+     },
+     "op": "gte",
+     "right": 1.5
+    },
+    {
+     "high": 70,
+     "left": {
+      "ind": "rsi",
+      "params": {
+       "period": 14
+      }
+     },
+     "low": 50,
+     "op": "between"
+    },
+    {
+     "left": {
+      "formula": "(close - ema(21)) / atr(14)"
+     },
+     "op": "lte",
+     "right": 1.5
+    }
+   ]
+  },
+  "max_hold_minutes": 30,
+  "min_rr": 2,
+  "models": "confirm",
+  "name": "AI Adaptive Trend Pullback Strategy (NIFTY / BANKNIFTY)",
+  "quality": {
+   "confirm_tf": "5m",
+   "min_score": 80,
+   "trend_tf": "15m",
+   "watch_score": 70
+  },
+  "regimes": [
+   "bullish",
+   "bearish",
+   "volatile",
+   "uncertain"
+  ],
+  "session_end": "15:00",
+  "session_start": "09:30",
+  "short_entry": {
+   "all": [
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "15m"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "price",
+      "out": "close",
+      "params": {},
+      "tf": "15m"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 200
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 9
+      },
+      "tf": "5m"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "5m"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "5m"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "5m"
+     }
+    },
+    {
+     "left": {
+      "ind": "adx",
+      "out": "adx",
+      "params": {},
+      "tf": "5m"
+     },
+     "op": "gt",
+     "right": 25
+    },
+    {
+     "left": {
+      "ind": "structure",
+      "out": "trend",
+      "params": {},
+      "tf": "5m"
+     },
+     "op": "lt",
+     "right": 0
+    },
+    {
+     "left": "close",
+     "op": "lt",
+     "right": {
+      "ind": "vwap",
+      "out": "vwap",
+      "params": {}
+     }
+    },
+    {
+     "left": {
+      "formula": "(ema(21) - highest(high, 6)) / atr(14)"
+     },
+     "op": "lte",
+     "right": 0.25
+    },
+    {
+     "left": {
+      "formula": "ema(50) - highest(close, 6)"
+     },
+     "op": "gt",
+     "right": 0
+    },
+    {
+     "left": {
+      "formula": "avg(prev(volume, 1), 5) / avg(prev(volume, 6), 20)"
+     },
+     "op": "lt",
+     "right": 1
+    },
+    {
+     "left": "close",
+     "op": "lt",
+     "right": "open"
+    },
+    {
+     "left": {
+      "formula": "(high - close) / (high - low)"
+     },
+     "op": "gte",
+     "right": 0.5
+    },
+    {
+     "left": {
+      "ind": "rvol",
+      "params": {
+       "period": 20
+      }
+     },
+     "op": "gte",
+     "right": 1.5
+    },
+    {
+     "high": 50,
+     "left": {
+      "ind": "rsi",
+      "params": {
+       "period": 14
+      }
+     },
+     "low": 30,
+     "op": "between"
+    },
+    {
+     "left": {
+      "formula": "(ema(21) - close) / atr(14)"
+     },
+     "op": "lte",
+     "right": 1.5
+    }
+   ]
+  },
+  "stop": {
+   "operand": {
+    "formula": "lowest(low, 6) - 0.15 * atr(14)"
+   },
+   "short_operand": {
+    "formula": "highest(high, 6) + 0.15 * atr(14)"
+   },
+   "type": "indicator"
+  },
+  "target": {
+   "type": "rr",
+   "value": 2
+  },
+  "timeframe": "1m",
+  "trailing": {
+   "after_r": 1.5,
+   "type": "atr",
+   "value": 1.0
+  }
+ },
+ "atps-stocks": {
+  "avoid_tags": [
+   "event",
+   "anomaly",
+   "turbulent"
+  ],
+  "description": "The single strategy, on stocks of the Nifty 500: the 1h chart's trend (21 EMA over the 50, price beyond the 200 EMA), the 15m chart's EMA 9 > 21 > 50 with ADX over 25 and higher highs and lows, the price beyond VWAP; a pullback to the 21 EMA on falling volume, then a completed 5m confirmation candle on 1.5 times the usual volume with RSI 50\u201370 (30\u201350 for a sale); entered when the price crosses that candle's high (breaks its low). Stop beyond the pullback's swing, target 2R, trailing after 1.5R. The AI validates and a quality score of 80/100 is needed.",
+  "direction": "both",
+  "entry": {
+   "expire_bars": 2,
+   "offset_atr": 0.0,
+   "type": "stop"
+  },
+  "instruments": "stocks",
+  "long_entry": {
+   "all": [
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "1h"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "1h"
+     }
+    },
+    {
+     "left": {
+      "ind": "price",
+      "out": "close",
+      "params": {},
+      "tf": "1h"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 200
+      },
+      "tf": "1h"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 9
+      },
+      "tf": "15m"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "15m"
+     },
+     "op": "gt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "adx",
+      "out": "adx",
+      "params": {},
+      "tf": "15m"
+     },
+     "op": "gt",
+     "right": 25
+    },
+    {
+     "left": {
+      "ind": "structure",
+      "out": "trend",
+      "params": {},
+      "tf": "15m"
+     },
+     "op": "is"
+    },
+    {
+     "left": "close",
+     "op": "gt",
+     "right": {
+      "ind": "vwap",
+      "out": "vwap",
+      "params": {}
+     }
+    },
+    {
+     "left": {
+      "formula": "(lowest(low, 6) - ema(21)) / atr(14)"
+     },
+     "op": "lte",
+     "right": 0.25
+    },
+    {
+     "left": {
+      "formula": "lowest(close, 6) - ema(50)"
+     },
+     "op": "gt",
+     "right": 0
+    },
+    {
+     "left": {
+      "formula": "avg(prev(volume, 1), 5) / avg(prev(volume, 6), 20)"
+     },
+     "op": "lt",
+     "right": 1
+    },
+    {
+     "left": "close",
+     "op": "gt",
+     "right": "open"
+    },
+    {
+     "left": {
+      "formula": "(close - low) / (high - low)"
+     },
+     "op": "gte",
+     "right": 0.5
+    },
+    {
+     "left": {
+      "ind": "rvol",
+      "params": {
+       "period": 20
+      }
+     },
+     "op": "gte",
+     "right": 1.5
+    },
+    {
+     "high": 70,
+     "left": {
+      "ind": "rsi",
+      "params": {
+       "period": 14
+      }
+     },
+     "low": 50,
+     "op": "between"
+    },
+    {
+     "left": {
+      "formula": "(close - ema(21)) / atr(14)"
+     },
+     "op": "lte",
+     "right": 1.5
+    }
+   ]
+  },
+  "max_hold_minutes": 375,
+  "min_rr": 2,
+  "models": "confirm",
+  "name": "AI Adaptive Trend Pullback Strategy (stocks)",
+  "quality": {
+   "confirm_tf": "15m",
+   "min_score": 80,
+   "trend_tf": "1h",
+   "watch_score": 70
+  },
+  "regimes": [
+   "bullish",
+   "bearish",
+   "volatile",
+   "uncertain"
+  ],
+  "session_end": "14:45",
+  "session_start": "09:30",
+  "short_entry": {
+   "all": [
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "1h"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "1h"
+     }
+    },
+    {
+     "left": {
+      "ind": "price",
+      "out": "close",
+      "params": {},
+      "tf": "1h"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 200
+      },
+      "tf": "1h"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 9
+      },
+      "tf": "15m"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "ema",
+      "params": {
+       "period": 21
+      },
+      "tf": "15m"
+     },
+     "op": "lt",
+     "right": {
+      "ind": "ema",
+      "params": {
+       "period": 50
+      },
+      "tf": "15m"
+     }
+    },
+    {
+     "left": {
+      "ind": "adx",
+      "out": "adx",
+      "params": {},
+      "tf": "15m"
+     },
+     "op": "gt",
+     "right": 25
+    },
+    {
+     "left": {
+      "ind": "structure",
+      "out": "trend",
+      "params": {},
+      "tf": "15m"
+     },
+     "op": "lt",
+     "right": 0
+    },
+    {
+     "left": "close",
+     "op": "lt",
+     "right": {
+      "ind": "vwap",
+      "out": "vwap",
+      "params": {}
+     }
+    },
+    {
+     "left": {
+      "formula": "(ema(21) - highest(high, 6)) / atr(14)"
+     },
+     "op": "lte",
+     "right": 0.25
+    },
+    {
+     "left": {
+      "formula": "ema(50) - highest(close, 6)"
+     },
+     "op": "gt",
+     "right": 0
+    },
+    {
+     "left": {
+      "formula": "avg(prev(volume, 1), 5) / avg(prev(volume, 6), 20)"
+     },
+     "op": "lt",
+     "right": 1
+    },
+    {
+     "left": "close",
+     "op": "lt",
+     "right": "open"
+    },
+    {
+     "left": {
+      "formula": "(high - close) / (high - low)"
+     },
+     "op": "gte",
+     "right": 0.5
+    },
+    {
+     "left": {
+      "ind": "rvol",
+      "params": {
+       "period": 20
+      }
+     },
+     "op": "gte",
+     "right": 1.5
+    },
+    {
+     "high": 50,
+     "left": {
+      "ind": "rsi",
+      "params": {
+       "period": 14
+      }
+     },
+     "low": 30,
+     "op": "between"
+    },
+    {
+     "left": {
+      "formula": "(ema(21) - close) / atr(14)"
+     },
+     "op": "lte",
+     "right": 1.5
+    }
+   ]
+  },
+  "stop": {
+   "operand": {
+    "formula": "lowest(low, 6) - 0.15 * atr(14)"
+   },
+   "short_operand": {
+    "formula": "highest(high, 6) + 0.15 * atr(14)"
+   },
+   "type": "indicator"
+  },
+  "target": {
+   "type": "rr",
+   "value": 2
+  },
+  "timeframe": "5m",
+  "trailing": {
+   "after_r": 1.5,
+   "type": "atr",
+   "value": 1.0
+  }
+ }
+}

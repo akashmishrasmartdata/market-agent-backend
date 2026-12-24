@@ -42,6 +42,9 @@ async def trial_book(sid: str) -> dict:
     books = await cache.get(T.BOOKS_KEY) or {}
     b = books.get(sid)
     old = await T.archived(cache, sid)
+    why = T.stale(b, (await store.load_strategies([sid])).get(sid)) if b is not None else None
+    if why:  # another engine's or other rules' book: the next run archives it; until then it is listed with the archived
+        old, b = [T.waiting(b, why)] + old, None
     if b is None:
         return {"id": sid, "book": None, "closed": [], "equity": [], "reference": T.reference().get(sid), "archived": old}
     return {"id": sid, "book": T.summary(b, T._last_closes(b)), "closed": b["closed"][::-1], "equity": b["equity"], "reference": T.reference().get(sid),

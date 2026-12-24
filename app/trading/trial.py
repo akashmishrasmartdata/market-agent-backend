@@ -1802,8 +1802,9 @@ async def overview(cache, trial: Optional[Trial] = None) -> dict:
     for sid in IDS:
         r = rows.get(sid)
         b = books.get(sid)
-        if b is not None and stale(b, r):
-            b = None  # archived at the next run
+        archiving = stale(b, r) if b is not None else None
+        if archiving:
+            b = None  # archived at the next run (listed with the archived books until then)
         nifty = (b["nifty_last"] / b["nifty_start"] - 1) * 100 if b and b.get("nifty_start") else None
         sd = None
         try:
@@ -1815,7 +1816,7 @@ async def overview(cache, trial: Optional[Trial] = None) -> dict:
                       "kind": spec["kind"], "category": spec["category"], "category_label": strategies.TRIAL_CATEGORIES.get(spec["category"], spec["category"]),
                       "verified": spec.get("verified"), "pending": spec.get("pending") or [], "source": spec.get("source"),
                       "description": (r.definition if r else DEFINITIONS[sid]).get("description", ""), "rules": sd.rules_text() if sd else None,
-                      "book": summary(b, _last_closes(b), nifty) if b else None, "reference": ref.get(sid)})
+                      "book": summary(b, _last_closes(b), nifty) if b else None, "archiving": archiving, "reference": ref.get(sid)})
     started = [b["started_day"] for k, b in books.items() if b.get("started_day") and not stale(b, rows.get(k))]
     since = min(started) if started else None
     compare = []
@@ -1865,13 +1866,21 @@ async def archive(cache, book: dict, why: str) -> str:
 async def archived(cache, sid: str) -> List[dict]:
     """A strategy's archived books, newest first: each one's record (summary) and why it was archived."""
     rows = await cache.prefix(f"{ARCHIVE_KEY}{sid}:")
-    out = []
-    for key, b in sorted(rows.items(), key=lambda kv: -(kv[1].get("archived_at") or 0)):
-        sm = summary(b, _last_closes(b))
-        sm.pop("recent", None)
-        out.append({"key": key, "archived_at": b.get("archived_at"), "archived_day": b.get("archived_day"), "why": b.get("archived_why"),
-                    "engine": b.get("version"), "rules_version": b.get("rules_version"), "fill": b.get("fill", "close"), **sm})
-    return out
+    return [_archived_out(b, key, b.get("archived_why"), b.get("archived_at"), b.get("archived_day"))
+            for key, b in sorted(rows.items(), key=lambda kv: -(kv[1].get("archived_at") or 0))]
+
+
+def waiting(book: dict, why: str) -> dict:
+    """A book of another engine or other rules that the next run archives: shown with the archived ones from now on, so
+    a change of rules never looks like a reset."""
+    return _archived_out(book, None, why, None, None, waiting=True)
+
+
+def _archived_out(b: dict, key: Optional[str], why: Optional[str], at: Optional[float], day: Optional[str], waiting: bool = False) -> dict:
+    sm = summary(b, _last_closes(b))
+    sm.pop("recent", None)
+    return {"key": key, "archived_at": at, "archived_day": day, "why": why, "waiting": waiting,
+            "engine": b.get("version"), "rules_version": b.get("rules_version"), "fill": b.get("fill", "close"), **sm}
 
 
 async def reset(cache, sid: str) -> Optional[str]:

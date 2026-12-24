@@ -971,6 +971,25 @@ def test_a_book_of_other_rules_is_archived_never_dropped():
     assert len(arch_w) == 1 and "rules changed" in arch_w[0]["why"] and books["web-williams-r2"]["rules_version"] == rows["web-williams-r2"].version
 
 
+def test_a_book_waiting_for_its_archive_is_listed_with_the_archived_ones():
+    from app.routes import trial as R
+
+    async def go():
+        cache = store.Cache()
+        await _switch("web-ema-20-50")
+        old = {**T.new_book("web-ema-20-50", "old", "2026-12-01"), "version": "before"}
+        await cache.put(T.BOOKS_KEY, {"web-ema-20-50": old})
+        return await R.trial_book("web-ema-20-50"), await T.overview(cache), await cache.get(T.BOOKS_KEY)
+
+    detail, ov, books = run(go())
+    assert detail["book"] is None and len(detail["archived"]) == 1  # not shown as the current book, never as gone
+    a = detail["archived"][0]
+    assert a["waiting"] is True and a["key"] is None and "engine changed" in a["why"] and a["engine"] == "before"
+    item = next(s for s in ov["strategies"] if s["id"] == "web-ema-20-50")
+    assert item["book"] is None and "engine changed" in item["archiving"]
+    assert "web-ema-20-50" in books and books["web-ema-20-50"]["version"] == "before"  # reading archives nothing
+
+
 # --- the routes -----------------------------------------------------------------------------------------------------------------
 
 

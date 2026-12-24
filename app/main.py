@@ -57,6 +57,7 @@ from .routes import intelligence as intelligence_routes
 from .routes import trading as trading_routes
 from .routes import nifty_options as nifty_options_routes
 from .routes import trial as trial_routes
+from .routes import opt_trial as opt_trial_routes
 from .routes import validation as validation_routes
 from .routes.agents import new_schedule
 from .scheduler import Scheduler
@@ -126,6 +127,13 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             trial = Trial(services.market, trading_store.Cache())
             trial.start()  # the strategy trial's books, after each close (app/trading/trial.py)
         app.state.trial = trial
+        opt_trial = None
+        if run_scheduler and config.OPTIONS_TRIAL and getattr(services, "options", None) is not None and hasattr(services.market, "index_future"):
+            from .trading.opt_trial import OptionsTrial, UpstoxFeed
+
+            opt_trial = OptionsTrial(UpstoxFeed(services.market, services.options), trading_store.Cache(), events=services.events)
+            opt_trial.start()  # the NIFTY options trial's paper books, in market hours (app/trading/opt_trial.py)
+        app.state.opt_trial = opt_trial
         await services.events.seed_official()  # the verified RBI / CPI / GDP dates
         if run_scheduler:
             services.events.start()  # Yahoo, Upstox expiries and holidays: now and every morning
@@ -146,6 +154,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
                 await recorder.stop()
             if trial:
                 await trial.stop()
+            if opt_trial:
+                await opt_trial.stop()
             await trading.shutdown()
             await services.events.stop()
             for w in (engine, worker):
@@ -165,7 +175,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.state.background = set()  # validation runs
     notifier = services.notifier or Notifier()
     app.state.notifier = notifier
-    app.state.alerts = app.state.paper = app.state.keep_awake = app.state.trial = None
+    app.state.alerts = app.state.paper = app.state.keep_awake = app.state.trial = app.state.opt_trial = None
     trading = TradingManager(services)
     app.state.trading = trading
     if config.CORS_ORIGINS:
@@ -226,6 +236,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     app.include_router(intelligence_routes.router)
     app.include_router(nifty_options_routes.router)  # before /v1/trading's own routes (its paths are longer)
     app.include_router(trial_routes.router)
+    app.include_router(opt_trial_routes.router)
     app.include_router(trading_routes.router)
     app.include_router(events_routes.router)
     app.include_router(insights_routes.router)

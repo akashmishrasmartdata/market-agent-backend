@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -61,6 +62,26 @@ class Cache:
             res = await s.execute(delete(db.TradingCache).where(db.TradingCache.key.like(prefix + "%"), db.TradingCache.key.not_in(list(keep) or [""])))
             await s.commit()
             return res.rowcount or 0
+
+    async def take_lease(self, key: str, owner: str, now: float, until: float) -> bool:
+        """Takes (or renews) the lease `key` for `owner` when it is free, expired or already its own, in one atomic
+        step (two server instances can never both hold it); False while another owner's lease runs."""
+        from pymongo.errors import DuplicateKeyError
+
+        coll = db.mongo().coll(db.TradingCache.__tablename__)
+        try:
+            await coll.find_one_and_update(
+                {"_id": key, "$or": [{"value.owner": owner}, {"value.owner": None}, {"value.until": {"$lte": now}}]},
+                {"$set": {"value": {"owner": owner, "until": until, "at": now}, "updated_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+        except DuplicateKeyError:  # the lease is there and is another owner's, still running
+            return False
+        return True
+
+    async def release_lease(self, key: str, owner: str) -> None:
+        coll = db.mongo().coll(db.TradingCache.__tablename__)
+        await coll.update_one({"_id": key, "value.owner": owner}, {"$set": {"value": {"owner": None, "until": 0, "at": time.time()}}})
 
 
 # Live entries, exits and risk stops also go to the server log, so the host's log keeps a copy if the database is lost.

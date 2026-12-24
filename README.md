@@ -799,6 +799,18 @@ were, so they can be set back.
   - **Stock strategies** use the Nifty 50's members of each day since Dec 2016, built from Wikipedia's list of changes
     plus three from news reports. 98.5% of member-days are priced; HDFC and Tata Motors DVR are missing. A stock whose
     prices end is sold at its last close.
+  - **Data gaps and assumptions** (each affected backtest is labelled, never shown as validated):
+    - *Members with no prices* (HDFC Ltd until its merger into HDFC Bank on 13 Jul 2023, Tata Motors DVR in 2016–17,
+      Cairn India until 2017) cannot be bought on their member days: the books choose among the other members. The
+      effect on the results is unknown, in either direction.
+    - *Prices that end* (delisted, merged or renamed): a held stock is sold at its last close with the usual charges. In a
+      real merger the holder gets the acquirer's shares, so the exit can differ from what a holder would have received.
+    - *Renames* are mapped to the symbols the prices are kept under (Bharti Infratel → Indus Towers, Indiabulls Housing
+      → Sammaan Capital, LTIMindtree → LTM, Tata Motors → TMPV).
+    - *Corporate actions:* splits, bonuses and dividends are in Yahoo's adjusted prices. Of the demergers, only Tata
+      Motors' is adjusted here; the others are as Yahoo adjusts them, not checked one by one.
+    - *A missing bar:* a stock without a bar on a session is not traded that session (the run lists it as a problem).
+    - *Nifty 100 / 200:* no past member lists, so the two NSE index strategies are survivorship-biased (below).
   - **Benchmarks** are total-return indices from NSE Indices: Nifty 50 TRI; Nifty 100 TRI and the Low Volatility 30
     TRI; Nifty 200 TRI and the Momentum 30 TRI. GEM is compared with MSCI ACWI (ACWI, total return) in rupees.
   - **Periods:** 10 years, 2017–20, 2021–25, before the selection year (Dec 2016 – Dec 2025) and the last year. Ichimoku
@@ -813,6 +825,71 @@ were, so they can be set back.
   - **No independent validation yet:** every period has been examined before, so none is an independent final
     validation. The trial's paper books from now on are the out-of-sample test. The figures say what the rules did,
     not what they will do.
+
+### The NIFTY options trial (24 Dec 2026)
+
+Fifteen NIFTY options strategies in sixteen configurations (the 9:20 straddle twice, with a 25% and a 40% stop), each
+in its own paper book (₹5 lakh), traded live in market hours (`app/trading/opt_trial.py`, rules in `opt_strats.py`).
+None of them is validated.
+
+- **Classification** (`verified`; each strategy's `pending` lists what is not confirmed):
+  - **Partially verified**, from published sources. Quantsapp's pages, read: PDH/PDL breakout, swing structure
+    breakout, 30-minute ORB, the VWAP + EMA 9/21 crossover scalp, the expiry-day morning-range iron condor and the
+    straddle-width iron fly. Candleback (the 9:20 and 12 PM straddles) refuses connections from here, so those rules
+    are the owner's summary of its page. Each strategy has a rule its source does not show, marked SOURCE
+    VERIFICATION PENDING. None is fully verified.
+  - **Experimental**, with no published rules found: Supertrend + EMA, liquidity sweep + CHoCH, SMC + FVG, volume
+    profile breakout, VWAP rejection, bull call spread and bear put spread. These are the trial's own rules, version 1.
+  - No AI filter is added to any strategy.
+  - **The 30-minute ORB is blocked** (`WAITING_FOR_IV_HISTORY`). Its IV-rank filter needs 252 days of at-the-money IV,
+    and the server has recorded it only since 22 Dec 2026, so it makes no trades until about a year of samples exists.
+    Its rules are unchanged, and its picker refuses an entry it cannot rank.
+- **Signals and contracts.** Signals come from NIFTY's front-month futures: finished 1-minute bars grouped into 5 and
+  15 minutes from 09:15, daily bars and the last trade. The contract comes from the live chain: strike by the rule
+  (ATM, delta, distance or put-call parity), expiry by the rule, and the lot size from the contract list.
+- **Simulation.**
+  - **Fills:** one lot a leg (NSE F&O quantities are lot multiples, so an order fills whole or not at all). A buy
+    walks the 5-level offers and a sell walks the bids. An entry the book cannot fill is not made.
+  - **Multi-leg entries:** every leg is first checked on one snapshot, then sent one by one, hedges first, each on a
+    fresh read of its own book. If a later leg cannot fill, the filled legs are closed at once at their next
+    executable price. That round trip is booked as a trade marked `incomplete`, with its charges and the refusal.
+  - **Exits:** always at the order book's next executable price, never at the stop's own price. A leg with no bid or
+    offer keeps `closing` and is tried again at every look. No price is ever made up, at 15:15 or otherwise.
+  - **Missed stops:** a futures stop or target touched between looks is caught on the finished 1-minute bars since
+    the entry. A sold leg not priced for over 20 s (a failed read, no quote, a restart) has its own 1-minute bars
+    read, at most once a minute. On a hit, it is closed at the next executable price.
+  - **Expired legs:** a leg still open after its expiry settles at intrinsic value on NIFTY's close of the expiry
+    day (STT on an exercised bought leg).
+  - **Charges:** brokerage and every statutory charge (`costs.py`).
+  - **Margin: ESTIMATED**, not the broker's figure (Upstox's margin documentation could not be read from here): the
+    premium for a bought option, the largest loss for defined risk, or about NSE's margin for a naked sale (9% of the
+    lot's futures value). An entry the book's capital cannot carry is refused.
+- **Guards.**
+  - **Stale data:** no entry on a contract whose last trade is over 30 s old, or while the futures' quote or bars are
+    stale. A refused entry is tried again within its own rule's window. Open positions are still checked on their
+    own quotes when the futures' quote is missing.
+  - **No duplicates:** one position a book, and at most the rule's number of trades a day, which survives a restart.
+  - **One instance:** only one server instance runs the books. The lease `optrial:lease` is taken atomically on
+    MongoDB (`store.Cache.take_lease`), so a deploy overlap cannot trade twice. A stopping instance saves its books
+    and lets the lease go.
+  - **Exchange calendar:** the session comes from Upstox's market calendar, read each day. No entry is made until the
+    calendar is confirmed.
+- **Switches.** Every configuration starts off; the owner switches each one on (`optrial:switch`). Books are under
+  `optrial:book:<id>`. A reset, or a change of engine or rules, archives the book under `optrial:archive:<id>:<ms>`.
+- **Separation.** Paper only: nothing imports the broker. The auto trader, ATPS, the 5-Layer trader, the stock trial
+  and the validated-strategy gate never read these books.
+- **Routes** (all need X-API-Key):
+  - `GET /v1/trading/options-trial`: every configuration, its status, open position, book and the comparison table.
+  - `GET /v1/trading/options-trial/daily?day=YYYY-MM-DD`: the day's summary of every book. It gives each trade's
+    entry, exit, stop loss, target, gross P&L, charges, net P&L and holding time. It also gives the day's win rate
+    and drawdown, the book's drawdown, and why entries were refused, skipped or blocked.
+  - `GET /v1/trading/options-trial/{id}`: trades, days, events and archived books.
+  - `POST /v1/trading/options-trial/{id}/switch`.
+  - `POST /v1/trading/options-trial/switch-all` (confirm).
+  - `POST /v1/trading/options-trial/{id}/reset` (confirm).
+- **Settings.** `OPTIONS_TRIAL` (on by default) runs it with the scheduler and Upstox.
+- **Rollback.** The trial writes only its own `optrial:*` keys in `trading_cache`, with no migration. Deploying the
+  previous commit stops it, and nothing else reads those keys.
 
 ## The 17 engines
 
