@@ -8,6 +8,7 @@ waiting for the owner's approval unless MODEL_AUTO_PROMOTE is on (a failing cham
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 from datetime import datetime, timezone
 
@@ -367,6 +368,312 @@ def test_a_position_marked_closing_is_booked_once_after_a_restart(monkeypatch):
     assert row.status == "closed" and row.exit_reason == "target" and row.exit_price == pytest.approx(round(decided["price"], 4))  # the first decision's price
     assert nxt.positions == {} and nxt.realized == pytest.approx(row.net, abs=0.01) and nxt.counts["closed"] == 1
     assert trail["orders"] == 1 and trail["samples"] == 1 and trail["exits"] == 1 and "closing" not in (row.track or {})
+
+
+# --- 3c. Phase 3.2: a stale write never rewrites a closed record; a restart rebuilds the day's risk state from the records ----
+
+
+_FINAL = ("status", "exit_price", "exit_time", "exit_reason", "gross", "charges", "net", "r", "qty", "margin", "cur_stop", "target", "track", "review")
+
+
+async def _final(tid: str = "t-1") -> dict:
+    """The fields of a trade record a close decides, and those an open position's save writes."""
+    async with db.sessions()() as s:
+        row = await s.get(db.TradingTrade, tid)
+    return {k: getattr(row, k) for k in _FINAL}
+
+
+def _hook_trade_writes(monkeypatch, box: dict, wanted) -> None:
+    """Runs box['between']() once, right before the first write of a trade record that wanted(stmt or None) picks: as a
+    session commit holding a trade record (read, changed, committed) or as one UPDATE statement, whichever the code uses."""
+
+    real_commit, real_execute = mongo_mod.MongoSession.commit, mongo_mod.MongoSession.execute
+
+    async def between():
+        box["armed"] = False
+        await box["between"]()
+
+    async def commit(self):
+        if box.get("armed") and wanted(None) and any(isinstance(o, db.TradingTrade) and o.id == box["id"] for o in self._identity.values()):
+            await between()
+        await real_commit(self)
+
+    async def execute(self, stmt, params=None):
+        if box.get("armed") and isinstance(stmt, Update) and stmt.table.name == "trading_trades" and wanted(stmt):
+            await between()
+        return await real_execute(self, stmt, params)
+
+    monkeypatch.setattr(mongo_mod.MongoSession, "commit", commit)
+    monkeypatch.setattr(mongo_mod.MongoSession, "execute", execute)
+
+
+@pytest.mark.parametrize("save", ["track", "part"], ids=["periodic-track-save", "part-sold-save"])
+def test_a_stale_save_never_rewrites_a_trade_another_process_closed_in_between(monkeypatch, save):
+    box = {"armed": False, "id": "t-1"}
+    _hook_trade_writes(monkeypatch, box, lambda stmt: True)
+
+    async def go():
+        sid = await _strategy()
+        now = _open(DAY) + 3600 + 60
+        probe = _trader(sid=sid)
+        px = await _price_at(probe, now)
+        await _long_at_target(probe, sid, "t-1", px, now - 60)
+        one, two = await _two_processes(sid, now)
+        p1, p2 = one.positions["t-1"], two.positions["t-1"]
+        q = await one.view.quotes([STOCK.key])
+        won: dict = {}
+
+        async def close_it():  # process one closes the trade after process two's save began and before that save writes
+            won["booked"] = await one.close(p1, "target", now, q, level=p1.target)
+            won["record"] = await _final()
+
+        box["between"] = close_it
+        # process two's copy of the position moved on in memory meanwhile: a new best price, or a part sold
+        p2.track["best"], p2.track["seen"] = px + 50, now + 30
+        box["armed"] = True
+        if save == "track":
+            saved = await two._persist(p2)  # the periodic save of the track (monitor)
+        else:
+            p2.track.setdefault("partials", []).append({"qty": 4, "price": px, "why": "scale-out", "at": now + 30})
+            p2.qty, p2.margin, p2.cur_stop = p2.qty - 4, p2.margin * 0.6, p2.watch_entry
+            saved = await two._persist(p2, qty=p2.qty, margin=p2.margin, cur_stop=p2.cur_stop)  # as _book_part saves it
+        after = await _final()
+        _, close_ts = await two.session(DAY)
+        two.view.advance(now + 60)
+        await two.reconcile()  # monitoring goes on: the stale book lets the position go, uncounted
+        await two.monitor(now + 60, close_ts)
+        return won, saved, after, two, await _close_trail(), px
+
+    won, saved, after, two, trail, px = run(go())
+    assert won["booked"] is True and won["record"]["status"] == "closed" and won["record"]["track"].get("close_id")
+    assert after == won["record"]  # every field the winner wrote stands: close id, exit, figures, quantity, margin, stop, track
+    assert after["track"].get("best") != px + 50 and "scale-out" not in str(after["track"].get("partials"))  # nothing of the stale save
+    assert saved is False and two.counts["save skipped (record not open)"] == 1  # said so; never raised
+    assert two.positions == {} and two.counts["closed"] == 0 and two.realized == 0.0
+    assert trail["orders"] == 1 and trail["samples"] == 1 and trail["exits"] == 1
+
+
+async def _losing_long(sid: str, tid: str, underlying: str, px: float, entry_ts: float) -> None:
+    """An open long on `underlying` whose stop (10 below its entry) is where it is closed: a loss."""
+    async with db.sessions()() as s:
+        s.add(_row(id=tid, idem_key=f"i-{tid}", strategy_id=sid, symbol=underlying, underlying=underlying, entry_price=px + 10, watch_entry=px + 10,
+                   stop=px, cur_stop=px, target=px + 40, qty=10, risk_rupees=100.0, entry_time=datetime.fromtimestamp(entry_ts, timezone.utc)))
+        await s.commit()
+
+
+def _named(res: dict, name: str) -> dict:
+    return next(x for x in res["checks"] if x["check"] == name)
+
+
+def test_a_restart_after_a_close_written_but_never_booked_restores_the_days_risk_state():
+    async def go():
+        sid = await _strategy()
+        tr = _trader(sid=sid)
+        t0 = _open(DAY) + 3600
+        px = await _price_at(tr, t0)
+        for i, u in enumerate(("AAA", "BBB", "CCC"), 1):
+            await _losing_long(sid, f"t-{i}", u, px, t0 - 600 + 60 * i)
+        await tr.load()
+        await tr._roll_day(DAY)  # the day's risk state, as a live trader keeps it (saved with the agent)
+        tr.state["trades_today"] = 3  # the three entries, counted when they filled
+        for i in (1, 2):  # two losses in a row, booked
+            tr.view.advance(t0 + 60 * i)
+            p = tr.positions[f"t-{i}"]
+            assert await tr.close(p, "stop", t0 + 60 * i, {}, level=p.cur_stop)
+        real_write = tr._write_closed
+
+        async def write_then_die(*a, **k):
+            await real_write(*a, **k)
+            raise _ProcessDied()  # the 3rd loss is written closed; the process dies before it is counted anywhere
+
+        tr._write_closed = write_then_die
+        tr.view.advance(t0 + 180)
+        p = tr.positions["t-3"]
+        with pytest.raises(_ProcessDied):
+            await tr.close(p, "stop", t0 + 180, {}, level=p.cur_stop)
+        saved = copy.deepcopy(tr.state)  # the most the agent's saved state can hold: the 3rd loss is not in it
+        nxt = _trader(sid=sid)  # the next process, started from the saved state
+        nxt.state = copy.deepcopy(saved)
+        nxt.view.advance(t0 + 240)
+        await nxt.load()
+        async with db.sessions()() as s:
+            rows = {t.id: t for t in (await s.execute(select(db.TradingTrade))).scalars().all()}
+        book = nxt.book()
+        stopped = await nxt._check_suspension(t0 + 240)
+        check = risk.check(nxt.cfg.risk, nxt.book(), _candidate(symbol="CCC", underlying="CCC"), engine_mod.ist_minute(t0 + 240), t0 + 240)
+        return saved, nxt, rows, book, stopped, check
+
+    saved, nxt, rows, book, stopped, check = run(go())
+    assert saved["consecutive_losses"] == 2 and set(saved["last_loss_at"]) == {"AAA", "BBB"}  # what the crash left in the saved state
+    assert all(t.status == "closed" and t.net < 0 for t in rows.values())
+    assert nxt.realized == pytest.approx(sum(t.net for t in rows.values()), abs=1e-6)  # realized P&L rebuilt exactly from the closed records
+    lost_at = db.aware(rows["t-3"].exit_time).timestamp()
+    assert book.consecutive_losses == 3  # the 3rd loss in a row counted again from its record
+    assert book.last_loss_at["CCC"] == pytest.approx(lost_at, abs=0.001) and book.last_loss_at["AAA"] == saved["last_loss_at"]["AAA"]
+    assert stopped and stopped.startswith("3 losses in a row")  # new trades stop, as they would have before the crash
+    assert not _named(check, "Losses in a row")["ok"] and not _named(check, "No revenge trade")["ok"]
+    # never looser than the saved state: every limit's count is at least what was saved
+    assert book.consecutive_losses >= saved["consecutive_losses"] and book.trades_today >= saved["trades_today"]
+    assert all(book.last_loss_at[k] >= v for k, v in saved["last_loss_at"].items())
+
+
+def test_a_restart_counts_an_entry_written_before_the_process_died_in_the_days_trades():
+    async def go():
+        sid = await _strategy()
+        tr = _trader(sid=sid, risk={"max_trades_per_day": 2})
+        t0 = _open(DAY) + 3600
+        px = await _price_at(tr, t0)
+        await tr.load()
+        await tr._roll_day(DAY)
+        for i, u in enumerate(("AAA", "BBB"), 1):  # two entries written today ...
+            await _losing_long(sid, f"t-{i}", u, px, t0 + 60 * i)
+        saved = dict(copy.deepcopy(tr.state), trades_today=1)  # ... the second's count never saved (the process died first)
+        nxt = _trader(sid=sid, risk={"max_trades_per_day": 2})
+        nxt.state = copy.deepcopy(saved)
+        nxt.view.advance(t0 + 180)
+        await nxt.load()
+        check = risk.check(nxt.cfg.risk, nxt.book(), _candidate(symbol="ZZZ", underlying="ZZZ"), engine_mod.ist_minute(t0 + 180), t0 + 180)
+        return saved, nxt, check
+
+    saved, nxt, check = run(go())
+    assert saved["trades_today"] == 1 and nxt.book().trades_today == 2  # both of today's entries counted
+    assert not _named(check, "Trades today")["ok"]  # the day's limit (2) holds after the restart
+
+
+def test_a_restart_keeps_the_owners_resume_after_losses_in_a_row():
+    """Coverage (passes before and after): the rebuild from the records never undoes the owner's resume, which counts
+    losses in a row again from then."""
+
+    async def go():
+        sid = await _strategy()
+        tr = _trader(sid=sid)
+        t0 = _open(DAY) + 3600
+        px = await _price_at(tr, t0)
+        for i, u in enumerate(("AAA", "BBB", "CCC", "DDD"), 1):
+            await _losing_long(sid, f"t-{i}", u, px, t0 - 600 + 60 * i)
+        await tr.load()
+        await tr._roll_day(DAY)
+        for i in (1, 2, 3):
+            tr.view.advance(t0 + 60 * i)
+            p = tr.positions[f"t-{i}"]
+            assert await tr.close(p, "stop", t0 + 60 * i, {}, level=p.cur_stop)
+        stopped = (tr.state.get("suspended") or {}).get("reason")
+        tr.view.advance(t0 + 200)
+        tr.resume()  # the owner resumes: losses in a row count again from now
+        tr.view.advance(t0 + 240)
+        p = tr.positions["t-4"]
+        assert await tr.close(p, "stop", t0 + 240, {}, level=p.cur_stop)  # one more loss after the resume
+        saved = copy.deepcopy(tr.state)
+        nxt = _trader(sid=sid)
+        nxt.state = copy.deepcopy(saved)
+        nxt.view.advance(t0 + 300)
+        await nxt.load()
+        return stopped, saved, nxt.book(), risk.suspension(nxt.cfg.risk, nxt.book())
+
+    stopped, saved, book, why = run(go())
+    assert stopped and stopped.startswith("3 losses in a row")
+    assert saved["consecutive_losses"] == 1 and book.consecutive_losses == 1 and why is None  # not stopped again by the restart
+    assert set(book.last_loss_at) == {"AAA", "BBB", "CCC", "DDD"}  # the cool-downs are kept
+
+
+def test_two_processes_pricing_the_same_pending_exit_apply_it_once(monkeypatch):
+    """A trade closed with no price (price pending) priced again from the 1-minute bars by two processes of the trader
+    at once (an overlapping restart): one applies it; the other finds the record changed and writes nothing, so the
+    day's report, the learning and the record are put right once."""
+
+    box = {"n": 0, "both": None}
+
+    async def go():
+        sid = await _strategy()
+        t0 = _open(DAY) + 3600
+        probe = _trader(sid=sid)
+        px = await _price_at(probe, t0)
+        exit_at = datetime.fromtimestamp(t0 + 120, timezone.utc)
+        sample = {"trade_id": "t-1", "strategy": sid, "side": "long", "r": -1.0, "net": -105.0, "exit_reason": "stop", "timeframe": "1m"}
+        async with db.sessions()() as s:
+            s.add(_row(id="t-1", idem_key="i-t-1", strategy_id=sid, status="closed", entry_price=px + 10, watch_entry=px + 10, stop=px, cur_stop=px,
+                       target=px + 40, qty=10, risk_rupees=100.0, entry_time=datetime.fromtimestamp(t0, timezone.utc), exit_price=px, exit_time=exit_at,
+                       exit_reason="stop", gross=-100.0, charges=5.0, net=-105.0, r=-1.05, updated_at=exit_at,
+                       track={"close_id": "c-1", "sample": sample,
+                              "price_pending": {"since": t0 + 60, "until": t0 + 120, "reason": "stop", "provisional": px}}))
+            s.add(db.TradingDay(agent_id="agent-1", mode="replay:t1", day=DAY, start_equity=1e6, end_equity=1e6 - 105.0,
+                                report={"equity": {"start": 1e6, "end": 1e6 - 105.0}}))
+            await s.commit()
+        one, two = await _two_processes(sid, t0 + 600)
+
+        async def blind_exit(p, since, until, due=None):  # both read the record before either writes it
+            box["both"] = box["both"] or asyncio.Event()
+            box["n"] += 1
+            if box["n"] >= 2:
+                box["both"].set()
+            try:
+                await asyncio.wait_for(box["both"].wait(), 3.0)
+            except asyncio.TimeoutError:
+                pass
+            return {"reason": "stop (gap)", "price": px - 5.0, "at": t0 + 90, "note": "found in the 1-minute bars"}
+
+        for tr in (one, two):
+            tr.replay = False  # the live path (reprice), on the test's replay data
+            tr._unpriced = {"t-1"}
+            tr._blind_exit = blind_exit
+        done = await asyncio.gather(one.reprice(), two.reprice())
+        again = [await one.reprice(), await two.reprice()]  # the next passes find it priced
+        async with db.sessions()() as s:
+            row = await s.get(db.TradingTrade, "t-1")
+            day = (await s.execute(select(db.TradingDay).where(db.TradingDay.agent_id == "agent-1"))).scalar_one()
+            samples = (await s.execute(select(db.TradingSample).where(db.TradingSample.trade_id == "t-1"))).scalars().all()
+        return one, two, list(done), again, row, day, samples
+
+    one, two, done, again, row, day, samples = run(go())
+    assert sorted(done) == [0, 1] and again == [0, 0]  # priced once
+    assert row.exit_reason == "stop (gap)" and "price_pending" not in row.track and row.track["close_id"] == "c-1"
+    delta = row.net - (-105.0)
+    assert day.end_equity == pytest.approx(1e6 - 105.0 + delta, abs=0.01)  # the day's report put right once, not twice
+    assert len(samples) == 1  # learnt from once
+    assert sorted([one.realized, two.realized]) == pytest.approx(sorted([-105.0, -105.0 + delta]), abs=0.01)  # each from the record at load; the change once
+    assert not one._unpriced and not two._unpriced
+
+
+def test_the_after_exit_measure_never_writes_over_a_newer_write_of_the_closed_trade(monkeypatch):
+    """The end of day's after-exit measure (a read, then a write of the review and track) of a trade closed at its
+    target, while another write of the same record lands in between (a note, a price put right): both stand."""
+
+    box = {"armed": False, "id": "t-1"}
+    _hook_trade_writes(monkeypatch, box, lambda stmt: stmt is None or any(getattr(k, "key", k) == "review" for k in stmt._values))
+    monkeypatch.setattr(engine_mod, "after_exit_r", lambda t, bars: 1.7)
+
+    async def go():
+        sid = await _strategy()
+        t0 = _open(DAY) + 3600
+        tr = _trader(sid=sid)
+        px = await _price_at(tr, t0)
+        exit_at = datetime.fromtimestamp(t0 + 120, timezone.utc)
+        async with db.sessions()() as s:
+            s.add(_row(id="t-1", idem_key="i-t-1", strategy_id=sid, status="closed", entry_price=px - 10, watch_entry=px - 10, stop=px - 30,
+                       cur_stop=px - 30, target=px + 10, qty=10, risk_rupees=200.0, entry_time=datetime.fromtimestamp(t0, timezone.utc),
+                       exit_price=px + 10, exit_time=exit_at, exit_reason="target", gross=200.0, charges=5.0, net=195.0, r=0.975,
+                       updated_at=exit_at, track={"close_id": "c-1"}, review={"notes": ["closed at its target"]}))
+            await s.commit()
+        await tr.load()
+
+        async def other_write():  # another writer of the closed record, between the measure's read and its write
+            async with db.sessions()() as s:
+                t = await s.get(db.TradingTrade, "t-1")
+                t.review = {**(t.review or {}), "llm_note": "a note written meanwhile"}
+                t.track = {**(t.track or {}), "repriced": {"price": px + 10}}
+                await s.commit()
+
+        box["between"] = other_write
+        box["armed"] = True
+        n = await tr.after_exits(DAY)
+        async with db.sessions()() as s:
+            row = await s.get(db.TradingTrade, "t-1")
+        return n, row
+
+    n, row = run(go())
+    assert n == 1 and row.status == "closed" and row.exit_price is not None and row.net == 195.0
+    assert row.review["after_exit_r"] == 1.7 and row.review["llm_note"] == "a note written meanwhile"  # both writes stand
+    assert row.track["after_exit_r"] == 1.7 and row.track["repriced"] and row.track["close_id"] == "c-1"
 
 
 # --- 4. the portfolio limits fail closed for new entries only --------------------------------------------------------------------

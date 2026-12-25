@@ -752,31 +752,32 @@ async def research_report(request: Request, period: str = "day", frm: Optional[s
     traded = {(r["day"], r.get("sid")) for r in rows if r.get("day")}
     down_days = {g["day"] for g in gaps if g.get("kind") in RECORDER_DOWN_KINDS}
     missing_days = {g["day"] for g in gaps if g.get("kind") in MISSING_DATA_KINDS}
+    have = {r["period"] for r in rep}
+    for d in sorted({x["day"] for x in on if x.get("on")}):  # sessions on with no trade at all still show (and are classified below: Phase 3.2)
+        if pk(d) not in have:
+            have.add(pk(d))
+            rep.append({"period": pk(d), "strategies": {}, "total": {"trades": 0, "status": "NO TRADES"}})
     for item in rep:
         no_trade: Dict[str, int] = {}
         downtime: Dict[str, int] = {}
         missing: Dict[str, int] = {}
+        unknown: Dict[str, int] = {}
         for x in on:  # a session the strategy was switched on and did not trade: a no-trade session only when it was watched with its data
             if not (x.get("on") and pk(x["day"]) == item["period"] and (x["day"], x["sid"]) not in traded):
                 continue
             how = session_class(x, x["day"] in down_days, x["day"] in missing_days)
-            box = {"no_trade": no_trade, "downtime": downtime, "missing_data": missing}[how]
+            box = {"no_trade": no_trade, "downtime": downtime, "missing_data": missing, "unknown": unknown}[how]
             box[x["sid"]] = box.get(x["sid"], 0) + 1
         item["no_trade_sessions"] = no_trade
         item["downtime_sessions"] = downtime
         item["missing_data_sessions"] = missing
+        item["unknown_sessions"] = unknown
         item["data_gaps"] = {k: sum(1 for g in gaps if g.get("kind") == k and pk(g["day"]) == item["period"]) for k in sorted({g.get("kind") for g in gaps})}
-    have = {r["period"] for r in rep}
-    for d in sorted({x["day"] for x in on if x.get("on")}):  # sessions on with no trade at all still show
-        if pk(d) not in have:
-            have.add(pk(d))
-            rep.append({"period": pk(d), "strategies": {}, "total": {"trades": 0, "status": "NO TRADES"},
-                        "no_trade_sessions": {}, "downtime_sessions": {}, "missing_data_sessions": {}, "data_gaps": {}})
     rep.sort(key=lambda r: r["period"], reverse=True)
     return {"from": f.isoformat(), "to": t.isoformat(), "period": period, "by": by, "source": source, "periods": rep, "validation": "NOT VALIDATED",
             "hypothetical": source == "shadow", "session_rule": SESSION_RULE,
             "note": "net after charges; a session a strategy was switched on without a trade is a no-trade session only when the recorder watched "
-                    "it with its data; otherwise it is downtime or missing data (never counted as a day the strategy chose not to trade)"}
+                    "it with its data; otherwise it is downtime, missing data or unknown (never counted as a day the strategy chose not to trade)"}
 
 
 RECORDER_DOWN_KINDS = ("gap", "db_outage", "wal_unavailable", "records_lost", "write_failed", "close_day_failed")
@@ -785,17 +786,21 @@ DOWNTIME_KINDS = RECORDER_DOWN_KINDS + MISSING_DATA_KINDS + ("unresolved_exit",)
 UNOBSERVED_MAX = 15  # minutes of a session the recorder may miss before the session is downtime
 MISSING_LOOKS_MAX = 0.10  # share of a session's looks with MISSING_DATA or STALE_DATA before it is missing data
 SESSION_RULE = (f"downtime: a recorder gap, database outage or lost records that day, or more than {UNOBSERVED_MAX} unobserved minutes; "
+                "unknown: otherwise, no availability recorded for it or not one look of the strategy recorded; "
                 f"missing data: otherwise, a 'missing' data-quality row that day or at least {int(MISSING_LOOKS_MAX * 100)}% of its looks with "
                 "MISSING_DATA or STALE_DATA; no-trade: watched with its data and no trade")
 
 
 def session_class(day_doc: dict, recorder_down: bool, missing_row: bool) -> str:
-    """A switched-on session without a trade (Phase 3.1): "downtime", "missing_data" or "no_trade" (SESSION_RULE)."""
+    """A switched-on session without a trade (Phase 3.1): "downtime", "unknown" (Phase 3.2: nothing shows it was
+    watched: no availability recorded, or zero looks), "missing_data" or "no_trade" (SESSION_RULE)."""
     av = day_doc.get("availability") or {}
     if recorder_down or (av.get("minutes_unobserved") or 0) > UNOBSERVED_MAX:
         return "downtime"
     ev = day_doc.get("evaluations") or {}
     looks = int(ev.get("looks") or 0)
+    if not av or av.get("minutes_unobserved") is None or looks == 0:
+        return "unknown"
     bad = sum(int((ev.get("counts") or {}).get(k) or 0) for k in ("MISSING_DATA", "STALE_DATA"))
     if missing_row or (looks and bad / looks >= MISSING_LOOKS_MAX):
         return "missing_data"
@@ -903,10 +908,18 @@ async def ranking(request: Request, frm: Optional[str] = Query(None, alias="from
     for x in await st.find("strategy_evaluations", {**A.day_filter(f, t), "kind": "availability"}, limit=200000):
         if x.get("version_id") and R.avail_totals([x])["minutes_on"] > 0:  # since 3.1: one record a version and book
             _on(x["sid"], x["version_id"], x.get("book_id") or "?", x["day"])
-    for x in await st.find("daily_strategy_metrics", A.day_filter(f, t), fields=("sid", "day", "on", "version_id"), limit=200000):
+    day_docs = await st.find("daily_strategy_metrics", A.day_filter(f, t), fields=("sid", "day", "on", "version_id", "evaluations", "availability"),
+                             limit=200000)
+    for x in day_docs:
         if x.get("on"):  # before 3.1 (and the strategy's own days): the version at the close, the book not known
             _on(x["sid"], x.get("version_id"), None, x["day"])
-    days_on = {k: sorted(v) for k, v in on_sets.items()}
+    # Phase 3.2: a switched-on day without a trade is a 0 only when it was a no-trade session (watched with its data):
+    # a downtime, missing-data or unknown session (or one not closed yet) is left out of the daily returns
+    gaps = await st.find("data_quality_events", {**A.day_filter(f, t), "kind": {"$in": list(DOWNTIME_KINDS)}}, fields=("day", "kind"), limit=100000)
+    down_days = {g["day"] for g in gaps if g.get("kind") in RECORDER_DOWN_KINDS}
+    missing_days = {g["day"] for g in gaps if g.get("kind") in MISSING_DATA_KINDS}
+    watched = {(x["sid"], x["day"]) for x in day_docs if x.get("on") and session_class(x, x["day"] in down_days, x["day"] in missing_days) == "no_trade"}
+    days_on = {k: sorted(d for d in v if (k.split("|")[0], d) in watched) for k, v in on_sets.items()}
     keys = sorted({RS.period_key(r["day"], period) for r in trades + sigs if r.get("day")}) if period != "all" else ["all"]
     out = []
     for k in keys[-60:]:

@@ -1,18 +1,20 @@
 """Dashboard sign-in, for a frontend hosted apart from the backend (a static site has no server to hold the API key).
 
-Two kinds of account:
-  admin   the server's ADMIN_USERNAME / ADMIN_PASSWORD. Signs in like anyone, and alone manages the users below.
-  users   db.DashboardUser, made by the admin (app/routes/users.py). Only an active user can sign in.
+Every account is a db.DashboardUser:
+  admin   role "admin", one of it. Made the first time anyone signs in, from the server's ADMIN_USERNAME / ADMIN_PASSWORD;
+          from then on it lives in the database and the admin changes its own password (and name, username) in the
+          dashboard (PUT /auth/me). ADMIN_PASSWORD_RESET=yes sets a forgotten password back to ADMIN_PASSWORD. It alone
+          manages the users below.
+  users   role "user", made by the admin (app/routes/users.py). Only an active user can sign in.
 
 POST /auth/login trades a username and password for two signed tokens:
   access token    ACCESS_TOKEN_HOURS (4): sent on every call as `Authorization: Bearer <token>` (EventSource cannot send
                   headers, so the live stream passes it as ?token=)
   refresh token   SESSION_DAYS (30): only for POST /auth/refresh, which gives a new pair when the access token runs
                   out, so the browser never asks for the password again while the account stays active
-A token names its account and a version: a user's session_version (+1 = signed out everywhere: password changed, switched off),
-or for the admin a fingerprint of ADMIN_USERNAME / ADMIN_PASSWORD (changing them signs the admin out). Everything is
-signed with a key made from BACKEND_API_KEY: changing it signs everyone out. X-API-Key (the frontend's own server,
-Vite's proxy) counts as the admin and needs none of this.
+A token names its account and the account's session_version (+1 = signed out everywhere: a new password, switched off).
+Everything is signed with a key made from BACKEND_API_KEY: changing it signs everyone out. X-API-Key (the frontend's
+own server, Vite's proxy) counts as the admin and needs none of this.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import logging
 import os
 import time
 from collections import deque
@@ -28,11 +31,14 @@ from typing import Deque, Dict, Optional, Tuple
 
 from fastapi import Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from . import config, db
 
-PREFIX = "s2"
-ADMIN_SUB = "admin"
+log = logging.getLogger(__name__)
+
+ADMIN = "admin"  # DashboardUser.role of the admin; anything else (None in older documents) is a user
+USERNAME_PATTERN = r"^[A-Za-z0-9._-]{3,40}$"
 WINDOW_SECONDS = 15 * 60
 MAX_FAILURES_PER_CLIENT = 10
 MAX_FAILURES_ALL = 50  # across every address: rotating addresses does not buy more guesses
@@ -79,16 +85,6 @@ def check_password(password: str, stored: str) -> bool:
         return False
 
 
-def _same(a: str, b: str) -> bool:
-    # Digests of equal length: the comparison does not give away the length.
-    return hmac.compare_digest(hashlib.sha256(a.encode()).digest(), hashlib.sha256(b.encode()).digest())
-
-
-def admin_ok(username: str, password: str) -> bool:
-    expected = config.admin_password()
-    return bool(expected) and _same(username.strip().lower(), config.admin_username()) and _same(password, expected)
-
-
 # --- tokens ------------------------------------------------------------------------------------------------------
 
 ACCESS = "a2"
@@ -104,12 +100,8 @@ def _sign(secret: bytes, body: str) -> str:
     return hmac.new(secret, body.encode(), hashlib.sha256).hexdigest()
 
 
-def _admin_version() -> str:
-    return hashlib.sha256(f"{config.admin_username()}|{config.admin_password()}".encode()).hexdigest()[:16]
-
-
 def issue(kind: str, sub: str, version: str, now: Optional[float] = None) -> Tuple[str, int]:
-    """One token (ACCESS or REFRESH) for an account (ADMIN_SUB or a user's id) and its expiry (epoch seconds)."""
+    """One token (ACCESS or REFRESH) for an account (a DashboardUser id) and its expiry (epoch seconds)."""
     secret = _secret()
     if secret is None:
         raise RuntimeError("BACKEND_API_KEY is not set")
@@ -123,10 +115,6 @@ def issue_pair(sub: str, version: str, now: Optional[float] = None) -> dict:
     access, access_exp = issue(ACCESS, sub, version, now)
     refresh, refresh_exp = issue(REFRESH, sub, version, now)
     return {"token_type": "bearer", "access_token": access, "access_expires_at": access_exp, "refresh_token": refresh, "refresh_expires_at": refresh_exp}
-
-
-def admin_pair(now: Optional[float] = None) -> dict:
-    return issue_pair(ADMIN_SUB, _admin_version(), now)
 
 
 def read_token(token: Optional[str], kind: str = ACCESS, now: Optional[float] = None) -> Optional[Tuple[str, str]]:
@@ -163,7 +151,7 @@ async def _user_state(user_id: str) -> Optional[dict]:
         return hit[1]
     async with db.sessions()() as s:
         u = await s.get(db.DashboardUser, user_id)
-        state = None if u is None else {"active": bool(u.active), "version": str(u.session_version or 1), "username": u.username, "name": u.name or ""}
+        state = None if u is None else {"active": bool(u.active), "version": str(u.session_version or 1), "username": u.username, "name": u.name or "", "admin": u.role == ADMIN}
     _cache[user_id] = (time.monotonic() + USER_CACHE_SECONDS, state)
     return state
 
@@ -176,14 +164,14 @@ async def principal_for(token: Optional[str], kind: str = ACCESS) -> Optional[Pr
     sub, version = got
     if kind == REFRESH:
         forget(sub)
-    if sub == ADMIN_SUB:
-        if not config.admin_password() or not hmac.compare_digest(version, _admin_version()):
-            return None
-        return Principal(kind="admin", username=config.admin_username(), name="Admin")
     state = await _user_state(sub)
     if state is None or not state["active"] or not hmac.compare_digest(version, state["version"]):
         return None
-    return Principal(kind="user", username=state["username"], name=state["name"], user_id=sub)
+    return Principal(kind=ADMIN if state["admin"] else "user", username=state["username"], name=state["name"], user_id=sub)
+
+
+def principal_of(user: db.DashboardUser) -> Principal:
+    return Principal(kind=ADMIN if user.role == ADMIN else "user", username=user.username, name=user.name or "", user_id=user.id)
 
 
 async def user_version(user_id: str) -> str:
@@ -210,6 +198,48 @@ async def find_user(username: str) -> Optional[db.DashboardUser]:
 async def password_matches(password: str, stored: str) -> bool:
     # PBKDF2 is slow on purpose: off the event loop, so a sign-in never stalls the live prices.
     return await asyncio.to_thread(check_password, password, stored)
+
+
+async def find_admin() -> Optional[db.DashboardUser]:
+    async with db.sessions()() as s:
+        return (await s.execute(select(db.DashboardUser).where(db.DashboardUser.role == ADMIN))).scalars().first()
+
+
+async def ensure_admin() -> Optional[db.DashboardUser]:
+    """The admin account, made the first time from ADMIN_USERNAME / ADMIN_PASSWORD (None while neither it nor a first
+    password exists). With ADMIN_PASSWORD_RESET on, its password is set back to ADMIN_PASSWORD (once: when they differ)."""
+    admin = await find_admin()
+    password = config.admin_password()
+    if admin is None:
+        if not password:
+            return None
+        hashed = await asyncio.to_thread(hash_password, password)
+        try:
+            async with db.sessions()() as s:
+                s.add(db.DashboardUser(username=config.admin_username(), name="Admin", password_hash=hashed, active=True, session_version=1, role=ADMIN, password_changed_at=db.now()))
+                await s.commit()
+        except IntegrityError:
+            # Another sign-in made it a moment ago, or a user already has that username.
+            admin = await find_admin()
+            if admin is None:
+                log.error("The dashboard admin could not be made: a user already has the username %r (ADMIN_USERNAME). Choose another one.", config.admin_username())
+            return admin
+        log.info("Dashboard admin %r made from ADMIN_USERNAME / ADMIN_PASSWORD; its password is now changed in the dashboard.", config.admin_username())
+        return await find_admin()
+    if config.admin_password_reset() and password and not await password_matches(password, admin.password_hash):
+        hashed = await asyncio.to_thread(hash_password, password)
+        async with db.sessions()() as s:
+            u = await s.get(db.DashboardUser, admin.id)
+            if u is not None:
+                u.password_hash = hashed
+                u.password_changed_at = db.now()
+                u.active = True
+                u.session_version = (u.session_version or 1) + 1
+                await s.commit()
+                admin = u
+        forget(admin.id)
+        log.warning("Dashboard admin password set back to ADMIN_PASSWORD (ADMIN_PASSWORD_RESET is on: switch it off now).")
+    return admin
 
 
 # --- wrong-password guard ----------------------------------------------------------------------------------------

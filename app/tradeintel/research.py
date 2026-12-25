@@ -44,7 +44,7 @@ METRIC_DEFS = {
                      "paper record, NOT untouched out-of-sample data (it is in every comparison already) and not an independent validation",
     "return_on_capital": "the period's net P&L in % of the book's capital (weight 0 by default)",
     "profit_factor": "gross winning net / gross losing net",
-    "max_drawdown": "the largest fall of the cumulative net from its peak, Rs (closer to 0 is better)",
+    "max_drawdown": "the largest fall of the cumulative net from its peak in exit order, Rs, per paper book (the worst book when several; closer to 0 is better)",
     "regime_consistency": "the share of the entry-time regimes (trend direction x volatility, 3+ trades each) with a positive mean net",
     "risk_adjusted": "the mean daily net / its standard deviation x sqrt(252) over the sessions this same version (and book, by=book) was "
                      "switched on, a session on without a trade = 0 (days with a trade only when its sessions are not known; 5+ days)",
@@ -131,10 +131,34 @@ def mtm_drawdown(closed: List[dict]) -> Optional[float]:
     return round(dd, 2)
 
 
+def book_drawdown(closed: List[dict]) -> Optional[float]:
+    """The largest fall of the cumulative net from its peak, in exit order, book by book (one paper book's equity), the
+    worst book given (Phase 3.2: trades of several books or versions pooled in one row order are not one equity curve)."""
+    if not closed:
+        return None
+    books: Dict[str, List[dict]] = {}
+    for r in closed:
+        books.setdefault(str(r.get("book_id") or r.get("sid") or ""), []).append(r)
+    worst = 0.0
+    for v in books.values():
+        eq = peak = dd = 0.0
+        for r in sorted(v, key=lambda x: (x.get("exit_at") or 0, x.get("entry_at") or 0)):
+            eq += r["net"]
+            peak = max(peak, eq)
+            dd = min(dd, eq - peak)
+        worst = min(worst, dd)
+    return round(worst, 2)
+
+
+def _dd_basis(closed: List[dict]) -> str:
+    return "per book (the worst book)" if len({str(r.get("book_id") or r.get("sid") or "") for r in closed}) > 1 else "one book"
+
+
 def strategy_metrics(trades: List[dict], signals: List[dict], rejected: List[dict], capital: float,
                      sessions_on: Optional[Sequence[str]] = None) -> dict:
-    """sessions_on: the days the strategy was switched on (daily_strategy_metrics on=True): a day on without a trade is
-    a 0 in its daily returns (the risk-adjusted return); without them only the days with trades are known."""
+    """sessions_on: the days the strategy was switched on and watched with its data without a trade (routes: a no-trade
+    session; Phase 3.2: never a downtime, missing-data or unknown session): each a 0 in its daily returns (the
+    risk-adjusted return); without them only the days with trades are known."""
     closed = [r for r in trades if not r.get("open") and r.get("net") is not None]
     nets = [r["net"] for r in closed]
     n = len(nets)
@@ -174,11 +198,13 @@ def strategy_metrics(trades: List[dict], signals: List[dict], rejected: List[dic
         "trades": n, "days": len(by_day), "open": sum(1 for r in trades if r.get("open")),
         "net_expectancy": g["avg_net"], "expectancy_95": _bootstrap_mean(by_day),
         "return_on_capital": round(100.0 * sum(nets) / capital, 3) if capital and n else None,
-        "profit_factor": pf, "max_drawdown": g["max_drawdown_rs"] if n else None,
-        "max_drawdown_pct": round(100.0 * g["max_drawdown_rs"] / capital, 3) if capital and n else None,
+        "profit_factor": pf, "max_drawdown": book_drawdown(closed) if n else None, "max_drawdown_basis": _dd_basis(closed) if n else None,
+        "max_drawdown_pct": round(100.0 * book_drawdown(closed) / capital, 3) if capital and n else None,
         "mtm_drawdown": mtm_drawdown(closed), "mtm_drawdown_basis": "per book (the worst book)" if len(books) > 1 else "one book", "worst_open_loss": min((_num(r.get("mae_rs")) for r in closed if _num(r.get("mae_rs")) is not None), default=None),
         "regime_consistency": consistency, "regime_groups": len(big), "risk_adjusted": ra,
-        "risk_adjusted_days": len(daily), "risk_adjusted_basis": "every session switched on (no trade = 0)" if sessions_on else "days with trades only",
+        "risk_adjusted_days": len(daily),
+        "risk_adjusted_basis": "days with trades and the no-trade sessions watched with their data (0 each; downtime, missing-data and unknown sessions left out)"
+                               if sessions_on else "days with trades only",
         "win_rate": g["win_rate"], "win_rate_95": _bootstrap_rate(by_day), "win_rate_95_trades": g["win_rate_95"],
         "win_rate_95_basis": "session-level bootstrap (5+ sessions; none under)", "execution": execution,
         "signals": len(signals), "entered": len(entered), "incomplete_entries": incomplete, "refused_for_execution": exec_refused,
@@ -521,7 +547,7 @@ def cell(trades: List[dict]) -> dict:
     return {"trades": n, "sessions": len(by_day), "win_rate": g["win_rate"], "win_rate_95": _bootstrap_rate(by_day), "win_rate_95_trades": g["win_rate_95"],
             "net": g["net"],
             "avg_net": g["avg_net"], "expectancy_95": _bootstrap_mean(by_day), "profit_factor": g["profit_factor"],
-            "max_drawdown": g["max_drawdown_rs"], "avg_charges": round(sum(r.get("charges") or 0 for r in closed) / n, 2),
+            "max_drawdown": book_drawdown(closed), "max_drawdown_basis": _dd_basis(closed), "avg_charges": round(sum(r.get("charges") or 0 for r in closed) / n, 2),
             "risk_adjusted": round(statistics.mean(daily) / sd * math.sqrt(252), 3) if sd > 0 else None,
             "completeness": round(sum(1 for x in known if x) / n, 3),
             "completeness_counts": {"complete": sum(1 for x in known if x), "incomplete": sum(1 for x in known if not x), "unknown": n - len(known), "of": n},

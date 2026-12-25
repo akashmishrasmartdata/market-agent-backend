@@ -479,6 +479,33 @@ def skip_status(why: str) -> str:
     return "ENTRY_REFUSED"
 
 
+# Each strategy's own last entry minute (Phase 3.2): a strategy decides on a look inside its own window (its decide() in
+# opt_strats.py), and its entry then waits (the chain, the quotes, Upstox's margin calculator, each leg's own read)
+# before it is filled; the fill is refused once that window has passed meanwhile. The minute is the strategy's own, read
+# from it (never changed here): the straddles' entry_min + 5 and the iron condor's / iron fly's ENTRY + 5 (after it
+# "the entry time was missed"), the EMA + VWAP scalp's LAST, the experimental rules' and the debit spreads' `last`
+# (window(c, start, last), its last minute included). Three strategies keep their window as numbers inside decide():
+LITERAL_LAST_ENTRY = {
+    "opt-pdh-pdl": 14 * 60 + 30,  # PdhPdl.decide: window(c, m(9, 16), m(14, 30)); its rules: "Entries": "09:16-14:30; ..."
+    "opt-swing-structure": 14 * 60 + 30,  # SwingStructure.decide: window(c, m(9, 45), m(14, 30)); its rules: "Entry": "09:45-14:30, ..."
+    "opt-orb-30": 13 * 60 + 30,  # Orb30.decide: no signal once c.minute > m(13, 30); its rules: "Entry": "... until 13:30; ..."
+}
+WINDOW_ATTRS = (("entry_min", 5), ("ENTRY", 5), ("LAST", 0), ("last", 0))  # (the strategy's own attribute, minutes after it)
+
+
+def last_entry_min(s) -> Optional[int]:
+    """The strategy's own last entry minute (an entry in that minute is inside its window), or None for a strategy that
+    has none (a test's harness): then the trial's own window alone applies (no entry at or after min(its exit, FLAT_MIN))."""
+    sid = getattr(s, "sid", None)
+    if sid in LITERAL_LAST_ENTRY:
+        return LITERAL_LAST_ENTRY[sid]
+    for attr, after in WINDOW_ATTRS:
+        v = getattr(s, attr, None)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v + after
+    return None
+
+
 def no_signal_status(before: dict, st: dict) -> Tuple[str, str]:
     """No signal at this look, and what the strategy's own state says (a day skipped by its filter, done for the day);
     the strategies give no per-condition result, so none is made up."""
@@ -618,7 +645,10 @@ class OptionsTrial:
     The open positions' exits are checked first at each look and again every MONITOR_S beside the entries, however
     long an entry waits (_entries, _monitor). One server instance at a time (LEASE_KEY): while a deploy overlaps two,
     the newer waits for the older to stop; the lease is renewed while a look runs, and the books are written only
-    while this instance still holds it (save, fenced)."""
+    while this instance still holds it (save, fenced). The order of an execution (Phase 3.2): the paper fill, the
+    fenced write of its book (the exits' books before any entry waits), and only then its records to trade
+    intelligence (_hold, _publish); a write refused drops them (_drop_held). An entry is checked again immediately
+    before each leg's fill: the lease, the trial's window, the strategy's own window (last_entry_min), the data's age."""
 
     # where its books, switches, archived books and lease are kept (ShadowTrial keeps its own)
     BOOK_KEY, SWITCH_KEY, ARCHIVE_KEY, LEASE_KEY = BOOK_KEY, SWITCH_KEY, ARCHIVE_KEY, LEASE_KEY
@@ -654,6 +684,11 @@ class OptionsTrial:
         # trade intelligence (app/tradeintel/recorder.py): the signals, trades, legs and marks, written in the background
         # by the recorder; a note never waits for the database and its failure never stops the trial
         self.intel = intel
+        # an execution's records (a trade opened or closed, a signal's trade, a position unresolved, the owner's exit
+        # asked) are held per book and handed to the recorder only once a write of that book went in (Phase 3.2: the
+        # paper fill, the fenced book write, then the records): {sid: [(note, args)]}
+        self._outbox: Dict[str, List[Tuple[str, tuple]]] = {}
+        self.status["executions_not_committed"] = 0  # execution records dropped: their book's write was refused (the lease passed)
         self._last_skip: Optional[Tuple[str, bool]] = None
         self._dirty: set = set()
         self._saved_at = 0.0
@@ -673,6 +708,7 @@ class OptionsTrial:
     async def load(self) -> None:
         if self.loaded:
             return
+        self._drop_held("the books were read again before these executions were written")
         self.switch = await self.cache.get(self.SWITCH_KEY) or {}
         self.books = {}
         for sid in self.strats:
@@ -688,12 +724,15 @@ class OptionsTrial:
         write against the lease's owner and epoch; store.Cache.put_fenced on MongoDB). A look passes its own lease's
         epoch: once the lease passed to another instance, nothing more of it is written. An instance that never held
         the lease (one that only reads and switches the books, or before its first look) writes as before. False: not
-        written (the lease is not this instance's any more)."""
+        written (the lease is not this instance's any more). The executions held for a book (_hold) go to the recorder
+        once a write of that book went in; a write refused drops them (_drop_held)."""
         if epoch is None:
             epoch = self._epoch
             if epoch is None and self._ran_books:
+                self._drop_held(LEASE_LOST)
                 return False  # its books are of a lease it lost: they are read again before anything is written
         elif epoch != self._epoch:
+            self._drop_held(LEASE_LOST)
             return False
         now = time.time()
         sids = [sid for sid in list(self._dirty) if only is None or sid in only]
@@ -701,6 +740,7 @@ class OptionsTrial:
             if sid in self.books and not await self._put_book(sid, epoch):
                 return False
         self._dirty.difference_update(sids)
+        self._dirty.update(sid for sid in sids if self._outbox.get(sid))  # an execution made while its book was written: written next
         if only is None and (force or now - self._saved_at > 60):
             for sid, b in list(self.books.items()):
                 if b.get("position") is not None and not await self._put_book(sid, epoch):  # its marks
@@ -713,8 +753,10 @@ class OptionsTrial:
 
     async def _put_book(self, sid: str, epoch: Optional[int]) -> bool:
         key, b = self.BOOK_KEY + sid, self.books[sid]
+        held = list(self._outbox.get(sid) or ())  # the book's executions so far: this write carries them (taken before it waits)
         if epoch is None:
             await self.cache.put(key, b)
+            self._publish(sid, held)
             return True
         if self._fenced_cache():
             ok = await self.cache.put_fenced(key, b, self.LEASE_KEY, self.me, epoch)
@@ -724,6 +766,8 @@ class OptionsTrial:
                 await self.cache.put(key, b)
         if not ok:
             self._lose(LEASE_LOST)
+        else:
+            self._publish(sid, held)
         return ok
 
     def is_on(self, sid: str) -> bool:
@@ -777,7 +821,7 @@ class OptionsTrial:
             if not pos.get("manual_exit"):
                 pos["manual_exit"] = now
                 event(b, now, "exit", "manual exit asked by the owner: every open leg closes at the next look, at its bid / offer")
-                self._note("note_event", sid, pos["id"], pos.get("day"), "manual_exit_asked", "the owner asked for a manual exit", now)
+                self._hold(sid, "note_event", sid, pos["id"], pos.get("day"), "manual_exit_asked", "the owner asked for a manual exit", now)
                 self._dirty.add(sid)
                 await self.save()
             return {"id": sid, "position": pos["id"], "asked_at": pos["manual_exit"]}
@@ -813,7 +857,8 @@ class OptionsTrial:
             self._task = None
         self.status["running"] = False
         if self.loaded and self._epoch is not None:  # fenced: nothing is written if the lease passed to another instance
-            await self.save(force=True)
+            await self.save(force=True)  # its executions held so far go to the recorder once written
+        self._drop_held("stopped before their books were written")
         try:
             if hasattr(self.cache, "release_lease"):
                 await self.cache.release_lease(self.LEASE_KEY, self.me)
@@ -917,6 +962,7 @@ class OptionsTrial:
             self.loaded = False
             self.status["lease_lost_at"] = time.time()
             logger.warning("options trial: this instance lost the lease (%s): no more entries or writes", why)
+            self._drop_held(why)  # its executions not written by now never will be: never handed to the recorder
         self._epoch = None
         self._lease_until = 0.0
         self.status["lease"] = why
@@ -958,9 +1004,11 @@ class OptionsTrial:
             except Exception as exc:  # noqa: BLE001 - tried again; once the lease runs out, no entry or write is made
                 self.status["last_error"] = f"lease heartbeat: {exc}"[:300]
 
-    async def _confirm_lease(self) -> bool:
-        """Before an entry's fills: the look's lease is still this instance's, on the cache itself (a look outside
-        tick(), a test's direct call, has none to check)."""
+    async def _confirm_lease(self, on_error: bool = False) -> bool:
+        """Before an entry's fills (and each leg's): the look's lease is still this instance's, on the cache itself (a
+        look outside tick(), a test's direct call, has none to check). on_error: the answer when the lease cannot be
+        read (before any leg is filled: not confirmed, no entry; between two legs a read that failed is not a lease
+        known lost: the books' write is fenced anyway)."""
         epoch = self._scan_epoch
         if epoch is None:
             return True
@@ -970,7 +1018,7 @@ class OptionsTrial:
             l = await self.cache.get(self.LEASE_KEY) or {}
         except Exception as exc:  # noqa: BLE001 - not confirmed: no entry at this look (tried again at the next)
             self.status["last_error"] = f"lease: {exc}"[:300]
-            return False
+            return on_error
         if l.get("owner") != self.me:
             self._lose(LEASE_LOST)
             return False
@@ -1070,21 +1118,36 @@ class OptionsTrial:
                 for sid in holding:
                     await self._step_book(sid, ctx)
                 self._exits_mono = t_look
+                # ... and the books they changed written at once (fenced), before any entry waits: a crash or a lease
+                # lost during the entries never leaves an exit made in memory only (and its records go to the recorder
+                # only now that it is written)
+                if any(sid in self._dirty for sid in holding):
+                    try:
+                        saved = await self.save(epoch=epoch, only=set(holding))
+                    except Exception as exc:  # noqa: BLE001 - written again at the end of the look
+                        saved = True
+                        self.status["last_error"] = f"save after the exits: {exc}"[:300]
+                    if not saved:  # refused: the lease passed to another instance
+                        self.status["note"] = self.status.get("lease")
+                        return POLL_S
                 # 2. then the entries, while the open positions are looked at again beside them every MONITOR_S (_monitor):
                 #    an entry's chain, quote and margin reads (Upstox's margin answer alone can take MARGIN_TIMEOUT_S)
                 #    never delay an exit
                 await self._entries(live, holding, confirmed, epoch)
                 ctx = self._ctx
                 if self._epoch != epoch:  # the lease passed to another instance during the look: nothing more of it
+                    self._drop_held(LEASE_LOST)
                     self.status["note"] = self.status.get("lease")
                     return POLL_S
+                if not await self.save(epoch=epoch):  # refused: the lease passed to another instance meanwhile
+                    self.status["note"] = self.status.get("lease")
+                    return POLL_S
+                # the open positions' marks once their books are written: a trade's marks never reach the recorder
+                # before the trade itself (its note_trade_open is handed over with its book's write)
                 for sid in live:
                     pos = (self.books.get(sid) or {}).get("position")
                     if pos is not None:
                         self._note("note_mark", sid, pos, open_pnl(pos, self.quotes)[0], self.quotes, ctx.ltp, now)
-                if not await self.save(epoch=epoch):  # refused: the lease passed to another instance meanwhile
-                    self.status["note"] = self.status.get("lease")
-                    return POLL_S
             finally:
                 self._scan_epoch = None
         took = round(time.monotonic() - t_look, 2)  # measured only (status): how long a look of every book took
@@ -1106,6 +1169,54 @@ class OptionsTrial:
         except Exception as exc:  # noqa: BLE001
             self.status["intel"] = f"{name}: {type(exc).__name__}: {exc}"[:240]
             return None
+
+    def _hold(self, sid: str, name: str, *args) -> None:
+        """An execution's record (note_trade_open, note_trade_close, note_unresolved, note_signal_result naming a
+        trade, note_event of the owner's exit): held for its book, handed to the recorder (_note) only once a write of
+        that book went in (_put_book), so trade intelligence never shows an execution the paper book does not. Its
+        arguments are copied now (the position and the quotes as they are at the execution: the recorder would have
+        read them now)."""
+        if self.intel is None:
+            return
+        try:
+            self._outbox.setdefault(sid, []).append((name, tuple(copy.deepcopy(a) if isinstance(a, (dict, list)) else a for a in args)))
+        except Exception as exc:  # noqa: BLE001 - recording never stops a book
+            self.status["intel"] = f"{name}: {type(exc).__name__}: {exc}"[:240]
+        if self._ran_books and self._epoch is None:  # made after this instance lost the lease: its book is never written
+            self._drop_held(LEASE_LOST)
+
+    def _publish(self, sid: str, held: List[Tuple[str, tuple]]) -> None:
+        """The book's write went in: its executions held before that write go to the recorder, in their order (those
+        dropped meanwhile stay dropped: a later write's records are rebuilt from the books)."""
+        if not held:
+            return
+        box = self._outbox.get(sid) or []
+        ids = {id(x) for x in box}
+        sent = [x for x in held if id(x) in ids]
+        if sent:
+            gone = {id(x) for x in sent}
+            rest = [x for x in box if id(x) not in gone]
+            if rest:
+                self._outbox[sid] = rest
+            else:
+                self._outbox.pop(sid, None)
+        for name, args in sent:
+            self._note(name, *args)
+
+    def _drop_held(self, why: str) -> None:
+        """Executions whose books were not written (the write refused: another instance holds the lease now; the books
+        read again; stopped): never handed to the recorder, so never counted as trades. The books' next holder reads
+        them as stored, and the recorder's reconciliation follows the books. Counted (status), and a warning logged."""
+        if not self._outbox:
+            return
+        n = sum(len(v) for v in self._outbox.values())
+        books = sorted(self._outbox)
+        names = [f"{sid}: {name}" for sid in books for name, _ in self._outbox[sid]]
+        self._outbox = {}
+        self.status["executions_not_committed"] = int(self.status.get("executions_not_committed") or 0) + n
+        self.status["executions_not_committed_last"] = {"at": time.time(), "why": str(why)[:200], "records": names[:20]}
+        logger.warning("options trial: %d execution record(s) of %s not handed to trade intelligence: their books were not written (%s)",
+                       n, ", ".join(books), why)
 
     def clock(self) -> float:
         """The time on this look's clock: the tick's `now` plus the time since it began (a test drives `now`)."""
@@ -1207,9 +1318,12 @@ class OptionsTrial:
                     stepped.add(sid)
         self._exits_mono = started
         self.status["monitors"] = int(self.status.get("monitors") or 0) + 1
-        if epoch is not None and stepped & self._dirty:
+        # written at once: the books it stepped, and those whose entry made beside it is done (its book's lock free) and
+        # whose records wait for the book's write (_hold): an entry is durable, and recorded, before later entries wait
+        due = stepped | {sid for sid in self._outbox if not self._book_lock(sid).locked()}
+        if epoch is not None and due & self._dirty:
             try:
-                await self.save(epoch=epoch, only=stepped)
+                await self.save(epoch=epoch, only=due)
             except Exception as exc:  # noqa: BLE001 - written again at the end of the look
                 self.status["last_error"] = f"monitor save: {exc}"[:300]
         return ctx
@@ -1234,7 +1348,7 @@ class OptionsTrial:
                 event(b, now, "unresolved", f"UNRESOLVED_EXIT: still open after the close ({hhmm(span[1])}): {', '.join(l.get('symbol') or '?' for l in legs)} "
                       f"({why}); no exit price is made up: it closes at the next session's first executable price (or settles at expiry)")
                 self._dirty.add(sid)
-                self._note("note_unresolved", sid, pos, now, self.book_id(sid))
+                self._hold(sid, "note_unresolved", sid, pos, now, self.book_id(sid))
             await self.save()
 
     def _eval(self, sid: str, ctx: Optional[Ctx], now: float, status: str, reason: str, detail: Optional[dict] = None) -> None:
@@ -1373,7 +1487,10 @@ class OptionsTrial:
             self._eval(sid, ctx, ctx.now, "TRADE_EXECUTED", pos["id"], {"signal_key": key})
         else:
             self._eval(sid, ctx, ctx.now, skip_status(why), why, {"signal_key": key, "final": final})
-        self._note("note_signal_result", key, None if pos is None else pos["id"], None if pos is not None else why, final, ctx.now)
+        if pos is not None:  # the signal's trade: handed over with its book's write (_hold), after its note_trade_open
+            self._hold(sid, "note_signal_result", key, pos["id"], None, final, ctx.now)
+        else:
+            self._note("note_signal_result", key, None, why, final, ctx.now)
         if pos is None and st.pop("_retry", None):
             # not made for a passing reason (a stale quote, a thin book, a read that failed): the strategy's state goes
             # back to before this look, so the same signal is tried again on the next (its own rules bound how long)
@@ -1518,14 +1635,24 @@ class OptionsTrial:
         tg, sp = sig.get("target"), sig.get("stop")
         if ((tg and tg["of"] == "credit") or (sp and sp["of"] == "credit")) and credit <= 0:
             return self._skip(b, st, now, f"the structure would not take in a credit (Rs {credit:,.0f} at these prices)")
-        # 2. sent one by one, hedges first, each filled on a fresh read of its own book
+        # 2. sent one by one, hedges first, each filled on a fresh read of its own book; immediately before each fill,
+        #    after that read: this instance still runs the books, and on the clock now the trial's window, the strategy's
+        #    own window and the futures' last trade still allow the entry (_late), and the leg's quote is fresh. Failed
+        #    before the first leg: no entry (the window: final; stale data or the lease: tried again); after a leg: the
+        #    legs filled are closed at once (an entry not completed, below)
         filled: List[dict] = []
-        failed = None
+        failed, fail_final = None, False
         for l in sorted(legs, key=lambda x: 0 if x["side"] == "buy" else 1):
             try:
                 lq = (await self.feed.quotes([l["key"]])).get(l["key"])
             except Exception as exc:  # noqa: BLE001
                 lq, failed = None, f"{l['symbol']}: its quote could not be read ({exc})"
+            if failed is None and not await self._confirm_lease(on_error=bool(filled)):
+                failed = LEASE_LOST
+            if failed is None:  # from here to the fill nothing is awaited: these checks hold at the fill
+                late = self._late(s, ctx)
+                if late is not None:
+                    failed, fail_final = late
             if failed is None:
                 px, why = self._check_leg(l, lq, qty, self.clock(), exp["date"])  # its age on the clock now
                 if px is None:
@@ -1539,7 +1666,7 @@ class OptionsTrial:
             self.quotes[l["key"]] = lq
             filled.append(l)
         if failed is not None and not filled:
-            return self._skip(b, st, now, failed, final=False)
+            return self._skip(b, st, now, failed, final=fail_final)
         risk = risk_of(filled, ctx.ltp)
         credit = -sum((1 if l["side"] == "buy" else -1) * l["entry"] * l["qty"] for l in filled)
         target_rs = stop_rs = None
@@ -1565,7 +1692,7 @@ class OptionsTrial:
             if pos["leg_stop_pct"] and l["side"] == "sell":
                 l["stop"] = round(l["entry"] * (1 + pos["leg_stop_pct"]), 2)
         b["position"] = pos
-        self._note("note_trade_open", sid, s, pos, now, self.book_id(sid), VERSION)
+        self._hold(sid, "note_trade_open", sid, s, pos, now, self.book_id(sid), VERSION)
         b["charges"] = round(b.get("charges", 0.0) + sum(l["charges"] for l in filled), 2)
         b["slippage"] = round(b.get("slippage", 0.0) + sum(abs(l["entry"] - l["entry_mid"]) * l["qty"] for l in filled), 2)
         st.pop("last_skip", None)
@@ -1583,13 +1710,19 @@ class OptionsTrial:
         return pos
 
     def _late(self, s, ctx: Ctx) -> Optional[Tuple[str, bool]]:
-        """step()'s entry checks again on the clock now, after an entry's waits: (why not, final) or None. The entry
-        window (the same rule: no entry at or after min(its exit time, FLAT_MIN), on the look's day) and the futures'
-        last trade at most STALE_S old. The calendar is the day's (ctx.calendar_ok, checked by step on the same day)."""
+        """step()'s entry checks again on the clock now, after an entry's waits and before each leg's fill: (why not,
+        final) or None. The entry window (the same rule: no entry at or after min(its exit time, FLAT_MIN), on the
+        look's day), the strategy's own window (its last entry minute, last_entry_min: final, like a signal it skipped)
+        and the futures' last trade at most STALE_S old. The calendar is the day's (ctx.calendar_ok, checked by step on
+        the same day)."""
         t = self.clock()
         end = min(s.exit_min, FLAT_MIN)
         if day_of(t) != ctx.day or minute_of(t) >= end:
             return f"no entry at or after {hhmm(end)} (the clock passed it while the entry waited)", True
+        last = last_entry_min(s)
+        if last is not None and minute_of(t) > last:
+            return (f"no entry at or after {hhmm(last + 1)}: the strategy's own entry window (to {hhmm(last)}) passed while the entry "
+                    f"waited (decided {ist(ctx.now).strftime('%H:%M:%S')}, now {ist(t).strftime('%H:%M:%S')})"), True
         if not ctx.ltp_time or t - ctx.ltp_time > STALE_S:
             return f"NIFTY futures' last trade is {t - (ctx.ltp_time or 0):.0f}s old (stale)", False
         return None
@@ -1826,7 +1959,7 @@ class OptionsTrial:
                  "unresolved_exit": pos.get("unresolved"), "decided_at": pos.get("decided_at"), "exit_decided_at": pos.get("exit_decided_at"),
                  **{k: pos.get(k) for k in ("leg_stop_pct", "prem_stop_pct", "trail_pct", "max_hold_min", "exit_min", "credit", "max_loss", "max_gain")}}
         b["trades"] = (b.get("trades") or []) + [trade]
-        self._note("note_trade_close", sid, self.strats.get(sid), trade, self.quotes, now, self.book_id(sid), VERSION)
+        self._hold(sid, "note_trade_close", sid, self.strats.get(sid), trade, self.quotes, now, self.book_id(sid), VERSION)
         b["realized"] = round(sum(t["net"] for t in b["trades"]), 2)
         b["position"] = None
         pos["closed"] = True

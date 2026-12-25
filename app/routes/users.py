@@ -1,7 +1,8 @@
 """
-The dashboard's users (db.DashboardUser), managed by the admin only (ADMIN_USERNAME / ADMIN_PASSWORD, or X-API-Key).
+The dashboard's users (db.DashboardUser, role "user"), managed by the admin only (the admin account, or X-API-Key).
 Only an active user can sign in; switching a user off, changing their password or deleting them signs them out of
-every browser at once.
+every browser at once. The admin account itself is not listed or changed here: the admin changes it under Account
+(PUT /auth/me).
 
   GET    /v1/admin/users          every user (never the password)
   POST   /v1/admin/users          {"username", "name", "password", "active"}
@@ -24,7 +25,7 @@ from ..security import require_admin
 
 router = APIRouter(prefix="/v1/admin/users", dependencies=[Depends(require_admin)], tags=["users"])
 
-USERNAME = r"^[A-Za-z0-9._-]{3,40}$"
+USERNAME = sessions.USERNAME_PATTERN
 TAKEN = "That username is taken. Choose another one."
 
 
@@ -55,22 +56,28 @@ def _out(u: db.DashboardUser) -> dict:
     }
 
 
+ADMINS_NAME = "That username is the admin's. Choose another one."
+NOT_HERE = "That is the admin account: change it on your Profile page, not here."
+
+
 def _check_name(username: str) -> str:
+    # The admin's first username stays reserved, so the admin account can always be made from it.
     name = username.strip().lower()
     if name == config.admin_username():
-        raise HTTPException(409, "That username is the admin's. Choose another one.")
+        raise HTTPException(409, ADMINS_NAME)
     return name
 
 
-async def _taken(s, username: str, but: Optional[str] = None) -> bool:
+async def _taken(s, username: str, but: Optional[str] = None) -> None:
     found = (await s.execute(select(db.DashboardUser).where(db.DashboardUser.username == username))).scalars().first()
-    return found is not None and found.id != but
+    if found is not None and found.id != but:
+        raise HTTPException(409, ADMINS_NAME if found.role == sessions.ADMIN else TAKEN)
 
 
 @router.get("")
 async def list_users() -> dict:
     async with db.sessions()() as s:
-        rows = (await s.execute(select(db.DashboardUser).order_by(db.DashboardUser.created_at))).scalars().all()
+        rows = (await s.execute(select(db.DashboardUser).where(db.DashboardUser.role != sessions.ADMIN).order_by(db.DashboardUser.created_at))).scalars().all()
     return {"users": [_out(u) for u in rows]}
 
 
@@ -79,9 +86,8 @@ async def create_user(body: UserIn) -> dict:
     username = _check_name(body.username)
     hashed = await asyncio.to_thread(sessions.hash_password, body.password)
     async with db.sessions()() as s:
-        if await _taken(s, username):
-            raise HTTPException(409, TAKEN)
-        u = db.DashboardUser(username=username, name=body.name.strip(), password_hash=hashed, active=body.active, session_version=1)
+        await _taken(s, username)
+        u = db.DashboardUser(username=username, name=body.name.strip(), password_hash=hashed, active=body.active, session_version=1, role="user", password_changed_at=db.now())
         s.add(u)
         try:
             await s.commit()
@@ -100,17 +106,19 @@ async def update_user(user_id: str, body: UserUpdate) -> dict:
         u = await s.get(db.DashboardUser, user_id)
         if u is None:
             raise HTTPException(404, "That user no longer exists. Reload the list.")
+        if u.role == sessions.ADMIN:
+            raise HTTPException(403, NOT_HERE)
         sign_out = False
         if "username" in changes:
             username = _check_name(changes["username"])
             if username != u.username:
-                if await _taken(s, username, but=u.id):
-                    raise HTTPException(409, TAKEN)
+                await _taken(s, username, but=u.id)
                 u.username = username
         if "name" in changes:
             u.name = (changes["name"] or "").strip()
         if hashed:
             u.password_hash = hashed
+            u.password_changed_at = db.now()
             sign_out = True
         if "active" in changes and bool(changes["active"]) != bool(u.active):
             u.active = bool(changes["active"])
@@ -131,6 +139,8 @@ async def delete_user(user_id: str) -> Response:
         u = await s.get(db.DashboardUser, user_id)
         if u is None:
             raise HTTPException(404, "That user no longer exists. Reload the list.")
+        if u.role == sessions.ADMIN:
+            raise HTTPException(403, NOT_HERE)
         await s.delete(u)
         await s.commit()
     sessions.forget(user_id)

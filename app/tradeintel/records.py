@@ -392,8 +392,9 @@ def _frev_key(path: str) -> str:
 def fields_merged(cur: Optional[dict], _id: str, fields: dict, rev: Optional[int]) -> Optional[dict]:
     """A merge of some fields ("a.b" sets a nested one) over the stored record, each field kept with the revision of its
     last write (_frev): an older write of a field (a retry written late, a WAL replayed) never replaces a newer one,
-    and a merge from before revisions existed (rev None) sets only a field never written with one. None: nothing to
-    change."""
+    and a merge from before revisions existed (rev None) sets only a field never written with one. A newer write of the
+    same value moves the field's revision (Phase 3.2: it stayed at the older one, so an older write replayed after it
+    replaced the value). None: nothing to change."""
     out = copy.deepcopy(cur) if cur else {"_id": _id}
     frev = dict(out.get("_frev") or {})
     changed = False
@@ -412,11 +413,56 @@ def fields_merged(cur: Optional[dict], _id: str, fields: dict, rev: Optional[int
             node[parts[-1]] = copy.deepcopy(v)
             changed = True
         if rev is not None:
+            if have is None or int(rev) > int(have):
+                changed = True  # the same value, newer: its revision moves (stored)
             frev[fk] = int(rev)
     if not changed:
         return None
     out["_frev"] = frev
     return out
+
+
+_MISSING = object()
+
+
+def _path_get(d: Any, path: str) -> Any:
+    node = d
+    for p_ in path.split("."):
+        if not isinstance(node, dict) or p_ not in node:
+            return _MISSING
+        node = node[p_]
+    return node
+
+
+def _path_set(d: dict, path: str, v: Any) -> None:
+    parts = path.split(".")
+    node = d
+    for p_ in parts[:-1]:
+        if not isinstance(node.get(p_), dict):
+            node[p_] = {}
+        node = node[p_]
+    node[parts[-1]] = copy.deepcopy(v)
+
+
+def revision_kept(doc: dict, cur: Optional[dict], rev: Optional[int]) -> dict:
+    """A whole record (a trade's or a hypothetical trade's) written over one whose fields were merged with their own
+    revisions (_frev; fields_merged): a field merged at a newer revision than the record's own (or by any merge, the
+    record carrying no revision) keeps the stored value; a field the record leaves empty keeps it too; a field the record
+    sets at a newer revision is the record's, its revision moved. doc is changed in place; the record's _frev is
+    returned (Phase 3.2: a full write replaced every merged reference with its own, older copy)."""
+    frev = dict((cur or {}).get("_frev") or {})
+    if not cur:
+        return frev
+    for fk, have in list(frev.items()):
+        path = fk.replace("|", ".")
+        theirs = _path_get(cur, path)
+        mine = _path_get(doc, path)
+        if rev is None or have is None or int(have) > int(rev) or mine is _MISSING or mine is None:
+            if theirs is not _MISSING:
+                _path_set(doc, path, theirs)
+        elif int(rev) > int(have):
+            frev[fk] = int(rev)
+    return frev
 
 
 def subsequent_move(rows: List[list], at: float, ref: Optional[float]) -> Optional[dict]:
@@ -639,8 +685,37 @@ def by_book(trades: List[dict]) -> Dict[str, dict]:
     return out
 
 
+RECON_TOL = 0.01  # rupees (net, gross, charges) and premium points (a leg's entry and exit): a paisa
+
+
+def figures_differ(book_t: dict, rec_t: dict) -> List[dict]:
+    """A closed trade's figures in its book against its record (Phase 3.2: only the count and the total net were
+    compared): net, gross, charges and each leg's entry and exit price. A figure the book does not hold is not
+    compared (the book is the source of truth); one the record lacks while the book has it differs."""
+    out: List[dict] = []
+
+    def cmp(field: str, b: Any, r: Any) -> None:
+        b, r = _num(b), _num(r)
+        if b is None:
+            return
+        if r is None or abs(b - r) >= RECON_TOL:
+            out.append({"field": field, "book": b, "recorded": r})
+
+    for k in ("net", "gross", "charges"):
+        cmp(k, book_t.get(k), rec_t.get(k))
+    bl, rl = book_t.get("legs") or [], rec_t.get("legs") or []
+    if bl and len(bl) != len(rl):
+        out.append({"field": "legs", "book": len(bl), "recorded": len(rl)})
+    else:
+        for i, (b, r) in enumerate(zip(bl, rl)):
+            for k in ("entry", "exit"):
+                cmp(f"legs.{i}.{k}", (b or {}).get(k), (r or {}).get(k))
+    return out
+
+
 def reconcile_book(book_trades: List[dict], recorded: List[dict], book_id: Optional[str]) -> dict:
-    """The day's closed trades in the trial's book against those recorded for it (ids and net P&L)."""
+    """The day's closed trades in the trial's book against those recorded for it: ids, the total net, and each trade's
+    own figures (figures_differ: net, gross, charges, each leg's entry and exit)."""
     mine = [t for t in recorded if not t.get("open") and (book_id is None or t.get("book_id") in (book_id, None))]
     ids_b = {t["id"] for t in book_trades}
     ids_r = {t["_id"] for t in mine}
@@ -648,7 +723,11 @@ def reconcile_book(book_trades: List[dict], recorded: List[dict], book_id: Optio
     net_r = round(sum(float(t.get("net") or 0) for t in mine if t["_id"] in ids_b), 2)
     missing = sorted(ids_b - ids_r)
     extra = sorted(ids_r - ids_b)
-    ok = not missing and abs(net_b - net_r) < 0.01
+    by_id = {t["_id"]: t for t in mine}
+    differs = [{"trade_id": t["id"], **d} for t in book_trades if t["id"] in by_id for d in figures_differ(t, by_id[t["id"]])]
+    ok = not missing and abs(net_b - net_r) < 0.01 and not differs
     return {"ok": ok, "book_id": book_id, "book_trades": len(ids_b), "recorded_trades": len(ids_r), "book_net": net_b, "recorded_net_of_book_trades": net_r,
-            "missing_in_records": missing[:20], "recorded_not_in_book": extra[:20],
-            "note": None if ok else "the trial's book is the source of truth: reconcile rebuilds a missing trade from it"}
+            "missing_in_records": missing[:20], "recorded_not_in_book": extra[:20], "differs": differs[:50],
+            "trades_differing": len({d["trade_id"] for d in differs}),
+            "note": None if ok else "the trial's book is the source of truth: reconcile rebuilds a missing trade from it and writes again a record "
+                                    "whose figures differ (marked corrected, the earlier figures kept as an earlier outcome version)"}

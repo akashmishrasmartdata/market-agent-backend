@@ -35,14 +35,22 @@ def api_key() -> str:
 
 
 def admin_username() -> str:
-    """The dashboard's admin account (app/sessions.py): it signs in with ADMIN_USERNAME / ADMIN_PASSWORD and manages the
-    other users. Read on every call, like the key."""
+    """The dashboard admin's FIRST username (app/sessions.py): the admin account is made with it the first time, then
+    lives in the database and the admin may rename itself. It manages the other users."""
     return (os.getenv("ADMIN_USERNAME", "") or "admin").strip().lower()
 
 
 def admin_password() -> str:
-    """Empty = the admin cannot sign in (X-API-Key, i.e. the frontend's own server, still can)."""
+    """The admin's FIRST password: the admin account is made from it the first time someone signs in, and kept in the
+    database (dashboard_users). After that the admin changes its password in the dashboard and this is not read
+    again, except with ADMIN_PASSWORD_RESET. Empty while no admin exists = no admin sign-in yet (X-API-Key still works)."""
     return os.getenv("ADMIN_PASSWORD", "")
+
+
+def admin_password_reset() -> bool:
+    """ADMIN_PASSWORD_RESET=yes: a forgotten admin password. The admin's password is set back to ADMIN_PASSWORD on the
+    next sign-in (and every session of the admin ends). Switch it off again once signed in."""
+    return os.getenv("ADMIN_PASSWORD_RESET", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def session_days() -> int:

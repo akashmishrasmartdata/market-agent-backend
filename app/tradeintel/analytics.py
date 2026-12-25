@@ -106,7 +106,8 @@ def contract_fields(t: dict) -> Dict[str, Any]:
     ats = [x["chain_at"] for x in legs if x.get("chain_at") is not None]
     return {"c_premium_chg_5m_pct": agg("premium_chg_5m_pct", lambda v: sum(v) / len(v)), "c_premium_chg_15m_pct": agg("premium_chg_15m_pct", lambda v: sum(v) / len(v)),
             "c_spread_pct": agg("spread_pct", max), "c_spread_chg_5m": agg("spread_chg_5m", max),
-            "c_available_at": max(ats) if ats else None}  # the latest chain these features were read from (per-feature point in time)
+            "c_available_at": max(ats) if ats else None,  # the latest chain these features were read from (per-feature point in time)
+            "c_unknown_legs": sum(1 for x in legs if x.get("chain_at") is None)}  # legs whose chain time is not recorded (Phase 3.2: strict leaves the group empty)
 
 
 TRADE_FIELDS = ("trade_id", "day", "weekday", "sid", "strategy_name", "strategy_version", "verified", "book_id", "entry_at", "entry_time", "exit_at",
@@ -136,7 +137,7 @@ def _n(x: Any) -> Optional[float]:
 
 
 def flat_trade(t: dict, m: Optional[dict]) -> dict:
-    return {k: t.get(k) for k in TRADE_FIELDS} | market_fields(m) | contract_fields(t) | fill_fields(t)
+    return {k: t.get(k) for k in TRADE_FIELDS} | market_fields(m) | contract_fields(t) | fill_fields(t) | {"outcome_versions": t.get("outcome_versions")}
 
 
 SOURCES = {"paper": "strategy_trade_history", "shadow": "shadow_trades"}  # never pooled: a shadow trade is hypothetical
@@ -261,7 +262,7 @@ FEATURES = (LEGACY + tuple(f"x_{k}" for k in F.FEATURE_DEFS) + tuple(f"rv_{k}" f
 CATEGORIES = ("sid", "weekday", "m_regime", "m_trend", "m_sentiment", "m_news_shock", "m_fut_oi_buildup", "m_strongest_sector", "trade_direction") + tuple(
     f"r_{k}" for k in F.REGIME_RULES)
 LABELS = ("result", "net", "return_pct", "rr_realized", "mfe_rs", "mae_rs", "exit_kind", "held_min")
-DATASET_VERSION = 5  # 5: outcome_available_at for history and purging, history per version and book, fill features apart; 4: per-feature point in time, pit_strict and normal_only by default, strategy history per version, frozen by trade, exact rows kept
+DATASET_VERSION = 6  # 6: versioned outcomes (history from the version known at the decision, labels purged and checked by their own version's confirmed availability, unknown ones left out when strict), contracts of unknown chain time left empty when strict, unresolved exits apart; 5: outcome_available_at for history and purging, history per version and book, fill features apart; 4: per-feature point in time, pit_strict and normal_only by default, strategy history per version, frozen by trade, exact rows kept
 FILL_GROUPS = ("trade_plan", "contract_fill")  # features known only at the fill (its prices), after the decision: left out of decision-time datasets
 NOT_MARKET_GROUPS = ("contract", "contract_fill", "strategy_history", "time", "trade_plan")  # every other group comes from the decision snapshot
 LEGACY_PIT_MARGIN_S = 30.0  # a v1 snapshot (no available_at) counts as known this long after it began (recorder.LEGACY_PIT_MARGIN_S)
@@ -285,7 +286,10 @@ def feature_pit(r: dict, sh: dict) -> Dict[str, str]:
     dec = r.get("decision_at") if r.get("decision_at") is not None else r.get("entry_at")
     out = {"market": pit_state(r)}
     ca = r.get("c_available_at")
-    out["contract"] = "none" if ca is None else ("verified" if dec is not None and ca <= dec else "after_decision")
+    if r.get("c_unknown_legs"):
+        out["contract"] = "unknown"  # a leg's chain time not recorded: not proven before the decision (left empty when strict)
+    else:
+        out["contract"] = "none" if ca is None else ("verified" if dec is not None and ca <= dec else "after_decision")
     pm = sh.get("_prior_max_avail")
     if sh.get("_state") == "unknown_availability":
         out["strategy_history"] = "unknown"  # an earlier outcome's availability not recorded: left empty when strict
@@ -335,36 +339,89 @@ def _abnormal(r: dict) -> bool:
     return bool(r.get("manual") or r.get("rebuilt") or r.get("unresolved_exit") or r.get("incomplete"))
 
 
+def _versions(x: dict) -> List[dict]:
+    return sorted((v for v in (x.get("outcome_versions") or {}).values() if isinstance(v, dict)), key=lambda v: int(v.get("v") or 0))
+
+
+def outcome_known(x: dict, at: float, strict: bool) -> Tuple[Optional[dict], str]:
+    """The version of trade x's outcome that was known at `at` (Phase 3.2), and how: ("verified": its availability
+    confirmed after its commit; "assumed": an unconfirmed time taken as it, never when strict; "unknown": a version
+    written before `at` whose availability is not confirmed, or a record from before versions: with strict nothing is
+    taken). A correction made after `at` never enters: the version before it is the one known then."""
+    vs = _versions(x)
+    if not vs:  # a record from before versions: its outcome_available_at (if any) was stamped before its commit
+        if strict:
+            return None, "unknown"
+        av = x.get("outcome_available_at") or x.get("exit_at")
+        return ({"net": x.get("net"), "exit_at": x.get("exit_at"), "available_at": av, **{k: x.get(k) for k in ("manual", "rebuilt", "unresolved_exit", "incomplete")}}
+                if av is not None and av <= at else None), "assumed"
+    known, how = None, "verified"
+    for v in vs:
+        av = v.get("available_at")
+        if av is None or v.get("legacy"):
+            wa = v.get("written_at")
+            if strict:
+                if wa is None or wa <= at or av is not None and av <= at:
+                    return None, "unknown"  # it may have been in the database at `at`: when, not known
+                continue
+            av = av if av is not None else (wa if wa is not None else v.get("exit_at"))
+            if av is not None and av <= at:
+                known, how = {**v, "available_at": av}, "assumed"
+            continue
+        if av <= at:
+            known, how = v, ("assumed" if how == "assumed" else "verified")
+    return known, how
+
+
+def label_available_at(r: dict, strict: bool) -> Optional[float]:
+    """When the row's label (its current outcome: the last version) was confirmed in the database. None when strict and
+    not confirmed (a record from before versions, a version whose confirmation was lost): the row is left out, never
+    assumed (Phase 3.2: the exit time stood in for it). Not strict: the unconfirmed time, else the exit time."""
+    vs = _versions(r)
+    if not vs:
+        return None if strict else (r.get("outcome_available_at") or r.get("exit_at"))
+    last = vs[-1]
+    if last.get("available_at") is not None and not last.get("legacy"):
+        return last["available_at"]
+    if strict:
+        return None
+    return last.get("available_at") or last.get("written_at") or r.get("exit_at")
+
+
 def strategy_history(rows: List[dict], strict: bool = True) -> Dict[str, dict]:
     """trade_id -> the strategy's own results before that decision (Phase 3.1): only earlier trades of the same strategy
-    version AND book whose outcome was available at or before this trade's decision (outcome_available_at <= decision_at;
-    the exit time alone is not enough: a result rebuilt or written late was not known yet), and only normal outcomes
-    (_abnormal: manual, rebuilt, unresolved, incomplete trades never enter). An earlier exit whose availability is not
-    recorded (a trade closed before the field existed): with strict (training) the history is "unknown" and its features
-    are left empty; otherwise its exit time is assumed (said in _state)."""
+    version AND book whose outcome was available at or before this trade's decision (the exit time alone is not enough:
+    a result rebuilt or written late was not known yet), and only normal outcomes (_abnormal: manual, rebuilt,
+    unresolved, incomplete trades never enter). Phase 3.2: each earlier trade enters with the version of its outcome
+    known at the decision (outcome_known; a correction made later never enters an earlier decision's history). An
+    earlier exit whose availability is not confirmed: with strict (training) the history is "unknown" and its features
+    are left empty; otherwise its time is assumed (said in _state)."""
     by: Dict[Tuple[str, str, str], List[dict]] = {}
 
     def key(r: dict) -> Tuple[str, str, str]:  # one strategy version's own trades in one book (another version's or book's never enter)
         return (r.get("sid") or "", str(r.get("version_id") or r.get("strategy_version") or ""), str(r.get("book_id") or ""))
 
     for r in rows:
-        if r.get("net") is not None and r.get("exit_at") is not None and not r.get("open") and not _abnormal(r):
-            by.setdefault(key(r), []).append(r)
+        if not r.get("open") and (r.get("net") is not None and r.get("exit_at") is not None or _versions(r)):
+            by.setdefault(key(r), []).append(r)  # a trade whose current outcome is abnormal may have had a normal version known earlier (and back)
     out: Dict[str, dict] = {}
     for r in rows:
         at = r.get("decision_at") if r.get("decision_at") is not None else r.get("entry_at")
         prior, unknown, assumed = [], 0, 0
         for x in by.get(key(r), []):
-            if at is None or x.get("trade_id") == r.get("trade_id") or x["exit_at"] >= at:
-                continue  # its own outcome, or one that ended after this decision
-            avail = x.get("outcome_available_at")
-            if avail is None:
-                if strict:
-                    unknown += 1
-                    continue
-                avail, assumed = x["exit_at"], assumed + 1
-            if avail <= at:
-                prior.append((avail, x))
+            if at is None or x.get("trade_id") == r.get("trade_id"):
+                continue  # its own outcome
+            if not _versions(x) and (x.get("exit_at") is None or x["exit_at"] >= at or _abnormal(x)):
+                continue  # one that ended after this decision, or not of the strategy's rules
+            v, how = outcome_known(x, at, strict)
+            if how == "unknown":
+                unknown += 1
+                continue
+            if v is None or v.get("net") is None or v.get("exit_at") is None or v["exit_at"] >= at or _abnormal(v):
+                continue  # not known yet, ended after this decision, or that version is not of the strategy's rules
+            if how == "assumed":
+                assumed += 1
+            prior.append((v["available_at"], {"net": v["net"], "exit_at": v["exit_at"]}))
         prior.sort(key=lambda p: p[0])
         state = "unknown_availability" if unknown else ("assumed_exit_time" if assumed else "verified")
         xs = [x for _, x in prior]
@@ -445,6 +502,8 @@ def dataset(rows: List[dict], train: float = 0.6, valid: float = 0.2, embargo_da
     folds: chronological walk-forward folds (expanding train, the next block as test, the embargo between, purged)."""
     closed = [r for r in rows if not r.get("open") and r.get("net") is not None and not r.get("incomplete")]
     kind = kind or ("normal" if normal_only else "all")
+    lab = {r["trade_id"]: label_available_at(r, pit_strict) for r in closed}
+    label_unknown = [r["trade_id"] for r in closed if lab[r["trade_id"]] is None] if pit_strict else []
     no_snap = [r["trade_id"] for r in closed if r.get("m_snapshot_id") is None]
     pit = {r["trade_id"]: pit_state(r) for r in closed}
     leaks = [k for k, v in pit.items() if v == "after_decision" and k not in set(no_snap)]
@@ -452,12 +511,14 @@ def dataset(rows: List[dict], train: float = 0.6, valid: float = 0.2, embargo_da
     gaps = [r["trade_id"] for r in closed if r.get("market_complete") is False]
     manual = {r["trade_id"] for r in closed if r.get("manual")}
     rebuilt = {r["trade_id"] for r in closed if r.get("rebuilt")}
+    unresolved = {r["trade_id"] for r in closed if r.get("unresolved_exit")}
     hist = strategy_history(closed, strict=pit_strict)
-    by_kind = {"normal": lambda r: r["trade_id"] not in manual and r["trade_id"] not in rebuilt, "manual": lambda r: r["trade_id"] in manual,
-               "rebuilt": lambda r: r["trade_id"] in rebuilt, "all": lambda r: True}
+    by_kind = {"normal": lambda r: r["trade_id"] not in manual and r["trade_id"] not in rebuilt and r["trade_id"] not in unresolved,
+               "manual": lambda r: r["trade_id"] in manual, "rebuilt": lambda r: r["trade_id"] in rebuilt,
+               "unresolved": lambda r: r["trade_id"] in unresolved, "all": lambda r: True}  # an exit after UNRESOLVED_EXIT: its own category (Phase 3.2)
     if kind not in by_kind:
         raise ValueError(f"kind is one of {', '.join(by_kind)}")
-    drop = set(leaks) | set(no_snap) | (set(gaps) if complete_only else set()) | (set(unverified) if pit_strict else set())
+    drop = set(leaks) | set(no_snap) | (set(gaps) if complete_only else set()) | (set(unverified) if pit_strict else set()) | set(label_unknown)
     other_kind = [r["trade_id"] for r in closed if not by_kind[kind](r)]
     drop |= set(other_kind)
     use = [r for r in closed if r["trade_id"] not in drop]
@@ -496,7 +557,7 @@ def dataset(rows: List[dict], train: float = 0.6, valid: float = 0.2, embargo_da
         p = part_of.get(r["trade_id"])
         if p is None:
             continue
-        outcome_at = r.get("outcome_available_at") or r.get("exit_at")  # its label is known from then (the exit time for a record before the field)
+        outcome_at = lab[r["trade_id"]]  # its label (the outcome's last version) known from then: confirmed when strict (Phase 3.2)
         if nxt.get(p) and outcome_at is not None and day_of(outcome_at) >= nxt[p]:
             purged.append(r["trade_id"])  # its outcome reaches into the next part
             continue
@@ -506,7 +567,8 @@ def dataset(rows: List[dict], train: float = 0.6, valid: float = 0.2, embargo_da
         dec = r.get("decision_at") or r.get("entry_at")
         row = {"trade_id": r["trade_id"], "day": r["day"], "split": p, "source": source, "kind": kind, "entry_at": r.get("entry_at"), "decision_at": dec,
                "m_at": r.get("m_at"), "m_available_at": r.get("m_available_at"), "c_available_at": r.get("c_available_at"),
-               "s_available_at": sh.get("_prior_max_avail"), "outcome_available_at": r.get("outcome_available_at"), "exit_at": r.get("exit_at"),
+               "s_available_at": sh.get("_prior_max_avail"), "outcome_available_at": r.get("outcome_available_at"),
+               "label_available_at": outcome_at, "outcome_version": (_versions(r)[-1].get("v") if _versions(r) else None), "exit_at": r.get("exit_at"),
                "fill_at": r.get("fill_at"), "quote_at": r.get("quote_at"), "exit_decision_at": r.get("exit_decision_at"),
                "exit_fill_at": r.get("exit_fill_at"), "decision_at_source": r.get("decision_at_source"), "pit": pit[r["trade_id"]], "pit_features": fp,
                "version_id": r.get("version_id"), "book_id": r.get("book_id"), "market_complete": r.get("market_complete"),
@@ -540,13 +602,16 @@ def dataset(rows: List[dict], train: float = 0.6, valid: float = 0.2, embargo_da
                        for p, ds in parts.items()},
             "folds": fold_info, "embargo_days": embargo_days, "embargoed_days": left_out, "purged": purged, "late": late,
             "left_out": {"snapshot_after_decision": leaks, "no_snapshot": no_snap, **({"market_incomplete": gaps} if complete_only else {}),
-                         **({"pit_unverified_v1": unverified} if pit_strict else {}), f"not_{kind}": other_kind},
+                         **({"pit_unverified_v1": unverified, "label_availability_unknown": label_unknown} if pit_strict else {}),
+                         f"not_{kind}": other_kind},
             "pit": {"verified": sum(1 for x in out_rows if x["pit"] == "verified"), "unverified_v1": sum(1 for x in out_rows if x["pit"] == "unverified_v1"),
                     "rows_with_a_group_left_empty": nulled, "strict": pit_strict,
                     "rule": "each feature group must have been available at or before the row's decision (decision_at): the market snapshot "
                             "(available_at), the contracts' chains (c_available_at), the same strategy version's earlier exits (s_available_at); "
                             "a group read later is left empty. A v1 snapshot (written before available_at existed) is unverified and left out "
-                            f"with pit_strict (else it must have begun {LEGACY_PIT_MARGIN_S:.0f} s before). Labels are known at outcome_available_at"},
+                            f"with pit_strict (else it must have begun {LEGACY_PIT_MARGIN_S:.0f} s before). A label is known at label_available_at: the "
+                            "confirmed availability of the outcome version it is from (a later correction is a new version); with pit_strict a row "
+                            "whose label availability is not confirmed is left out, never given its exit time"},
             "market_incomplete": gaps, "independence": overlap([r for r in use if r["trade_id"] in part_of]),
             "sessions": n, "status": "ok" if enough else "INSUFFICIENT DATA",
             "why": None if enough else f"{n} sessions and {len(out_rows)} trades recorded; research needs at least {NEED_DAYS} sessions and {NEED_TRADES} trades",
@@ -587,7 +652,7 @@ def _walk_forward(rows: List[dict], k: int, embargo_days: int) -> List[dict]:
                 r["folds"][str(i)] = "test"
                 n_te += 1
             elif r["day"] in tr_days:
-                oa = r.get("outcome_available_at") or r.get("exit_at")  # the exit time for a record from before the field
+                oa = r.get("label_available_at") if "label_available_at" in r else (r.get("outcome_available_at") or r.get("exit_at"))  # the label's own availability (Phase 3.2)
                 if oa is not None and day_of(oa) >= start:
                     r["folds"][str(i)] = None
                     purged += 1

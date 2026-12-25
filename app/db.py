@@ -455,9 +455,10 @@ class MarketEvent(Base):
 
 
 class DashboardUser(Base):
-    """A person who signs in to the dashboard (app/sessions.py, app/routes/users.py). The admin is not stored here: it
-    is the server's ADMIN_USERNAME / ADMIN_PASSWORD, and it alone adds, edits, switches on/off and deletes these users.
-    Only an active user can sign in."""
+    """A person who signs in to the dashboard (app/sessions.py, app/routes/users.py). One of them is the admin (role
+    "admin"): made the first time from the server's ADMIN_USERNAME / ADMIN_PASSWORD, then changed only by the admin
+    itself (Account in the dashboard, PUT /auth/me). It alone adds, edits, switches on/off and deletes the other users
+    (role "user", or missing in older documents). Only an active user can sign in."""
 
     __tablename__ = "dashboard_users"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -466,7 +467,9 @@ class DashboardUser(Base):
     password_hash: Mapped[str] = mapped_column(String(300))  # pbkdf2_sha256$iterations$salt$hash
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     session_version: Mapped[int] = mapped_column(Integer, default=1)  # +1 signs the user out of every browser
+    role: Mapped[Optional[str]] = mapped_column(String(10), nullable=True, default="user")  # admin | user (None = user)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    password_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 

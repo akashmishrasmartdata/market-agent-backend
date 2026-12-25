@@ -104,21 +104,53 @@ def _norm_reason(reason: Any) -> str:
     return re.sub(r"-?\d+(?:[.,]\d+)*", "#", str(reason or ""))[:90]
 
 
+OUTCOME_KEYS = ("net", "gross", "charges", "result", "exit_at", "exit_reason", "exit_kind", "manual", "unresolved_exit", "incomplete")
+
+
+def _outcome_of(d: dict) -> dict:
+    o = {k: d.get(k) for k in OUTCOME_KEYS}
+    o["rebuilt"] = bool(d.get("rebuilt"))
+    return o
+
+
+def _same_outcome(a: dict, b: dict) -> bool:
+    def norm(v: Any) -> Any:
+        return round(float(v), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+
+    return all(norm(a.get(k)) == norm(b.get(k)) for k in (*OUTCOME_KEYS, "rebuilt"))
+
+
 def _persist_times(new: dict, cur: Optional[dict]) -> None:
-    """persisted_at: when this version of the trade is written; first_persisted_at: its first record. outcome_available_at:
-    when its result was first in the database (the first write of it closed), kept by every later write: a model can use
-    a trade's outcome only from then on (a trade rebuilt from a book after an outage becomes available late, when it is
-    rebuilt; analytics.strategy_history). A record closed before this field existed has none (unknown: left out)."""
+    """persisted_at: when this version of the trade is written; first_persisted_at: its first record.
+
+    outcome_versions (Phase 3.2): each distinct outcome a closed write gave the trade (its net, charges, exit, result and
+    the manual / rebuilt / unresolved / incomplete marks) is a version "1", "2", ... with written_at (when handed to the
+    database) and available_at, stamped only after the write is confirmed (_confirm_outcomes; None until then: never
+    assumed). A correction (a reconciliation with the book, a rebuilt record) adds a version, the earlier one kept as
+    what was known until then (analytics.outcome_known). A record closed before versions existed gets its old outcome
+    as version 1, marked legacy (its availability stamped before its commit: not confirmed).
+    outcome_available_at: version 1's confirmed availability (the first time the trade's result was in the database)."""
     now = round(time.time(), 3)
     new["persisted_at"] = now
     new["first_persisted_at"] = (cur or {}).get("first_persisted_at") or (cur or {}).get("persisted_at") or now
+    vs = copy.deepcopy((cur or {}).get("outcome_versions") or {})
     if new.get("open") is False and new.get("net") is not None:
-        if cur and cur.get("open") is False and cur.get("net") is not None:
-            new["outcome_available_at"] = cur.get("outcome_available_at")  # known since its first closed write (None: before the field)
-        else:
-            new["outcome_available_at"] = now
+        if not vs and cur and cur.get("open") is False and cur.get("net") is not None:
+            vs["1"] = {"v": 1, **_outcome_of(cur), "written_at": cur.get("persisted_at"), "available_at": cur.get("outcome_available_at"),
+                       "legacy": True}
+        o = _outcome_of(new)
+        last = vs[max(vs, key=int)] if vs else None
+        if last is None or not _same_outcome(last, o):
+            n = int(last["v"]) + 1 if last else 1
+            fresh = new.get("corrected") and (new.get("corrected") or {}).get("at") != ((cur or {}).get("corrected") or {}).get("at")
+            vs[str(n)] = {"v": n, **o, "written_at": now, "available_at": None, **({"corrected": True} if fresh and last else {})}
+        new["outcome_available_at"] = vs["1"].get("available_at") if not vs["1"].get("legacy") else (cur or {}).get("outcome_available_at")
     else:
         new["outcome_available_at"] = None
+    if vs:
+        new["outcome_versions"] = vs
+    else:
+        new.pop("outcome_versions", None)
 
 
 NOCHANGE = object()  # a merge function's answer: the stored record already holds it (nothing written, not counted as stale)
@@ -162,7 +194,7 @@ class Recorder:
         self.status: Dict[str, Any] = {"running": False, "loops": 0, "last_at": None, "last_error": None, "errors": 0, "lease": None,
                                        "snapshots": 0, "written": 0, "dropped": 0, "queue": 0, "raw": "on", "storage": None, "note": None,
                                        "pushed": 0, "outage_since": None, "storage_full": False, "spooled": 0, "from_spool": 0, "lost_known": 0,
-                                       "rebuilt": 0, "gaps_today": 0, "last_snapshot_at": None, "spilled": 0, "stale_skipped": 0}
+                                       "rebuilt": 0, "corrected": 0, "gaps_today": 0, "last_snapshot_at": None, "spilled": 0, "stale_skipped": 0}
         self.wal = D.WAL(self.cfg.spool_dir, self.owner) if self.cfg.spool_dir else None  # the write-ahead log (durable.py)
         self._seq = 0  # the last WAL sequence of this run
         self._rev_last = 0  # the last record revision given (strictly increasing in a run)
@@ -1001,8 +1033,11 @@ class Recorder:
     async def reconcile(self, now: float, days: int = 3) -> List[str]:
         """Every trade and open position of the trial's books (the last `days`) against strategy_trade_history: one
         that is not there, or there still open though its book closed it, is written again from the book, marked
-        `rebuilt` with what could not be rebuilt. Only on the instance whose trial holds the books' lease, and only for
-        a change older than a minute (its own record may still be on its way). Returns the trades rebuilt."""
+        `rebuilt` with what could not be rebuilt. A closed record whose figures differ from its book (net, gross,
+        charges, a leg's entry or exit: records.figures_differ; Phase 3.2) is written again from the book, marked
+        `corrected` (its earlier figures stay as an earlier outcome version). Only on the instance whose trial holds the
+        books' lease, and only for a change older than a minute (its own record may still be on its way). Returns the
+        trades rebuilt or corrected."""
         t = self.trial
         # the trial's books' lease (in market hours), or this recorder's own lease (after the close the trial takes none):
         # a trade is only ever written again from the book this server holds, under its stable id
@@ -1024,14 +1059,30 @@ class Recorder:
             if not want:
                 return []
             queued = {it[2].get("_id") for it in self._q if it[1] == "strategy_trade_history" and it[0] == "trade" and isinstance(it[2], dict)}
-            have = {d["_id"]: d for d in await self.store.find("strategy_trade_history", {"_id": {"$in": list(want)}}, fields=("open",))}
+            have = {d["_id"]: d for d in await self.store.find("strategy_trade_history", {"_id": {"$in": list(want)}},
+                                                               fields=("open", "net", "gross", "charges", "legs"))}
             done: List[str] = []
+            corrected: List[str] = []
             for _id, (sid, tr, open_) in want.items():
                 cur = have.get(_id)
-                if _id in queued or (cur is not None and (open_ or cur.get("open") is False)):
+                if _id in queued:
+                    continue
+                if cur is not None and not open_ and cur.get("open") is False:
+                    diffs = R.figures_differ(tr, cur)
+                    if diffs:
+                        self._correct(sid, tr, diffs, now)
+                        corrected.append(_id)
+                    continue
+                if cur is not None and open_:
                     continue
                 self._rebuild(sid, tr, open_, cur is not None, now)
                 done.append(_id)
+            if corrected:
+                self.status["corrected"] += len(corrected)
+                self._push("put", "data_quality_events", {"_id": f"dq:corrected:{int(now * 1000)}", "day": S.day_of(now), "at": now,
+                                                          "time": S.ist(now).strftime("%H:%M:%S"), "kind": "corrected",
+                                                          "text": f"{len(corrected)} trade records written again from the trial's books (their prices, charges "
+                                                          "or P&L differed): " + ", ".join(corrected)[:400], "data": {"trades": corrected}})
             if done:
                 self.status["rebuilt"] += len(done)
                 # a day already closed whose trades were missing: its numbers are done again (catch_up / the next look)
@@ -1047,10 +1098,23 @@ class Recorder:
                 self._push("put", "data_quality_events", {"_id": f"dq:rebuilt:{int(now * 1000)}", "day": S.day_of(now), "at": now, "time": S.ist(now).strftime("%H:%M:%S"),
                                                           "kind": "rebuilt", "text": f"{len(done)} trade records rebuilt from the trial's books (they were not in the "
                                                           "database, or not as closed): " + ", ".join(done)[:400], "data": {"trades": done}})
-            return done
+            return done + corrected
         except Exception as exc:  # noqa: BLE001
             self._note_error("reconcile", exc)
             return []
+
+    def _correct(self, sid: str, tr: dict, diffs: List[dict], now: float) -> None:
+        """A closed trade's record written again from its book (the source of truth), marked `corrected` with the
+        figures that differed: not `rebuilt` (its references, marks and snapshots are kept by the merge); its earlier
+        figures stay as an earlier outcome version (recorder._persist_times), never used after the correction."""
+        t = self.trial
+        s = t.strats.get(sid)
+        book = t.book_id(sid) if hasattr(t, "book_id") else None
+        doc = R.trade_doc(s, sid, tr, False, book, self._engine_version(), {})
+        doc["corrected"] = {"at": now, "by": self.owner, "fields": [d["field"] for d in diffs], "differed": diffs[:20],
+                            "why": "the record's figures differed from the trial's own book; written again from the book"}
+        self._push("trade", "strategy_trade_history", doc)
+        self._push("legs_close", "trade_legs", R.leg_docs(tr["id"], sid, tr))
 
     def _rebuild(self, sid: str, tr: dict, open_: bool, had_open: bool, now: float) -> None:
         t = self.trial
@@ -1217,20 +1281,23 @@ class Recorder:
             return
         want = min(self._spill_n, max(1, D.REFILL_AT // 2))
         try:
-            recs = await asyncio.to_thread(self.wal.read_from, self._spill_from, want)
+            recs, gone = await asyncio.to_thread(self.wal.read_back, self._spill_from, want)
         except Exception as exc:  # noqa: BLE001
             self._note_error("wal read", exc)
             return
         got = {r.seq: r for r in recs}
-        lost = 0
+        lost = done = 0
         for s_ in range(self._spill_from, self._spill_from + want):
             r = got.get(s_)
             if r is None:
-                lost += 1
-                continue
-            self._q.append((*r.item[:4], s_))
-        self._spill_from += want
-        self._spill_n -= want
+                if s_ not in gone:  # Phase 3.2: not on the disk yet nor known lost (its line on its way): read again later, never skipped
+                    break
+                lost += 1  # the WAL had no room for it (counted there): lost unless written meanwhile
+            else:
+                self._q.append((*r.item[:4], s_))
+            done += 1
+        self._spill_from += done
+        self._spill_n -= done
         if self._spill_n <= 0:
             self._spill_n, self._spill_from = 0, None
         if lost:
@@ -1318,26 +1385,32 @@ class Recorder:
             async def merged_trade(cur: Optional[dict]) -> Optional[dict]:
                 if cur is not None and (_older(doc, cur) or (doc.get("open") and cur.get("open") is False)):
                     return None  # an older revision than the stored one (a late retry, a log replayed), or an open record over a closed one
-                new = await self._trade_merged(dict(doc), dict(cur or {}))
+                mine = copy.deepcopy(doc)
+                frev = R.revision_kept(mine, cur, doc.get("_rev"))  # fields merged after this record was made stay (Phase 3.2)
+                new = await self._trade_merged(mine, dict(cur or {}))
                 new["_trev"] = doc.get("_rev")
-                if cur and cur.get("_frev"):
-                    new["_frev"] = cur["_frev"]
+                if frev:
+                    new["_frev"] = frev
                 _persist_times(new, cur)
                 return new
 
             await self._merge_write(coll, doc, merged_trade)
+            await self._confirm_outcomes(coll, doc["_id"])
         elif op == "shadow_trade":  # a hypothetical trade (shadow.py): its references and extremes kept, as for a paper trade
             async def merged_shadow(cur: Optional[dict]) -> Optional[dict]:
                 if cur is not None and (_older(doc, cur) or (doc.get("open") and cur.get("open") is False)):
                     return None
-                new = await self._shadow_merged(dict(doc), dict(cur or {}))
+                mine = copy.deepcopy(doc)
+                frev = R.revision_kept(mine, cur, doc.get("_rev"))
+                new = await self._shadow_merged(mine, dict(cur or {}))
                 new["_trev"] = doc.get("_rev")
-                if cur and cur.get("_frev"):
-                    new["_frev"] = cur["_frev"]
+                if frev:
+                    new["_frev"] = frev
                 _persist_times(new, cur)
                 return new
 
             await self._merge_write(coll, doc, merged_shadow)
+            await self._confirm_outcomes(coll, doc["_id"])
         elif op == "legs_close":
             have = {d["_id"]: d for d in await st.find(coll, {"trade_id": doc[0]["trade_id"]})} if doc else {}
             for d in doc:
@@ -1371,6 +1444,42 @@ class Recorder:
                 return
         raise RuntimeError(f"{coll} {doc['_id']}: changed by another writer at every try")
 
+    async def _confirm_outcomes(self, coll: str, _id: str) -> None:
+        """The outcome versions written and not yet confirmed get their availability: the time now, after the write that
+        holds them was committed (Phase 3.2: it was stamped before the write, so a crash or a failed write left a time at
+        which the outcome was in no database). A version whose confirmation is lost (a crash right after the commit)
+        stays unconfirmed (strict datasets leave it out) until the next write of the trade or the day's close confirms
+        it, later than it was: never earlier."""
+        async def stamp(cur: Optional[dict]) -> Any:
+            vs = (cur or {}).get("outcome_versions") or {}
+            pend = [k for k, v in vs.items() if v.get("available_at") is None and not v.get("legacy")]
+            if not pend:
+                return NOCHANGE
+            new = copy.deepcopy(cur)
+            at = math.ceil(time.time() * 1000) / 1000.0
+            for k in pend:
+                new["outcome_versions"][k]["available_at"] = at
+            v1 = new["outcome_versions"].get("1") or {}
+            if new.get("outcome_available_at") is None and not v1.get("legacy") and v1.get("available_at") is not None:
+                new["outcome_available_at"] = v1["available_at"]
+            return new
+
+        try:
+            await self._merge_write(coll, {"_id": _id}, stamp)
+        except Exception as exc:  # noqa: BLE001 - the trade is written; its versions stay unconfirmed (never assumed)
+            self._note_error("outcome confirmation", exc)
+
+    async def confirm_pending_outcomes(self, day: str) -> int:
+        """The day's closed records whose outcome version was written but whose confirmation was lost: confirmed now (a
+        later availability than the real one: never earlier). The count."""
+        n = 0
+        for coll in ("strategy_trade_history", "shadow_trades"):
+            for d in await self.store.find(coll, {"day": day, "open": False}, fields=("outcome_versions",), limit=100000):
+                if any(v.get("available_at") is None and not v.get("legacy") for v in (d.get("outcome_versions") or {}).values()):
+                    await self._confirm_outcomes(coll, d["_id"])
+                    n += 1
+        return n
+
     async def _shadow_merged(self, doc: dict, cur: dict) -> dict:
         if doc.get("open") and cur.get("open") is False:
             return cur  # a closed hypothetical trade is never made open again
@@ -1392,7 +1501,7 @@ class Recorder:
         extremes of both (and the exit's own P&L) with their times; the marks count is the larger."""
         if doc.get("open") and cur.get("open") is False:
             return cur  # a closed trade is never made open again (a late or rebuilt open record)
-        for k in TRADE_KEEP + ("rebuilt",):
+        for k in TRADE_KEEP + ("rebuilt", "corrected"):
             if doc.get(k) is None and cur.get(k) is not None:
                 doc[k] = cur[k]
         if cur.get("signal_at") is not None:
@@ -1897,6 +2006,10 @@ class Recorder:
         if before and not (before.get("data") or {}).get("provisional"):
             return  # done, and final (a provisional one is done again once the records that waited are written)
         await self.reconcile(now)  # a trade the database lacks, from the trial's books, before the day's numbers
+        try:
+            await self.confirm_pending_outcomes(d)  # an outcome version whose confirmation a crash lost (Phase 3.2)
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("outcome confirmation", exc)
         for doc in list(self._signals.values()):  # the signals still being retried: their last attempt (in order, before the reads)
             if doc.get("day") == d:
                 self._push("signal", "strategy_signals", dict(doc))

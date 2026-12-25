@@ -205,8 +205,9 @@ class WAL:
         self._unsynced: "Dict[int, str]" = {}  # record lines written to the OS since the last successful fsync (held again if it fails)
         self._broken = False  # the last write failed: the file is reopened and a fresh line begun before the next one
         self._claims: List[str] = []  # claimed logs held by this run until their records are safe (their claim-alive heartbeat)
+        self._missing: set = set()  # records handed to the WAL that it had no room for (WAL_HELD_MAX): durable only once the database acks them
         self.stats: Dict[str, Any] = {"on": False, "dir": self.dir, "written": 0, "acked": 0, "unacked": 0, "segments": 0, "bytes": 0,
-                                      "errors": 0, "last_error": None, "failed_since": None, "fsync_at": None, "lost": 0, "held": 0}
+                                      "errors": 0, "last_error": None, "failed_since": None, "fsync_at": None, "lost": 0, "held": 0, "missing": 0}
         if not self.dir:
             return
         try:
@@ -230,8 +231,9 @@ class WAL:
 
     @property
     def ok(self) -> bool:
-        """On, its last write succeeded and no record line is held (a record past the memory's room can be kept here)."""
-        return self.on and self.stats["failed_since"] is None and not self._held
+        """On, its last write succeeded, no record line is held and none it had no room for is still outside the
+        database (Phase 3.2: a record past WAL_HELD_MAX keeps it not durable until the database acks it)."""
+        return self.on and self.stats["failed_since"] is None and not self._held and not self._missing
 
     def append(self, seq: int, ev: str, t: float, item: tuple) -> None:
         """Hands the record to the writer thread (serialised here, so the line is the record as it was noted)."""
@@ -250,7 +252,8 @@ class WAL:
     def sync(self, timeout: float = 10.0) -> bool:
         """Waits (in a thread: asyncio.to_thread) until every command so far is handled; True only if every record line
         handed to the WAL so far is written and fsynced (none held because the disk refused it, the fsync succeeded).
-        A claimed log is released only on True (Phase 3.1: it answered True after a failed write before)."""
+        A claimed log is released only on True (Phase 3.1: it answered True after a failed write before). Phase 3.2: a
+        record it had no room for (WAL_HELD_MAX) keeps it False until the database acks that record."""
         if not self.on:
             return False
         done, box = threading.Event(), {"ok": False}
@@ -289,9 +292,23 @@ class WAL:
             out["segments"] = len(self._segs)
             out["claims_held"] = len(self._claims)
         out["held"] = len(self._held)
+        out["missing"] = len(self._missing)
         out["on"] = self.on
         out["durable"] = self.ok
         return out
+
+    def read_back(self, from_seq: int, limit: int) -> Tuple[List[WalRecord], set]:
+        """read_from, plus the record lines still held in memory (the disk refused them: not lost while this process
+        runs), and the sequences in [from_seq, from_seq + limit) the WAL had no room for (lost unless the database has
+        them). A spilled record found in neither is not there yet: the caller waits for it (never counts it lost)."""
+        got = {r.seq: r for r in self.read_from(from_seq, limit)}
+        for seq, (line, _c) in list(self._held.items()):
+            if from_seq <= seq < from_seq + limit and seq not in got:
+                kind, v = _parse(line)
+                if kind == "rec":
+                    got[seq] = v
+        lost = {s for s in list(self._missing) if from_seq <= s < from_seq + limit}
+        return [got[k] for k in sorted(got)], lost
 
     def read_from(self, from_seq: int, limit: int) -> List[WalRecord]:
         """Up to `limit` of this run's records from sequence `from_seq` on, in order (spilled records read back)."""
@@ -460,8 +477,10 @@ class WAL:
         if kind == "rec":
             _, seq, line = cmd
             if len(self._held) >= WAL_HELD_MAX:  # the disk has refused lines for long: this one is not kept in the WAL (it stays in the queue)
+                self._missing.add(seq)  # not durable until the database acks it (sync, close and ok say so; a claim is kept)
                 with self._lock:
                     self.stats["lost"] += 1
+                    self.stats["missing"] = len(self._missing)
                 return True
             self._held[seq] = (line, False)  # held until written, in order behind any line the disk refused before
             with self._lock:
@@ -472,8 +491,10 @@ class WAL:
             for s_ in seqs:  # in the database already: a held line of it need not be written (or fsynced) any more
                 self._held.pop(s_, None)
                 self._unsynced.pop(s_, None)
+                self._missing.discard(s_)
             with self._lock:
                 self.stats["held"] = len(self._held)
+                self.stats["missing"] = len(self._missing)
                 if not self._held and self.stats["failed_since"] is not None and not self._broken:
                     self.stats["failed_since"] = None
             self._write_line(json.dumps({"a": seqs}, separators=(",", ":")))
@@ -498,7 +519,7 @@ class WAL:
                     self._broken = False
             if self._f is not None:
                 self._fsync()
-            box["ok"] = drained and not self._held and not self._unsynced and self._f is not None
+            box["ok"] = drained and not self._held and not self._unsynced and not self._missing and self._f is not None
             done.set()
         elif kind == "close":
             _, clean, done, box = cmd
@@ -507,7 +528,7 @@ class WAL:
                 self._fsync()
                 self._f.close()
                 self._f = None
-            box["ok"] = drained and not self._held
+            box["ok"] = drained and not self._held and not self._missing
             if clean:
                 self._touch("closed")
             with self._lock:

@@ -7,7 +7,7 @@ backtesting and recommendation. Numbers come from code and models, never from th
 
   GET  /health                                 open: is it up, the database, the ML server's finance models, the LLM
   POST /auth/login | /auth/refresh             open: dashboard sign-in (static-site frontend): access + refresh tokens
-  CRUD /v1/admin/users                         the dashboard's users; the admin only (ADMIN_USERNAME / ADMIN_PASSWORD)
+  CRUD /v1/admin/users                         the dashboard's users; the admin only (the admin account, made once from ADMIN_USERNAME / ADMIN_PASSWORD)
   GET  /v1/models | /v1/skills                 the finance models (ML server) | the skills by specialist agent
   POST /v1/agents/design                       the builder: requirement -> R1..Rn, design, schedules, questions
   CRUD /v1/agents, /v1/agents/{id}/schedules   agents and their schedules (POST /v1/schedules/{id}/run runs one now)

@@ -404,6 +404,7 @@ class Trader:
         self.data_error: Optional[str] = None
         self.day_symbols: Dict[str, set] = {}
         self._unpriced: set = set()  # closed trades whose exit price waits for the 1-minute bars (gaps.py)
+        self._stale_saves: set = set()  # positions whose save found their record no longer open (logged once each: _persist)
         self._reprice_at = 0.0
         self.killed = bool(self.state.get("killed"))
         self.decisions: deque = deque(maxlen=300)
@@ -507,9 +508,62 @@ class Trader:
             self.positions[t.id] = pos_from_row(t, defs.get(t.strategy_id))
         if not self.replay:
             await self.swing.load()
+        await self._restore_risk()  # before a rebase: the owner's resume applies to the day's full count
         if self.state.pop("rebase_limits", False):  # resumed while it was stopped
             self._rebase_limits()
         await self.relearn()
+
+    async def _restore_risk(self) -> None:
+        """After a restart: the day's risk state checked against the trade records, never looser than the state saved.
+        The state is saved a moment after each change (_save, a background write); a process that died in between (a
+        closed trade or a new entry written to the database, the state with it not saved yet) would otherwise start
+        again with a loss in a row, a stock's cool-down or one of the day's trades missing. Each becomes the stricter of
+        the saved value and the records': losses in a row (today's closed intraday trades in exit order, since the
+        owner's last resume reset the count: state['streak_from']), each stock's last losing exit, today's entries.
+        Realized P&L is summed from the records already (load). No limit or rule changes. A state saved on another day
+        is left alone: _roll_day starts the new day from nothing."""
+        today = ist_date(self.view.now())
+        if self.state.get("day") != today.isoformat():
+            return
+        start = datetime(today.year, today.month, today.day, tzinfo=IST).astimezone(timezone.utc)
+        end = start + timedelta(days=1)
+        T = db.TradingTrade
+        mine = (T.agent_id == self.agent_id, T.mode == self.mode, T.timeframe != "1d")  # the intraday book (swing has its own)
+        async with db.sessions()() as s:
+            closed = (await s.execute(select(T).where(*mine, T.status == "closed", T.exit_time >= start, T.exit_time < end)
+                                      .order_by(T.exit_time))).scalars().all()
+            entries = int((await s.execute(select(func.count()).select_from(T).where(*mine, T.entry_time >= start, T.entry_time < end))).scalar_one() or 0)
+        since = self.state.get("streak_from")
+        run, last = 0, {}
+        for t in closed:
+            at = db.aware(t.exit_time).timestamp()
+            loss = float(t.net or 0.0) < 0
+            if since is None or at > float(since):
+                run = run + 1 if loss else 0  # as _book_close counts them: a loss adds one, anything else starts again
+            if loss:
+                last[t.underlying] = max(last.get(t.underlying, 0.0), at)
+        old_run, old_n = int(self.state.get("consecutive_losses") or 0), int(self.state.get("trades_today") or 0)
+        old_last = {k: float(v) for k, v in (self.state.get("last_loss_at") or {}).items()}
+        new_last = dict(old_last)
+        for u, at in last.items():
+            new_last[u] = max(at, old_last.get(u, 0.0))
+        changes = []
+        if run > old_run:
+            changes.append(f"losses in a row {old_run} → {run}")
+        for u in sorted(u for u in new_last if new_last[u] != old_last.get(u)):
+            changes.append(f"last loss in {u} at {datetime.fromtimestamp(new_last[u], IST).strftime('%H:%M')}")
+        if entries > old_n:
+            changes.append(f"trades today {old_n} → {entries}")
+        if not changes:
+            return
+        self.state["consecutive_losses"] = max(old_run, run)
+        self.state["last_loss_at"] = new_last
+        self.state["trades_today"] = max(old_n, entries)
+        logger.warning("trader %s: risk state restored from the trade records after a restart: %s", self.agent_id[:8], "; ".join(changes))
+        self.counts["risk state restored"] += 1
+        await self.event("risk", "After the restart the day's risk state was put right from the trade records (the state saved last had missed "
+                         "them): " + "; ".join(changes) + ". The limits apply to these counts.")
+        self._save(force=True)
 
     async def relearn(self) -> None:
         self._samples = await store.samples()
@@ -655,6 +709,7 @@ class Trader:
             self.state["peak_equity"] = b.equity
         if b.consecutive_losses >= r.max_consecutive_losses:
             self.state["consecutive_losses"] = 0
+            self.state["streak_from"] = self.view.now()  # a restart's check against the records counts losses in a row from here (_restore_risk)
 
     def apply_config(self, cfg: TraderConfig) -> None:
         """New settings on a running trader. A different capital moves the day's start and the peak with it,
@@ -730,7 +785,7 @@ class Trader:
         self.state.update({
             "day": day.isoformat(), "day_start_equity": eq, "trades_today": 0, "consecutive_losses": 0, "last_loss_at": {},
             "suspended": self.state.get("suspended") if sticky else None, "outlook": None, "done": {}, "llm": {"day": day.isoformat(), "calls": 0},
-            "in_session": False, "loss_from": None,
+            "in_session": False, "loss_from": None, "streak_from": None,
         })
         self.state.setdefault("peak_equity", eq)
         self._seen.clear()
@@ -2602,15 +2657,24 @@ class Trader:
 
     # --- open positions ----------------------------------------------------------------------------------------------
 
-    async def _persist(self, p: Pos, **fields) -> None:
+    async def _persist(self, p: Pos, **fields) -> bool:
+        """Saves an open position's changed fields and its track, only while its record is still open: one conditional
+        update (WHERE id AND status='open', as _write_closed), so a save never writes over a record another process
+        closed meanwhile (its close id, exit, figures, quantity, stop, track): no read before it that a close could slip
+        past. False when the record is no longer open (or is gone): nothing is written, the log says so once a position,
+        it is counted, and nothing raises (monitoring goes on; the reconcile lets the position go, closing() books an
+        exit decided here). A database failure still raises, as before (the callers keep the position and retry)."""
         async with db.sessions()() as s:
-            t = await s.get(db.TradingTrade, p.id)
-            if t is None or t.status != "open":
-                return  # closed meanwhile (by another process): its record is never rewritten from here
-            for k, v in fields.items():
-                setattr(t, k, v)
-            t.track = store.clean(p.track)
-            await s.commit()
+            res = await s.execute(update(db.TradingTrade).where(db.TradingTrade.id == p.id, db.TradingTrade.status == "open")
+                                  .values(**fields, track=store.clean(p.track)))
+        if res.rowcount == 1:
+            return True
+        self.counts["save skipped (record not open)"] += 1
+        if p.id not in self._stale_saves:
+            self._stale_saves.add(p.id)
+            logger.warning("trader %s: %s (%s) not saved: its record is no longer open (closed meanwhile, by another process or an exit whose "
+                           "answer was lost); the closed record is left as it is", self.agent_id[:8], p.id, p.symbol)
+        return False
 
     async def monitor(self, now: float, close_ts: float, force: Optional[str] = None) -> None:
         self._monitored_at = time.monotonic()
@@ -2858,13 +2922,14 @@ class Trader:
             rv = dict(row.review or {})
             rv["notes"] = [n for n in (rv.get("notes") or []) if "price pending" not in n] + [hit["note"] + f" (booked at first at ₹{old_price:,.2f}, the last price seen)"]
             async with db.sessions()() as s:
-                t = await s.get(db.TradingTrade, tid)
-                if t is None:
-                    continue
-                t.exit_price, t.exit_time, t.exit_reason = round(price, 4), datetime.fromtimestamp(hit["at"], timezone.utc), hit["reason"]
-                t.gross, t.charges, t.net, t.r = round(gross, 2), round(fees, 2), round(net, 2), round(r, 4)
-                t.track, t.review = store.clean(track), store.clean(rv)
-                await s.commit()
+                res = await s.execute(update(db.TradingTrade).where(*self._as_read(row)).values(
+                    exit_price=round(price, 4), exit_time=datetime.fromtimestamp(hit["at"], timezone.utc), exit_reason=hit["reason"],
+                    gross=round(gross, 2), charges=round(fees, 2), net=round(net, 2), r=round(r, 4), track=store.clean(track), review=store.clean(rv)))
+            if res.rowcount != 1:
+                # The record changed after it was read (priced by another process of this trader, or another write landed):
+                # nothing is written or counted here. It is read again at the next pass, and dropped then if no longer pending.
+                self.counts["reprice skipped (record changed)"] += 1
+                continue
             self._unpriced.discard(tid)
             self.realized += net - old_net
             if sample:
@@ -2882,6 +2947,30 @@ class Trader:
         if done:
             self._save(force=True)
         return done
+
+    @staticmethod
+    def _as_read(row: db.TradingTrade) -> tuple:
+        """The conditions of a closed trade's record exactly as it was read: still closed, the same exit price and
+        result, and no write since (updated_at changes with every write, to the millisecond). An update with them is a
+        compare-and-swap: it writes only when nothing else wrote the record in between."""
+        T = db.TradingTrade
+        return (T.id == row.id, T.status == "closed", T.exit_price == row.exit_price, T.net == row.net, T.updated_at == row.updated_at)
+
+    async def _amend_closed(self, row: Optional[db.TradingTrade], change) -> bool:
+        """Adds to a closed trade's record (an after-exit measure, a note) without ever writing over a newer write:
+        change(record as read) gives the fields to write, written only while the record is as read (_as_read); when
+        another write came first the record is read again and the change made again on it (three tries). False when
+        the record is gone, not closed, or kept changing: nothing written."""
+        for _ in range(3):
+            if row is None or row.status != "closed":
+                return False
+            async with db.sessions()() as s:
+                res = await s.execute(update(db.TradingTrade).where(*self._as_read(row)).values(**change(row)))
+                if res.rowcount == 1:
+                    return True
+                row = await s.get(db.TradingTrade, row.id)
+        self.counts["closed trade note skipped (record kept changing)"] += 1
+        return False
 
     async def _patch_day(self, day: date, delta: float) -> None:
         """A day's report written before a trade of it was priced again: its trade figures counted again."""
@@ -4337,29 +4426,31 @@ class Trader:
             rows = (await s.execute(select(db.TradingTrade).where(
                 db.TradingTrade.agent_id == self.agent_id, db.TradingTrade.mode == self.mode, db.TradingTrade.status == "closed",
                 db.TradingTrade.timeframe != "1d", db.TradingTrade.exit_time >= start, db.TradingTrade.exit_time < start + timedelta(days=1)))).scalars().all()
-            rows = [t for t in rows if (t.exit_reason or "").startswith("target") and t.exit_time is not None]
-            if not rows:
-                return 0
-            bars_by: Dict[str, Any] = {}
-            n = 0
-            for t in rows:
-                if t.watch_key not in bars_by:
-                    try:
-                        bars_by[t.watch_key] = await self.view.bars(t.watch_key)
-                    except Exception:  # noqa: BLE001 - those trades get no after-exit measure
-                        bars_by[t.watch_key] = None
-                after = after_exit_r(t, bars_by[t.watch_key])
-                if after is None:
-                    continue
-                n += 1
-                rv = dict(t.review or {})
+        rows = [t for t in rows if (t.exit_reason or "").startswith("target") and t.exit_time is not None]
+        if not rows:
+            return 0
+        bars_by: Dict[str, Any] = {}
+        n = 0
+        for t in rows:
+            if t.watch_key not in bars_by:
+                try:
+                    bars_by[t.watch_key] = await self.view.bars(t.watch_key)
+                except Exception:  # noqa: BLE001 - those trades get no after-exit measure
+                    bars_by[t.watch_key] = None
+            after = after_exit_r(t, bars_by[t.watch_key])
+            if after is None:
+                continue
+
+            def change(rec, after=after) -> dict:  # on the record as it is when written: nothing of a newer write is lost
+                rv = dict(rec.review or {})
                 rv["after_exit_r"] = after
                 lesson = f"The move went on another {after:.1f}R after the target: a trailing exit would have kept more"
                 if after > 1 and lesson not in (rv.get("lessons") or []):
                     rv["lessons"] = list(rv.get("lessons") or []) + [lesson]
-                t.review = store.clean(rv)
-                t.track = {**dict(t.track or {}), "after_exit_r": after}
-            await s.commit()
+                return {"review": store.clean(rv), "track": store.clean({**dict(rec.track or {}), "after_exit_r": after})}
+
+            if await self._amend_closed(t, change):
+                n += 1
         return n
 
     async def resolve_shadows(self) -> dict:
@@ -4504,11 +4595,11 @@ class Trader:
         prompt = f"A closed intraday paper trade and its review (computed in code):\n{ {k: sample.get(k) for k in ('side', 'r', 'exit_reason', 'mfe_r', 'mae_r', 'minutes', 'regime')} }\n{rv}\n\nIn two or three plain sentences, explain to the trader what this trade teaches. Use only these facts."
         data = await self._llm("trade note", "You explain trades to an intraday trader. Brief and factual.", prompt, schema)
         if data and data.get("note"):
+            note = str(data["note"])[:800]
             async with db.sessions()() as s:
                 t = await s.get(db.TradingTrade, trade_id)
-                if t is not None:
-                    t.review = {**(t.review or {}), "llm_note": str(data["note"])[:800]}
-                    await s.commit()
+            # only into the closed record as it is when written (a price put right meanwhile, say, is kept)
+            await self._amend_closed(t, lambda rec: {"review": {**(rec.review or {}), "llm_note": note}})
 
     # --- for the dashboard ---------------------------------------------------------------------------------------------
 

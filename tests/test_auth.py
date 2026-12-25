@@ -31,7 +31,12 @@ def login(client, username, password, ip=None):
 
 
 def bearer(r_or_token):
-    token = r_or_token if isinstance(r_or_token, str) else r_or_token.json()["access_token"]
+    if isinstance(r_or_token, str):
+        token = r_or_token
+    elif isinstance(r_or_token, dict):
+        token = r_or_token["access_token"]
+    else:
+        token = r_or_token.json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -106,7 +111,8 @@ def test_edit_name_username_and_password(client):
     # a new name or username keeps the user signed in
     r = client.put(f"/v1/admin/users/{u['id']}", json={"name": "Ravi Kumar", "username": "ravi.k"}, headers=adm)
     assert r.status_code == 200 and r.json()["username"] == "ravi.k" and r.json()["name"] == "Ravi Kumar"
-    assert client.get("/auth/me", headers=bearer(old["access_token"])).json() == {"username": "ravi.k", "name": "Ravi Kumar", "role": "user", "via": "sign-in"}
+    me = client.get("/auth/me", headers=bearer(old["access_token"])).json()
+    assert {k: v for k, v in me.items() if k != "account"} == {"username": "ravi.k", "name": "Ravi Kumar", "role": "user", "via": "sign-in"}
     assert login(client, "ravi", "ravi-pass-1").status_code == 401
     # a new password signs them out everywhere
     client.put(f"/v1/admin/users/{u['id']}", json={"password": "brand-new-pass"}, headers=adm)
@@ -189,16 +195,110 @@ def test_wrong_passwords_bad_tokens_and_the_guard(client):
     assert login(client, "ravi", "ravi-pass-1", ip="5.6.7.8").status_code == 200
 
 
-def test_changing_the_admin_password_or_the_key_signs_out(client, monkeypatch):
+def test_the_admin_is_made_once_and_lives_in_the_database(client, monkeypatch):
+    import os
+
+    from pymongo import MongoClient
+
+    a = login(client, *ADMIN).json()
+    with MongoClient(os.environ["MONGODB_URL"]) as m:
+        docs = list(m[os.environ["MONGODB_DB"]]["dashboard_users"].find({"role": "admin"}))
+    assert len(docs) == 1 and docs[0]["username"] == "boss" and docs[0]["password_hash"].startswith("pbkdf2_sha256$")
+    assert ADMIN[1] not in str(docs[0])
+    # after that the settings are not read again: a new ADMIN_PASSWORD changes nothing, the admin stays signed in
+    monkeypatch.setenv("ADMIN_PASSWORD", "a-new-admin-pass")
+    assert client.get("/auth/me", headers=bearer(a["access_token"])).json()["role"] == "admin"
+    assert login(client, "boss", "a-new-admin-pass").status_code == 401
+    assert login(client, *ADMIN).status_code == 200
+    # the admin is not one of the users the Users page manages
+    adm = bearer(a)
+    assert client.get("/v1/admin/users", headers=adm).json() == {"users": []}
+    admin_id = docs[0]["_id"]
+    r = client.put(f"/v1/admin/users/{admin_id}", json={"active": False}, headers=adm)
+    assert r.status_code == 403 and "Profile page" in r.json()["detail"]
+    assert client.delete(f"/v1/admin/users/{admin_id}", headers=adm).status_code == 403
+    assert login(client, *ADMIN).status_code == 200
+
+
+def test_the_admin_changes_its_password_name_and_username(client):
+    a = login(client, *ADMIN).json()
+    other = login(client, *ADMIN).json()  # another browser
+    h = bearer(a)
+    r = client.put("/auth/me", json={"current_password": "not-it", "new_password": "fresh-admin-pass"}, headers=h)
+    assert r.status_code == 400 and "current password" in r.json()["detail"]
+    assert client.put("/auth/me", json={"current_password": ADMIN[1], "new_password": "short"}, headers=h).status_code == 422
+    r = client.put("/auth/me", json={"current_password": ADMIN[1], "new_password": "fresh-admin-pass"}, headers=h)
+    assert r.status_code == 200, r.text
+    n = r.json()
+    assert n["signed_out_elsewhere"] and n["user"]["role"] == "admin"
+    # this browser carries on with the fresh pair; every other one is signed out
+    assert client.get("/auth/me", headers=bearer(n["access_token"])).json()["role"] == "admin"
+    assert client.get("/auth/me", headers=h).status_code == 401
+    assert client.post("/auth/refresh", json={"refresh_token": other["refresh_token"]}).status_code == 401
+    assert login(client, *ADMIN).status_code == 401
+    assert login(client, "boss", "fresh-admin-pass").status_code == 200
+    # a new name and username keep the sign-in
+    r = client.put("/auth/me", json={"current_password": "fresh-admin-pass", "name": "Akash", "username": "Chief"}, headers=bearer(n["access_token"]))
+    assert r.status_code == 200 and not r.json()["signed_out_elsewhere"]
+    assert r.json()["user"] == {"username": "chief", "name": "Akash", "role": "admin", "via": "sign-in"}
+    assert client.get("/auth/me", headers=bearer(n["access_token"])).json()["username"] == "chief"
+    assert login(client, "chief", "fresh-admin-pass").json()["user"]["name"] == "Akash"
+    # the first username stays reserved for users, and taken names are refused
+    make = lambda u: client.post("/v1/admin/users", json={"username": u, "password": "pass-1234"}, headers=bearer(n["access_token"]))  # noqa: E731
+    assert make("boss").status_code == 409 and make("chief").status_code == 409
+    assert make("meena").status_code == 201
+    assert client.put("/auth/me", json={"current_password": "fresh-admin-pass", "username": "meena"}, headers=bearer(n["access_token"])).status_code == 409
+
+
+def test_a_user_changes_their_own_password_but_not_their_username(client):
+    make_user(client)
+    u = login(client, "ravi", "ravi-pass-1").json()
+    h = bearer(u)
+    r = client.put("/auth/me", json={"current_password": "ravi-pass-1", "username": "ravi2"}, headers=h)
+    assert r.status_code == 403 and "admin" in r.json()["detail"]
+    r = client.put("/auth/me", json={"current_password": "ravi-pass-1", "new_password": "ravi-new-pass", "name": "Ravi K"}, headers=h)
+    assert r.status_code == 200 and r.json()["user"] == {"username": "ravi", "name": "Ravi K", "role": "user", "via": "sign-in"}
+    assert client.get("/v1/agents", headers=bearer(r.json()["access_token"])).status_code == 200
+    assert client.get("/v1/agents", headers=h).status_code == 401
+    assert login(client, "ravi", "ravi-new-pass").status_code == 200
+    # the key is no account
+    r = client.put("/auth/me", json={"current_password": "x"}, headers=KEY)
+    assert r.status_code == 400 and "sign in" in r.json()["detail"]
+    # guessing the current password with a stolen token hits the same guard
+    t = bearer(login(client, "ravi", "ravi-new-pass").json())
+    sessions.guard.reset()
+    for _ in range(sessions.MAX_FAILURES_PER_CLIENT):
+        assert client.put("/auth/me", json={"current_password": "guess", "new_password": "whatever-1"}, headers={**t, "X-Forwarded-For": "9.9.9.9"}).status_code == 400
+    assert client.put("/auth/me", json={"current_password": "ravi-new-pass"}, headers={**t, "X-Forwarded-For": "9.9.9.9"}).status_code == 429
+
+
+def test_a_forgotten_admin_password_is_set_back_with_the_reset_switch(client, monkeypatch):
+    a = login(client, *ADMIN).json()
+    client.put("/auth/me", json={"current_password": ADMIN[1], "new_password": "forgotten-pass"}, headers=bearer(a))
+    n = login(client, "boss", "forgotten-pass").json()
+    monkeypatch.setenv("ADMIN_PASSWORD", "recovered-pass")
+    monkeypatch.setenv("ADMIN_PASSWORD_RESET", "yes")
+    r = login(client, "boss", "recovered-pass")
+    assert r.status_code == 200 and r.json()["user"]["role"] == "admin"
+    assert client.get("/auth/me", headers=bearer(n["access_token"])).status_code == 401  # every old session ended
+    assert login(client, "boss", "forgotten-pass").status_code == 401
+    # once: signing in again does not end the new session
+    fresh = r.json()
+    assert login(client, "boss", "recovered-pass").status_code == 200
+    assert client.get("/auth/me", headers=bearer(fresh["access_token"])).status_code == 200
+    # switched off again, the settings are ignored once more
+    monkeypatch.setenv("ADMIN_PASSWORD_RESET", "")
+    monkeypatch.setenv("ADMIN_PASSWORD", "something-else")
+    assert login(client, "boss", "recovered-pass").status_code == 200
+
+
+def test_changing_the_key_signs_everyone_out(client, monkeypatch):
     a = login(client, *ADMIN).json()
     make_user(client)
     u = login(client, "ravi", "ravi-pass-1").json()
-    monkeypatch.setenv("ADMIN_PASSWORD", "a-new-admin-pass")
-    assert client.get("/auth/me", headers=bearer(a["access_token"])).status_code == 401
-    assert client.post("/auth/refresh", json={"refresh_token": a["refresh_token"]}).status_code == 401
-    assert client.get("/auth/me", headers=bearer(u["access_token"])).status_code == 200  # users are not touched
     monkeypatch.setenv("BACKEND_API_KEY", "another-key")
     assert client.get("/auth/me", headers=bearer(u["access_token"])).status_code == 401
+    assert client.get("/auth/me", headers=bearer(a["access_token"])).status_code == 401
 
 
 def test_no_admin_password_means_no_admin_sign_in(client, monkeypatch):
@@ -246,3 +346,21 @@ def test_cors_lets_the_static_site_read_download_names(monkeypatch, llm, ml):
         assert r.headers.get("access-control-allow-origin") == "https://frontend.example"
         r = c.get("/health", headers={"Origin": "https://frontend.example"})
         assert "content-disposition" in r.headers.get("access-control-expose-headers", "").lower()
+
+
+def test_the_profile_shows_the_signed_in_accounts_details(client):
+    a = login(client, *ADMIN).json()
+    me = client.get("/auth/me", headers=bearer(a)).json()
+    assert me["role"] == "admin" and me["username"] == "boss"
+    acc = me["account"]
+    assert acc["active"] and acc["created_at"] and acc["last_login_at"] and acc["password_changed_at"]
+    assert "password_hash" not in str(me)
+    make_user(client)
+    u = login(client, "ravi", "ravi-pass-1").json()
+    um = client.get("/auth/me", headers=bearer(u)).json()
+    assert um["username"] == "ravi" and um["role"] == "user" and um["account"]["last_login_at"]
+    before = um["account"]["password_changed_at"]
+    n = client.put("/auth/me", json={"current_password": "ravi-pass-1", "new_password": "ravi-pass-2"}, headers=bearer(u)).json()
+    assert client.get("/auth/me", headers=bearer(n)).json()["account"]["password_changed_at"] > before
+    # the key has no account details
+    assert "account" not in client.get("/auth/me", headers=KEY).json()
