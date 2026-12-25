@@ -12,7 +12,7 @@ from typing import List, Optional
 
 from sqlalchemy import func, select
 
-from .. import config, db
+from .. import config, db, upstox_account
 from ..market.upstox import session_open
 from . import store
 from . import strategy as strategies
@@ -103,7 +103,7 @@ async def status(mgr) -> dict:
            "ok" if tr else "off", [f"risk {tr.cfg.risk.risk_per_trade_pct}% a trade, exposure cap {tr.cfg.risk.max_exposure_pct:g}%" if tr else None,
                                    f"correlation ≥ {tr.cfg.risk.correlation_limit} counts, most {tr.cfg.risk.max_correlated}" if tr else None], "/autotrader"),
         _e("execution", "Trade execution", "Market and limit orders, partial exits, modify / cancel, every order recorded and reconciled; paper broker unless every live gate is open",
-           "ok", [f"{n_orders} orders in 24 h ({n_failed} failed or rejected)", f"real orders: {'possible' if config.LIVE_TRADING_ENABLED and config.UPSTOX_TRADING_TOKEN else 'off'}"], "/control?tab=safety"),
+           "ok", [f"{n_orders} orders in 24 h ({n_failed} failed or rejected)", f"real orders: {'possible' if config.LIVE_TRADING_ENABLED and upstox_account.connected() else 'off'}"], "/control?tab=safety"),
         _e("monitoring", "Position monitoring", "Every few seconds: stop, target, trailing stop, scale-out, exit rule, holding limit, 15:20 square-off; swing positions each minute",
            "ok" if tr else "off", [f"{positions} intraday positions, {pending} resting orders, {swing_pos} swing positions"], "/autotrader"),
         _e("learning", "Self-learning", "Each closed trade is reviewed and filed; the learner, the strategy allocation (bandit), the trade-outcome model (champion / challenger with rollback) and proposals learn from them; the optimizer tries a small menu of rule changes each evening, chosen on older sessions and checked on the newest, and undoes one its live trades do worse with",

@@ -7,8 +7,9 @@ backend.
 
 UpstoxBroker: real orders through Upstox's order API (V3 place / modify / cancel on api-hft.upstox.com, order
 details and short-term positions on api.upstox.com/v2). It is used only when ALL of these hold: LIVE_TRADING_ENABLED=1
-in Backend/.env, UPSTOX_TRADING_TOKEN set (the OAuth access token: the Analytics Token is read-only and cannot place
-orders), the trader is switched to the broker in its settings, live trading is allowed for that trader on the Safety
+on the server, Upstox connected (the OAuth access token from "Connect Upstox", app/upstox_account.py, or
+UPSTOX_TRADING_TOKEN; the Analytics Token is read-only and cannot place orders), the dashboard switched to the Real
+account, the trader is switched to the broker in its settings, live trading is allowed for that trader on the Safety
 page (governance.py, typed confirmation), and no kill switch or circuit breaker is on. Upstox also rejects order
 traffic that does not come from the account's registered static IP once the exchange's algo rules are enforced
 (error UDAPI1154), and limits order calls (10 a second for regular algos; HTTP 429 = UDAPI10005).
@@ -23,7 +24,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Union
 
 import httpx
 
@@ -34,8 +35,8 @@ from .scanner import Quote
 
 logger = logging.getLogger("trading.broker")
 
-HFT = "https://api-hft.upstox.com"
-API = "https://api.upstox.com"
+HFT = config.UPSTOX_HFT_BASE
+API = config.UPSTOX_API_BASE
 # Upstox order statuses -> ours (appendix "order status"); anything else = still working.
 DONE = {"complete": "filled", "rejected": "rejected", "cancelled": "cancelled", "cancelled after market order": "cancelled", "not cancelled": "open"}
 PLAIN = {
@@ -43,7 +44,9 @@ PLAIN = {
     "UDAPI100049": "Upstox has restricted order APIs for this account (Upstox says to use 'Uplink Business')",
     "UDAPI10005": "too many order calls: Upstox's rate limit was hit",
     "UDAPI100074": "Upstox's order API is closed now (it is open 5:30 to 24:00 IST)",
+    "UDAPI100050": "Upstox says the sign-in is no longer valid: connect Upstox again on the Real account page",
 }
+SIGNED_OUT = "Upstox is not connected (its sign-in ends every day at 3:30 IST): connect it again on the Real account page"
 
 
 class BrokerError(Exception):
@@ -145,17 +148,30 @@ class UpstoxBroker:
     name = "upstox"
     live = True
 
-    def __init__(self, token: str, transport: Optional[httpx.AsyncBaseTransport] = None, retries: int = 2) -> None:
+    def __init__(self, token: Union[str, Callable[[], str], None] = None, transport: Optional[httpx.AsyncBaseTransport] = None,
+                 retries: int = 2) -> None:
+        """token: the access token, or a function giving the current one; empty = the one "Connect Upstox" keeps
+        (app/upstox_account.py), read on every call, so the next morning's sign-in reaches a broker made the day before."""
         if not config.LIVE_TRADING_ENABLED:
             raise BrokerError(config.PAPER_ONLY_TEXT)
-        if not token:
-            raise BrokerError("no UPSTOX_TRADING_TOKEN in Backend/.env (the OAuth access token; the Analytics Token cannot place orders)")
-        self._token = token
+        if callable(token):
+            self._token_fn: Callable[[], str] = token
+        elif token:
+            self._token_fn = lambda: token
+        else:
+            from .. import upstox_account
+
+            self._token_fn = upstox_account.trading_token
+        if not self._token_fn():
+            raise BrokerError(SIGNED_OUT)
         self._transport = transport
         self.retries = retries
 
     def _client(self, base: str) -> httpx.AsyncClient:
-        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json", "Content-Type": "application/json"}
+        token = self._token_fn()
+        if not token:
+            raise BrokerError(SIGNED_OUT)
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json"}
         return httpx.AsyncClient(base_url=base, headers=headers, timeout=10.0, transport=self._transport)
 
     async def _call(self, base: str, method: str, path: str, *, json: Optional[dict] = None, params: Optional[dict] = None) -> dict:
@@ -169,6 +185,8 @@ class UpstoxBroker:
             else:
                 if r.status_code < 400:
                     return r.json()
+                if r.status_code == 401:
+                    raise BrokerError(SIGNED_OUT, code="UDAPI100050")
                 code, msg = None, r.text[:300]
                 try:
                     errs = r.json().get("errors") or []

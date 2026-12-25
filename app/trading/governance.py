@@ -6,8 +6,11 @@ The safety and governance engine: limits above every trader, permissions, emerge
   circuit breakers     automatic, timed stops on new trades: the Nifty falling (rising) fast, market data going stale,
                        orders failing, a runaway number of entries; "caution" breakers (unusual market activity,
                        the hidden Markov model's turbulent state) only make new trades smaller
-  live permission      real orders need LIVE_TRADING_ENABLED=1, the broker token, the trader set to the broker AND a
-                       permission given here with a typed confirmation (revocable; given per trader)
+  account mode         the dashboard's Demo / Real account switch (typed confirmation to go Real): on Demo nothing new
+                       reaches Upstox, whatever else is set
+  live permission      real orders need LIVE_TRADING_ENABLED=1, Upstox connected (the daily sign-in), the Real account,
+                       the trader set to the broker AND a permission given here with a typed confirmation (revocable;
+                       given per trader)
   audit trail          every control action and change, who asked and what changed (table trading_audit)
 
 Everything here is deterministic code; no model or LLM can loosen a limit or clear a breaker.
@@ -25,7 +28,7 @@ from typing import Deque, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 
-from .. import config, db
+from .. import config, db, upstox_account
 from . import store
 
 logger = logging.getLogger("trading.governance")
@@ -67,6 +70,8 @@ class GovernanceState(BaseModel):
     breakers: Breakers = Field(default_factory=Breakers)
     active: Dict[str, dict] = Field(default_factory=dict)  # name -> {why, until (epoch), scope ("all" or an agent id), kind (halt|caution), at}
     live: Dict[str, dict] = Field(default_factory=dict)  # agent id -> {granted_at, max_order_value, note}
+    account_mode: str = "demo"  # demo | real: the dashboard's switch; Real = the owner's account at Upstox
+    manual_max_order_value: float = 100_000.0  # the most one order placed by hand on the Real account page may be worth
 
 
 class Governance:
@@ -251,7 +256,8 @@ class Governance:
         perm = self.s.live.get(agent_id)
         gates = [
             {"gate": "LIVE_TRADING_ENABLED=1 in Backend/.env", "open": config.LIVE_TRADING_ENABLED},
-            {"gate": "UPSTOX_TRADING_TOKEN in Backend/.env (OAuth access token)", "open": bool(config.UPSTOX_TRADING_TOKEN)},
+            {"gate": "Upstox connected (Connect Upstox on the Real account page, once a day)", "open": upstox_account.connected()},
+            {"gate": "the dashboard is on the Real account (Demo / Real switch)", "open": self.s.account_mode == "real"},
             {"gate": "the trader's broker setting is Upstox", "open": broker_setting == "upstox"},
             {"gate": "live trading allowed for this trader (Safety page)", "open": perm is not None},
             {"gate": "no global kill switch", "open": not self.s.kill_all},
@@ -266,6 +272,48 @@ class Governance:
         self.s.live[agent_id] = {"granted_at": datetime.now(timezone.utc).isoformat(), "max_order_value": max_order_value, "note": note}
         await self.save()
         await self.audit("live_granted", agent_id, f"real orders allowed (most ₹{max_order_value:,.0f} an order)", {"note": note})
+
+    # --- the Demo / Real account switch ---------------------------------------------------------------------------------
+
+    def real_problems(self) -> List[str]:
+        """Why the dashboard cannot be on the Real account now (empty = it can)."""
+        out = []
+        if not config.LIVE_TRADING_ENABLED:
+            out.append("real orders are switched off on this server (LIVE_TRADING_ENABLED=1 is not set)")
+        if not upstox_account.connected():
+            out.append("Upstox is not connected (press Connect Upstox and sign in; it ends every day at 3:30 IST)")
+        if self.s.kill_all:
+            out.append("the global kill switch is on")
+        return out
+
+    def real_on(self) -> bool:
+        """The Real account is chosen AND usable now."""
+        return self.s.account_mode == "real" and not self.real_problems()
+
+    async def set_account_mode(self, mode: str, phrase: str = "", actor: str = "dashboard") -> None:
+        if mode not in ("demo", "real"):
+            raise ValueError("the account is either demo or real")
+        if mode == "real":
+            problems = self.real_problems()
+            if problems:
+                raise ValueError("the Real account cannot be used yet: " + "; ".join(problems))
+            if phrase.strip() != upstox_account.REAL_PHRASE:
+                raise ValueError(f'type exactly "{upstox_account.REAL_PHRASE}" to switch to the real account')
+        if self.s.account_mode == mode:
+            return
+        self.s.account_mode = mode
+        await self.save()
+        who = (upstox_account.session_info() or {}).get("user_id")
+        await self.audit("account_mode", None, "switched to the REAL account" + (f" (Upstox {who})" if who else "") if mode == "real" else "switched to the demo (paper) account",
+                         actor=actor)
+
+    async def set_manual_limit(self, value: float, actor: str = "dashboard") -> None:
+        if not 1_000 <= value <= 10_000_000:
+            raise ValueError("the most an order may be worth is between ₹1,000 and ₹1,00,00,000")
+        if value != self.s.manual_max_order_value:
+            old, self.s.manual_max_order_value = self.s.manual_max_order_value, float(value)
+            await self.save()
+            await self.audit("manual_order_limit", None, f"the most a hand-placed real order may be worth: ₹{old:,.0f} -> ₹{value:,.0f}", actor=actor)
 
     async def revoke_live(self, agent_id: str, actor: str = "dashboard") -> None:
         if self.s.live.pop(agent_id, None) is not None:
@@ -288,5 +336,5 @@ class Governance:
     def snapshot(self) -> dict:
         self._expire(time.time())
         return {**self.s.model_dump(), "live_phrase": LIVE_PHRASE, "live_trading_enabled": config.LIVE_TRADING_ENABLED,
-                "trading_token_set": bool(config.UPSTOX_TRADING_TOKEN), "paper_only": not config.LIVE_TRADING_ENABLED,
+                "trading_token_set": upstox_account.connected(), "paper_only": not config.LIVE_TRADING_ENABLED, "real_on": self.real_on(),
                 "paper_only_text": config.PAPER_ONLY_TEXT if not config.LIVE_TRADING_ENABLED else None}

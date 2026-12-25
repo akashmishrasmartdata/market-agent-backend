@@ -132,6 +132,7 @@ def _live(monkeypatch, tr, fake: FakeUpstox, gates: bool = False) -> None:
         monkeypatch.setattr(app_config, "UPSTOX_TRADING_TOKEN", "tok")
         tr.cfg.execution.broker = "upstox"
         tr.gov.s.live[tr.agent_id] = {"max_order_value": 50_000}
+        tr.gov.s.account_mode = "real"  # the dashboard's Demo / Real switch on Real
 
 
 async def _real_position(tr, fake: FakeUpstox, sid: str, broker: str = "upstox", tid: str = "t-real", stop_status: str = "open", **kw):
@@ -841,7 +842,7 @@ def test_upstox_trades_are_read_into_the_engines_shape():
 
     async def go():
         brk = UpstoxBroker.__new__(UpstoxBroker)  # no gate: the transport is made up, nothing leaves the test
-        brk._token, brk._transport, brk.retries = "tok", httpx.MockTransport(handler), 0
+        brk._token_fn, brk._transport, brk.retries = (lambda: "tok"), httpx.MockTransport(handler), 0
         from datetime import date
 
         return await brk.trades_today(), await brk.trade_history(date(2026, 12, 16))

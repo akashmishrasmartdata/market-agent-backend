@@ -161,7 +161,43 @@ TRADING_ENABLED = _on("TRADING_ENABLED")
 LIVE_TRADING_ENABLED = _strict_on("LIVE_TRADING_ENABLED")
 UPSTOX_TRADING_TOKEN = os.getenv("UPSTOX_TRADING_TOKEN", "").strip() if LIVE_TRADING_ENABLED else ""
 PAPER_ONLY_TEXT = ("Real-money trading is switched off on this server: it trades on paper only. "
-                   "To change that, set LIVE_TRADING_ENABLED=1 and UPSTOX_TRADING_TOKEN in Backend/.env and restart the backend.")
+                   "To change that, set LIVE_TRADING_ENABLED=1 on the server and restart it, then connect Upstox on the Real account page.")
+
+# The owner's real Upstox account (app/upstox_account.py): "Connect Upstox" signs in with Upstox's OAuth once a day
+# (Upstox ends every access token at 3:30 IST). UPSTOX_API_KEY / UPSTOX_API_SECRET come from the owner's app in the
+# Upstox developer console; its redirect URL must be UPSTOX_REDIRECT_URI exactly (default: this server's public
+# address + /v1/account/upstox/callback). Seeing the account needs only the sign-in; an order also needs
+# LIVE_TRADING_ENABLED=1 and the dashboard switched to the Real account. Read on every call so tests can change them.
+def upstox_api_key() -> str:
+    return os.getenv("UPSTOX_API_KEY", "").strip()
+
+
+def upstox_api_secret() -> str:
+    return os.getenv("UPSTOX_API_SECRET", "").strip()
+
+
+def upstox_redirect_uri() -> str:
+    own = os.getenv("UPSTOX_REDIRECT_URI", "").strip()
+    if own:
+        return own
+    base = (os.getenv("PUBLIC_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()).rstrip("/")
+    return f"{base}/v1/account/upstox/callback" if base else ""
+
+
+def frontend_url() -> str:
+    """Where the browser goes back to after the Upstox sign-in: FRONTEND_URL, else the first CORS origin (the static
+    site), else this server itself (when it serves the dashboard)."""
+    own = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    if own:
+        return own
+    origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+    return origins[0].rstrip("/") if origins else ""
+
+
+# Upstox's addresses (the tests and a local fake Upstox point them elsewhere).
+UPSTOX_API_BASE = os.getenv("UPSTOX_API_BASE", "https://api.upstox.com").rstrip("/")
+UPSTOX_HFT_BASE = os.getenv("UPSTOX_HFT_BASE", "https://api-hft.upstox.com").rstrip("/")
+UPSTOX_LOGIN_URL = os.getenv("UPSTOX_LOGIN_URL", "https://api.upstox.com/v2/login/authorization/dialog")
 
 # The single strategy (app/trading/atps.py, the owner's decision of 17 Dec 2026): every trader trades the AI Adaptive Trend
 # Pullback Strategy only, within its risk rules, on paper; the models only validate and the optimiser only proposes.

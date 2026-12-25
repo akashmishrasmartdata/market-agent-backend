@@ -8,6 +8,8 @@ backtesting and recommendation. Numbers come from code and models, never from th
   GET  /health                                 open: is it up, the database, the ML server's finance models, the LLM
   POST /auth/login | /auth/refresh             open: dashboard sign-in (static-site frontend): access + refresh tokens
   CRUD /v1/admin/users                         the dashboard's users; the admin only (the admin account, made once from ADMIN_USERNAME / ADMIN_PASSWORD)
+  /v1/account/...                              the owner's real Upstox account: daily sign-in, Demo / Real switch, funds, holdings,
+                                               positions, orders, trades, orders by hand (app/routes/account.py); the admin only
   GET  /v1/models | /v1/skills                 the finance models (ML server) | the skills by specialist agent
   POST /v1/agents/design                       the builder: requirement -> R1..Rn, design, schedules, questions
   CRUD /v1/agents, /v1/agents/{id}/schedules   agents and their schedules (POST /v1/schedules/{id}/run runs one now)
@@ -40,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 
-from . import config, db, validation
+from . import config, db, upstox_account, validation
 from .alerts import AlertEngine
 from .keep_awake import KeepAwake
 from .agent.defaults import DEFAULT_AGENT, DEFAULT_SCHEDULES
@@ -51,6 +53,7 @@ from .paper import PaperWorker
 from .routes import agents as agents_routes
 from .routes import auth as auth_routes
 from .routes import users as users_routes
+from .routes import account as account_routes
 from .routes import alerts as alerts_routes
 from .routes import events as events_routes
 from .routes import insights as insights_routes
@@ -144,6 +147,7 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await db.init_db()
+        await upstox_account.load()  # today's Upstox sign-in, if it has not ended
         setup = db.database_setup()
         if setup and not setup["existed"]:
             logger.warning("MongoDB database '%s' did not exist: made it now, with %d collections",
@@ -318,6 +322,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
 
     app.include_router(auth_routes.router)
     app.include_router(users_routes.router)
+    app.include_router(account_routes.router)
+    app.include_router(account_routes.public)  # Upstox's sign-in comes back here (no bearer: the signed state proves it)
     app.include_router(agents_routes.router)
     app.include_router(market_routes.router)
     app.include_router(validation_routes.router)
