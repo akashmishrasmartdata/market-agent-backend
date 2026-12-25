@@ -6,6 +6,8 @@ news & sentiment, economic, prediction (the ML server's Kronos, Chronos-2, Light
 backtesting and recommendation. Numbers come from code and models, never from the LLM; paper trading only.
 
   GET  /health                                 open: is it up, the database, the ML server's finance models, the LLM
+  POST /auth/login | /auth/refresh             open: dashboard sign-in (static-site frontend): access + refresh tokens
+  CRUD /v1/admin/users                         the dashboard's users; the admin only (ADMIN_USERNAME / ADMIN_PASSWORD)
   GET  /v1/models | /v1/skills                 the finance models (ML server) | the skills by specialist agent
   POST /v1/agents/design                       the builder: requirement -> R1..Rn, design, schedules, questions
   CRUD /v1/agents, /v1/agents/{id}/schedules   agents and their schedules (POST /v1/schedules/{id}/run runs one now)
@@ -47,6 +49,8 @@ from .market.upstox import UpstoxError
 from .notify import Notifier
 from .paper import PaperWorker
 from .routes import agents as agents_routes
+from .routes import auth as auth_routes
+from .routes import users as users_routes
 from .routes import alerts as alerts_routes
 from .routes import events as events_routes
 from .routes import insights as insights_routes
@@ -203,6 +207,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
 
                     notes = ShadowNotes(intel)
                 shadow = ShadowTrial(feed, trading_store.Cache(), events=services.events, intel=notes)
+                if notes is not None:
+                    notes.trial = shadow  # its books' ids in the shadow signals' ids
                 shadow.start()  # SHADOW mode: hypothetical outcomes in books of their own, apart from every P&L
             if intel is not None:
                 intel.trial = opt_trial
@@ -261,7 +267,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
     trading = TradingManager(services)
     app.state.trading = trading
     if config.CORS_ORIGINS:
-        app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
+        # Content-Disposition: the static-site frontend reads a download's file name from it.
+        app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"], expose_headers=["Content-Disposition"])
 
     @app.exception_handler(UpstoxError)
     async def upstox_down(request: Request, exc: UpstoxError) -> JSONResponse:
@@ -309,6 +316,8 @@ def create_app(services: Optional[Services] = None, run_scheduler: Optional[bool
             "paper_run_watch": app.state.trading.runs.describe(),
         }
 
+    app.include_router(auth_routes.router)
+    app.include_router(users_routes.router)
     app.include_router(agents_routes.router)
     app.include_router(market_routes.router)
     app.include_router(validation_routes.router)

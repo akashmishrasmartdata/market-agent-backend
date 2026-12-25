@@ -454,6 +454,23 @@ class MarketEvent(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 
+class DashboardUser(Base):
+    """A person who signs in to the dashboard (app/sessions.py, app/routes/users.py). The admin is not stored here: it
+    is the server's ADMIN_USERNAME / ADMIN_PASSWORD, and it alone adds, edits, switches on/off and deletes these users.
+    Only an active user can sign in."""
+
+    __tablename__ = "dashboard_users"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    username: Mapped[str] = mapped_column(String(40), unique=True)  # lower case
+    name: Mapped[str] = mapped_column(String(100), default="")
+    password_hash: Mapped[str] = mapped_column(String(300))  # pbkdf2_sha256$iterations$salt$hash
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    session_version: Mapped[int] = mapped_column(Integer, default=1)  # +1 signs the user out of every browser
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
 _mongo = None
 
 

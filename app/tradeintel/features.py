@@ -332,31 +332,47 @@ def retro_day(rows: Sequence[list], day: str, breadth_close: Optional[float] = N
             "efficiency": er, "structure": st["class"], "realized_vol_pct": rv, "breadth_close": breadth_close}
 
 
-def contract_features(chains: List[dict], legs: Sequence[dict], at: float) -> List[dict]:
+def contract_features(chains: List[dict], legs: Sequence[dict], at: float, expiry: Optional[str] = None) -> List[dict]:
     """Each leg's own contract before the entry, from the near-the-money chains recorded at or before `at`: its premium
-    5 and 15 minutes earlier and its bid-ask spread then and at the entry's minute (point in time)."""
-    def look(c: dict, strike, side: str) -> Optional[dict]:
-        ks = c.get("strikes") or []
-        if strike not in ks:
+    5 and 15 minutes earlier and its bid-ask spread then and at the entry's minute (point in time). With `expiry` (the
+    trade's) a chain of another expiry is never used, and a leg with an instrument key is matched by that key (the same
+    strike and type of another expiry is another contract); a chain without its expiry is then not used at all."""
+    def look(c: dict, leg: dict, strike, side: str) -> Optional[dict]:
+        if expiry is not None and c.get("expiry") != expiry:
             return None
-        i = ks.index(strike)
+        ks = c.get("strikes") or []
+        keys = (c.get("keys") or {}).get(side) or []
+        k = leg.get("key")
+        if k and keys:
+            if k not in keys:
+                return None
+            i = keys.index(k)
+        elif strike in ks:
+            i = ks.index(strike)
+        else:
+            return None
         s = c.get(side) or {}
         g = lambda f: (s.get(f) or [None] * len(ks))[i]  # noqa: E731
         bid, ask, ltp = _num(g("bid")), _num(g("ask")), _num(g("ltp"))
         mid = (bid + ask) / 2 if bid and ask and ask >= bid else None
         return {"ltp": ltp, "mid": _r(mid), "spread_pct": round(100.0 * (ask - bid) / mid, 4) if mid else None}
 
-    known = sorted((c for c in chains if c.get("at") is not None and c["at"] <= at + 0.5), key=lambda c: c["at"])
+    known = sorted((c for c in chains if c.get("at") is not None and c["at"] <= at), key=lambda c: c["at"])
     out = []
     for l in legs:
         strike, side = l.get("strike"), str(l.get("type") or "").lower()
-        row: Dict[str, Any] = {"symbol": l.get("symbol"), "strike": strike, "type": side.upper() or None}
-        now_c = next((c for c in reversed(known) if at - c["at"] <= 120), None)
-        cur = look(now_c, strike, side) if now_c else None
+        row: Dict[str, Any] = {"symbol": l.get("symbol"), "strike": strike, "type": side.upper() or None, "expiry": expiry, "key": l.get("key")}
+        mine = [c for c in known if expiry is None or c.get("expiry") == expiry]
+        now_c = next((c for c in reversed(mine) if at - c["at"] <= 120), None)
+        cur = look(now_c, l, strike, side) if now_c else None
         row["chain_at"] = now_c["at"] if now_c else None
+        row["matched_by"] = None if cur is None else ("instrument key" if l.get("key") and (now_c.get("keys") or {}).get(side) else "expiry, strike and type" if expiry else "strike and type")
+        if cur is None:
+            row["missing_reason"] = ("no chain of this expiry was recorded before the entry (the recorder keeps the nearest expiry's chain every minute)"
+                                     if not mine else "this contract is not in the recorded near-the-money chain")
         for m in (5, 15):
-            b = next((c for c in reversed(known) if c["at"] <= at - m * 60 + 30), None)
-            prev = look(b, strike, side) if b is not None and at - b["at"] <= m * 60 + 150 else None
+            b = next((c for c in reversed(mine) if c["at"] <= at - m * 60 + 30), None)
+            prev = look(b, l, strike, side) if b is not None and at - b["at"] <= m * 60 + 150 else None
             p0, p1 = (cur or {}).get("mid") or (cur or {}).get("ltp"), (prev or {}).get("mid") or (prev or {}).get("ltp")
             row[f"premium_chg_{m}m_pct"] = pct(p0, p1)
             if m == 5:

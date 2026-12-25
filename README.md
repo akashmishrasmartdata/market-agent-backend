@@ -199,6 +199,17 @@ and no better than random skips; the direction models (30 sessions) -0.48R again
 also found the trade-outcome check failing on every record over 2,500 trades (its holdout went over the 500 trades the
 ML server scores at once): fixed.
 
+**Main AutoTrader safety (24–25 Dec 2026, review Phase 3 / 3.1; no strategy rule, stop, target, sizing or limit
+changed).** Times of day are strict HH:MM (a bad value is refused, never read as midnight). Each open position is
+monitored on its own (one slow or failing position never holds the others' exits). A close writes the closed trade
+first, with one conditional update (`status = 'open'`, a close id on the record), and books it once: of two processes
+closing the same position exactly one counts it (realized, losses in a row, learning, the exit order and event); the
+other only takes it off its book. A crash after the write is counted once by the next process (realized is rebuilt from
+the closed records). New entries fail closed when the portfolio check, the spread or a fresh quote is not known.
+`MODEL_AUTO_PROMOTE` (off by default) keeps a new model waiting for the owner's approval. Remaining: a real (Upstox)
+exit is sent before the record is claimed, so two processes exiting the same real position at the same moment could
+both send one (real trading is disabled).
+
 **Continuous optimisation from measured performance (16 Dec, Phase 10).** `app/trading/optimize.py` (Learning ->
 "Optimizer"; `GET /v1/trading/optimizer`, `PUT /v1/trading/optimizer/settings`, `POST /v1/trading/optimizer/{sid}/run`,
 `.../apply`, `.../undo`) works through the strategies the running traders use, one each evening after 16:00 IST (or at
@@ -208,8 +219,10 @@ only on VWAP's, the 50 EMA's or Supertrend's side, the stop 0.75x or 1.5x, the t
 time) on the same bars (120 days by default). The older two thirds of the sessions choose the change with the best
 day-by-day gain after charges whose trades also average better (both 90% ranges clear of zero, at least 20 trades); the
 newest third, which chose nothing, checks that one change by the same test. A change that passes becomes the strategy's
-next version (its standard backtest saved) when auto-apply is on (the default), the server is paper-only and no paper
-run of a trader using the strategy is going on; otherwise it is proposed and applied by hand. One change a run, so
+next version (its standard backtest saved) only when the server allows it (`OPTIMIZER_AUTO_APPLY=1`; off by default since
+25 Dec 2026, also with SINGLE_STRATEGY off), auto-apply is on in the optimizer's settings, the server is paper-only and no
+paper run of a trader using the strategy is going on; otherwise it is proposed and applied by hand (Optimizer page, or
+`POST /v1/trading/optimizer/{sid}/apply`). A server-side off never overwrites the owner's saved setting. One change a run, so
 changes add up one tested step at a time. Each applied change is followed on its live and replayed trades and the rules
 before come back as the next version when, after 30 trades, it does reliably worse than they did. On a year of Upstox bars (20 intraday strategies, 50 Nifty stocks, 248 sessions; chosen on the older 165, checked on the newest 83): 10 changes passed, 4 had better days but not clearly better trades on the newest sessions, and 6 strategies had nothing better. "No new entries after 13:00" was chosen 9 times (Phase 9's learner skipped those hours most). With the passed changes the 20 strategies lost ₹28.7 lakh instead of ₹37.6 lakh on the checking sessions, but none of them makes money: the optimizer makes the losses smaller, it does not create an edge.
 
@@ -1016,19 +1029,81 @@ trader or the autonomous engine.
     full (20,000), and each such loss is a `queue_full` gap row.
   - A record the database refuses is tried 3 times. It is then kept whole, as JSON, in a `write_failed` row (a dead
     letter), never silently lost.
-  - A stop writes the queue for up to 10 s. What is left is saved to a local spool file (`TI_SPOOL_DIR`, the temp
-    folder by default), which is also saved every 60 s during an outage. The next start on the same disk claims the
-    file (atomic rename) and writes it first.
-  - Render gives each deploy a new disk, so the spool does not survive a redeploy. For that case every run writes a
-    run row each minute. A run that ended uncleanly is found at the next start and counted in a `records_lost` row.
+  - **Write-ahead log** (`durable.WAL`, Phase 3). Every critical record goes first into this run's local log
+    (`TI_SPOOL_DIR/<run>/seg-NNNNNN.log`, JSON lines written by the log's own thread: the trial never waits for the
+    disk; to the OS at once, fsync at most every second) and leaves it only when the database has acknowledged it
+    (an ack line). A record leaves the memory queue only after its write succeeded, so a flush cancelled half-way
+    (a stop, a deploy) loses nothing. Past the memory's room (60,000 critical records) records stay in the log only
+    and are read back in order. A log that cannot be written (disk full, read-only) is a `wal_unavailable` row and a
+    failed health check; the records stay in memory meanwhile.
+  - A stop writes the queue for up to 10 s; what is left stays in the log, marked `closed`. The next start claims a
+    dead run's log (closed, or its `alive` heartbeat older than 120 s) by an atomic rename that holds the claim's
+    time, copies its records into its own log (fsynced) and only then removes the claimed one. A claim is stale
+    after 120 s without its heartbeat; a release refuses a claim another run took over (fencing). Lines cut by a
+    crash are skipped and counted; version-1 spool files are read too.
+  - **Revisions.** Each record has `_rev` (its creation time in µs, strictly increasing in a run). A write never
+    replaces a newer revision (MongoDB filter on `_rev`), and the read-merge-writes (signals, trades, shadow trades)
+    are compare-and-swaps on it: two writers of one record keep both parts, a replayed log never undoes a later
+    write (`stale_skipped`).
+  - Render gives each deploy a new disk, so without a persistent disk the log does not survive a redeploy (a
+    Render persistent disk mounted at `TI_SPOOL_DIR` keeps it; set `TI_SPOOL_PERSISTENT=on` so the health check
+    says so). For that case every run writes a run row each minute. A run that ended uncleanly is found at the next
+    start and counted in a `records_lost` row.
     Every 5 minutes the trades are rebuilt from the trial's books (`rebuilt: true`) when their records are missing.
     A closed trade is never overwritten by an open one.
   - A trade whose market record has gaps says so: `market_complete: false` and `data_gaps`. A minute with no
     snapshot for over 150 s is a gap row. Each `day_summary` has the day's coverage and gaps.
-  - `/v1/tradeintel/status` has a health list: the loop, the snapshots, today's gaps, the database, the storage and
-    the records kept.
+  - `/v1/tradeintel/status` has a health list: the loop, the snapshots, today's gaps, the database, the storage, the
+    local log (WAL) and the records kept.
   - A signal retried at every look is written again at its 1st, 2nd, 4th, 8th … and every 60th try, and at the close.
+  - **One opportunity, one id** (Phase 3). A setup is its strategy version, book, day, trades before, direction,
+    legs, expiry rule, reason with its levels and plan (`records.opportunity_base`). Sightings within 120 s of each
+    other, before a decision, are retries of one opportunity; the same setup after a gap or after it was traded or
+    finally refused is a new one (`previous_id`, `after_gap_s`), and one never seen again is `ended: lapsed`. The id
+    has its first sighting's time. After a restart an opportunity written open within 120 s goes on under its id.
+  - **Every look** (`strategy_evaluations`, Phase 3). Each look of each strategy has a status (NO_SIGNAL,
+    OUTSIDE_ENTRY_WINDOW, POSITION_ALREADY_OPEN, STALE_DATA, MISSING_DATA, SIGNAL_GENERATED, TRADE_EXECUTED,
+    INSUFFICIENT_MARGIN, LOW_LIQUIDITY, CONTRACT_UNAVAILABLE, RULE_NOT_MET, ENTRY_REFUSED, MAX_TRADES_REACHED,
+    DONE_FOR_DAY, SYSTEM_ERROR …), counted per book and day with its reasons and each change of status (with the
+    decision snapshot and the regime); the minutes each strategy was switched on are sampled once a minute. A
+    strategy reports its state, not each condition's result: no condition is made up. Each close reconciles the
+    trial's book with the records (`reconcile_mismatch` row) and splits the day by book and rules version.
   - A trade's marks count, MFE / MAE and their times carry across a restart.
+  - **Phase 3.1 corrections** (the review of TradeIntel-Review-3; no strategy rule, stop, target, sizing or risk
+    limit changed):
+    - The WAL's `sync()` / `close()` answer True only when every record is on the disk (written and fsynced). A line
+      the disk refuses is held in order and written again (a torn piece never joins the next line); a failed fsync
+      holds every line since the last good one. A claimed dead log is released only once its records are fsynced in
+      this run's log; claims are heartbeated, and dead runs' logs are claimed every 60 s while running. Remaining
+      risk: records only in memory when the process dies with the disk full and the database down are lost (said in
+      `wal_close_failed` / `records_lost`).
+    - Revisions everywhere: a signal's state only moves forward (pending → retrying → rejected / lapsed / day
+      closed / traded; two final states never flip), merges carry a revision per field, MFE / MAE extremes and
+      merges are compare-and-swaps (a trade's write never wipes them), and the close's settlement of signals goes
+      through the same path.
+    - Observed times apart from the look's (logical) time: `decision_at` (the clock when the strategy decided),
+      `fill_at`, `quote_at`, `exit_decision_at`, `exit_fill_at`, `exit_quote_at` on trades and legs, with
+      `*_source` "observed" or "look"; `persisted_at`, `first_persisted_at` and `outcome_available_at` (when its
+      result was first in the database) are set when the record is written.
+    - A strategy's history features use only earlier outcomes of the same version and book that were available
+      before the decision (`outcome_available_at`), never manual, rebuilt, unresolved or incomplete ones; an unknown
+      availability leaves them empty when strict. Fill-time features (`f_*`, group `contract_fill`) are only in a
+      `feature_time=fill` dataset.
+    - A frozen dataset's id is its content (`fz:<sha256>`): its description is BUILDING, every chunk is written once
+      and read back, then it is VERIFIED (compare-and-swap); `POST dataset/freeze` answers 409 when it does not verify
+      and nothing is served from a BUILDING or changed one.
+    - The archive: one run at a time (lease `lease:archiver`, renewed before each pointer move and deletion chunk),
+      every pointer write a compare-and-swap, a record deleted only while stored exactly as archived
+      (`store.delete_exact`), S3 objects created only if absent (`If-None-Match: *`; a store that cannot is refused),
+      `archive_files` chunks insert-only. The retention stays off unless `TI_RETENTION_DAYS` is set.
+    - Every look: looks, signals and executions are counted apart (a signal's outcome is no second look), written
+      every 60 s (was 300) with `counted_until`; availability is sampled once a minute on its own timer (not with the
+      snapshots, which slow down with storage) per strategy version and book, and the minutes nobody watched are
+      `minutes_unobserved`. An opportunity's identity leaves out the numbers in its reason and plan (the look's price).
+    - Research: `recent_period` (was `out_of_sample`: the latest trades of the same record, not untouched data; the
+      old weight name is still read), win-rate intervals by session bootstrap, completeness counts (complete /
+      incomplete / unknown), the mark-to-market drawdown per book, a version's risk-adjusted return over its own
+      sessions, and the report's switched-on sessions without a trade split into no-trade, downtime and missing data.
 - **Storage.** Measured on a test session (indicators every 15 minutes), as uncompressed JSON:
   - about 6.2 MB a session of market data, the features and regimes (0.46 MB) included;
   - plus about 1.9 KB a minute for each open 2-leg trade's premium marks (looks every 5 s), which is about 0.65 MB for
@@ -1044,15 +1119,20 @@ trader or the autonomous engine.
     level and the budget, with an approximate date.
   - **Archive** (`archive.py`, off by default). With `TI_ARCHIVE` set (`dir:/path`, `s3://bucket/prefix` or `atlas`),
     each day older than `TI_ARCHIVE_AFTER_DAYS` (2) of the raw series and `market_snapshots` becomes one
-    zstd-compressed Parquet file with its row count and SHA-256. The file is read back and checked, then listed in
-    `archive_manifests`. S3 needs boto3, which is not in requirements.txt. Render's own disk is replaced at each
-    deploy, so `dir:` needs a mounted persistent disk.
+    zstd-compressed Parquet file with its row count, the SHA-256 of its records and (version 2) each record's own
+    SHA-256. The file is read back and checked, then listed in `archive_manifests`. A file is never overwritten: its
+    name has its records' SHA-256 (`<coll>/<day>/<sha16>.parquet`), each written file is a version manifest of its
+    own (`arc:<coll>:<day>:<sha16>`), and the day's pointer (`arc:<coll>:<day>`, a compare-and-swap) moves to a
+    version only once it is verified. `POST archive/restore` puts a day's archived records back (only the missing
+    ones, never over one there) and checks the day. S3 needs boto3, which is not in requirements.txt. Render's own
+    disk is replaced at each deploy, so `dir:` needs a mounted persistent disk.
   - **Retention** (off by default: nothing is ever deleted). Only with `TI_RETENTION_DAYS` set, and only the
     collections in `TI_RETENTION_COLLECTIONS` (by default the raw series except `option_quote_history`; never a
     critical collection or `market_snapshots`). A day is deleted only when its file was verified, is read back and
     checked again, and still matches the database's records. A file that fails is an `archive_check_failed` row; a
     database with more records than the file is archived again (`archive_stale`). Each deletion is an
-    `archive_deleted` row.
+    `archive_deleted` row. A deletion keeps a checkpoint (`deleting`: started, how many done); an interrupted one is
+    carried on by record id, deleting only the records still exactly as archived.
 - **Analysis** (`analytics.py`).
   - Results by market condition at the decision: strategy, regime, trend, VIX, gap, move, breadth, sentiment, news,
     PCR, IV rank, days to expiry, weekday, entry time, direction, sector and exit. Each group has its count, win rate
@@ -1081,11 +1161,29 @@ trader or the autonomous engine.
     (`complete_only`), and can be filtered by regime and feature group. Its `independence` says how many trades
     overlap in time (16 strategies trade the same market).
 - **Research** (`research.py`, research only).
-  - The preliminary ranking. Per metric a percentile among the strategies past the gates (20 closed trades, 80% of
-    trades with a complete market record), then weighted: net expectancy 25, return on capital 15, profit factor 15,
-    max drawdown 15, regime consistency 10, risk-adjusted 10, win rate 5, execution 5 (`weights=`). It shows each
-    strategy's expectancy interval (day-block bootstrap) and the overlap between strategies. It is PRELIMINARY, it
-    never selects a strategy, and one day's result is never a choice.
+  - The preliminary ranking, by rules version (default), version and book, or strategy (`by=`). Gates, not scores:
+    20 closed trades on 10 sessions, 80% of ALL its closed trades with a complete market record (an unknown one
+    counts as not complete) and 80% with the market verified before the decision. Then per metric a percentile
+    among those past the gates, weighted: net expectancy 25, profit factor 15, max drawdown 15, out of sample (the
+    average net of its latest 30% of trades by entry) 15, regime consistency 10, risk-adjusted 10, execution 5, win
+    rate 5 (`weights=`; initial research weights, not validated). It shows each strategy's expectancy interval
+    (day-block bootstrap) and the overlap between strategies. It is PRELIMINARY, it never selects a strategy, and
+    one day's result is never a choice.
+  - Strategy × market condition (`matrix?dim=`): each strategy's (or version's, or book's) trades in each class of
+    one regime dimension at entry, with trades, sessions, win rate and its interval, net after charges, profit
+    factor, drawdown, expectancy interval and record completeness; "not known" is its own column. Reports by day,
+    week, month or the dates given (`report`, with each strategy's sessions on without a trade and the downtime
+    rows) and rolling expectancy, profit factor and drawdown (`rolling`). Paper and shadow trades are never pooled
+    (`source=`). Everything NOT VALIDATED.
+  - The dataset's defaults are for training: `pit_strict` (only rows whose market is verified before the decision)
+    and `normal_only` (no manual exits or rebuilt trades; `kind=manual|rebuilt|all` apart). Each feature group is
+    checked on its own (market, contracts, the strategy's history) and left empty when read after the decision;
+    the fill-time features are out unless `feature_time=fill`; the strategy history is per rules version.
+    `POST dataset/freeze` (confirm) keeps the exact rows in chunks with their own SHA-256, once (VERIFIED, or 409); a trade recorded
+    later for a kept day is "late" and never enters a kept part; `dataset/frozen?id=&format=` serves them checked.
+    `folds=` gives walk-forward folds with the embargo.
+  - The strategy suitability model is an interface only (`model/suitability`): every prediction null,
+    `model_status` INSUFFICIENT_DATA, `execution_allowed` false. Nothing is trained, promoted or applied.
   - The model families (logistic regression, random forest, XGBoost, LightGBM, CatBoost). The dataset is prepared as
     each takes it, every parameter fitted on the train part only.
   - Readiness. The stage the data allows (5 / 20 / 60 / 120 / 250 / 500 sessions) and the validation plan:
@@ -1105,14 +1203,19 @@ trader or the autonomous engine.
     with `regime`, `feature_groups`, `complete_only` and (ml) `family`. A Parquet file (pyarrow, in
     requirements.txt) carries its metadata: schema version, feature definitions, regime rules, strategy versions,
     source times and data quality. A JSON file carries it with `meta=true`.
-  - `archive`, `POST archive/run` (confirm), `archive/read?collection=&day=`.
+  - `archive`, `POST archive/run` (confirm), `archive/read?collection=&day=`, `POST archive/restore` (apply +
+    confirm);
+  - Phase 3: `evaluations?mode=paper|shadow`, `matrix?dim=&by=&source=`, `report?period=`, `rolling?window=`,
+    `ranking?by=version|book|strategy`, `POST dataset/freeze` (confirm), `dataset/frozen?id=&format=`,
+    `dataset/pit?trade_id=`, `model/suitability`; `export` takes `source=shadow` for trades / ml.
 - **Settings.** `TRADE_INTEL` (on by default, with the scheduler and Upstox). The cadences are `TI_SNAP_S`,
   `TI_CONSTITUENTS_S`, `TI_DETAIL_S`, `TI_NEAR_CHAIN_S`, `TI_FULL_CHAIN_S`, `TI_NEXT_CHAIN_S`, `TI_INDICATORS_S`,
   `TI_GLOBAL_S`, `TI_NEWS_S`, `TI_MARK_S` and `TI_DEPTH_S`. The storage guard uses `TI_QUOTA_MB`, `TI_GUARD_PCT`,
-  `TI_STOP_PCT`, `TI_CRITICAL_PCT` and `TI_ALERT_PCTS`. The spool is `TI_SPOOL_DIR` (`off` for none). The archive
+  `TI_STOP_PCT`, `TI_CRITICAL_PCT` and `TI_ALERT_PCTS`. The write-ahead log is `TI_SPOOL_DIR` (`off` for none;
+  `TI_SPOOL_PERSISTENT=on` when it is a persistent disk). The archive
   uses `TI_ARCHIVE`, `TI_ARCHIVE_AFTER_DAYS` and `TI_ARCHIVE_S3_ENDPOINT`; the retention uses `TI_RETENTION_DAYS`
   and `TI_RETENTION_COLLECTIONS`.
-- **Rollback.** Its own 27 collections only, and the lease key. Deploying the previous commit stops it; nothing else
+- **Rollback.** Its own 29 collections only (Phase 3 adds `strategy_evaluations` and `dataset_rows`), and the lease key. Deploying the previous commit stops it; nothing else
   reads them.
 
 ## The 17 engines

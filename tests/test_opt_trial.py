@@ -825,7 +825,8 @@ def test_a_leg_stop_crossed_during_a_quote_outage_is_caught_on_the_leg_s_own_bar
     ce = next(l for l in b["position"]["legs"] if l["type"] == "CE")
     feed.fail_quotes = True  # no quote is read 11:00-11:35 (the market data service fails)
     run_day(tr, feed, frm=(11, 0, 0), to=(11, 35, 0))
-    assert tr.status["errors"] > 0 and ce.get("exit") is None
+    # the look goes on without quotes (Phase 3: exits are still checked on the bars and time rules); no price is made up
+    assert tr.status.get("quotes_failed_at") and ce.get("exit") is None
     feed.fail_quotes = False
     run_day(tr, feed, frm=(11, 35, 5), to=(11, 35, 5))
     assert feed.reads["leg_bars"] >= 1

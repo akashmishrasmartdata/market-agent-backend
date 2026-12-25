@@ -41,6 +41,8 @@ COLLECTIONS: Dict[str, List[Tuple[Tuple[Tuple[str, int], ...], bool]]] = {
     "global_market_history": [((("day", 1), ("at", 1)), False)],
     "trade_learning_records": [((("day", 1), ("sid", 1)), False)],
     "daily_strategy_metrics": [((("day", 1), ("sid", 1)), False), ((("sid", 1), ("day", 1)), False)],
+    "strategy_evaluations": [((("day", 1), ("sid", 1)), False), ((("kind", 1), ("day", 1)), False)],  # each look's outcome, counted (note_evaluation)
+    "dataset_rows": [((("dataset_id", 1), ("part", 1)), False)],  # a frozen dataset's exact rows (analytics.freeze)
     "strategy_predictions": [((("day", 1), ("sid", 1)), False)],
     "ml_dataset_versions": [((("created_at", 1),), False)],
     "ml_model_versions": [((("created_at", 1),), False)],
@@ -52,6 +54,22 @@ COLLECTIONS: Dict[str, List[Tuple[Tuple[Tuple[str, int], ...], bool]]] = {
 }
 RAW = ("constituent_snapshots", "option_chain_history", "option_quote_history", "indicator_snapshots", "intelligence_snapshots",
        "market_regime_history", "global_market_history", "news_sentiment_history", "market_breadth_snapshots", "sector_snapshots")
+
+
+MISSING = object()  # cas_put: no record stored yet
+
+
+def _rev_filter(doc: dict) -> dict:
+    if "_rev" not in doc:
+        return {"_id": doc["_id"]}
+    return {"_id": doc["_id"], "$or": [{"_rev": {"$exists": False}}, {"_rev": {"$lte": doc["_rev"]}}]}
+
+
+def rev_of(doc: Optional[dict]) -> Any:
+    """The stored revision to expect in cas_put (MISSING when there is no record)."""
+    if doc is None:
+        return MISSING
+    return doc.get("_rev")
 
 
 def clean(x: Any) -> Any:
@@ -94,16 +112,50 @@ class MongoStore:
                 await self.coll(name).create_index(list(fields), unique=unique, name="_".join(f for f, _ in fields))
         self._ready = True
 
-    async def put(self, name: str, doc: dict) -> None:
-        await self.coll(name).replace_one({"_id": doc["_id"]}, clean(doc), upsert=True)
+    async def put(self, name: str, doc: dict) -> bool:
+        """Writes the whole record. A record with a revision (_rev) never replaces a newer revision of itself (a late
+        retry or a log replayed): False then, and nothing is written."""
+        from pymongo.errors import DuplicateKeyError
+
+        try:
+            await self.coll(name).replace_one(_rev_filter(doc), clean(doc), upsert=True)
+            return True
+        except DuplicateKeyError:
+            if "_rev" in doc:
+                return False  # a newer revision is there
+            raise
 
     async def put_many(self, name: str, docs: Sequence[dict]) -> int:
         if not docs:
             return 0
         from pymongo import ReplaceOne
+        from pymongo.errors import BulkWriteError
 
-        res = await self.coll(name).bulk_write([ReplaceOne({"_id": d["_id"]}, clean(d), upsert=True) for d in docs], ordered=False)
-        return res.upserted_count + res.modified_count
+        try:
+            res = await self.coll(name).bulk_write([ReplaceOne(_rev_filter(d), clean(d), upsert=True) for d in docs], ordered=False)
+            return res.upserted_count + res.modified_count
+        except BulkWriteError as exc:
+            errs = exc.details.get("writeErrors") or []
+            if any(e.get("code") != 11000 for e in errs):
+                raise
+            d = exc.details
+            return int(d.get("nUpserted", 0)) + int(d.get("nModified", 0))  # the rest: newer revisions there
+
+    async def cas_put(self, name: str, doc: dict, expect: Any) -> bool:
+        """Writes the whole record only if the stored one is still the one read (its _rev == expect; MISSING: none
+        stored): a read-merge-write that another writer changed in between is not lost (the caller reads again)."""
+        from pymongo.errors import DuplicateKeyError
+
+        c = self.coll(name)
+        if expect is MISSING:
+            try:
+                await c.insert_one(clean(doc))
+                return True
+            except DuplicateKeyError:
+                return False
+        filt = {"_id": doc["_id"], "_rev": expect} if expect is not None else {"_id": doc["_id"], "_rev": {"$exists": False}}
+        res = await c.replace_one(filt, clean(doc))
+        return res.matched_count == 1
 
     async def add_new(self, name: str, doc: dict) -> bool:
         """Writes `doc` only when its _id is not there yet (an immutable record): True when written."""
@@ -121,6 +173,20 @@ class MongoStore:
         if not filt:
             raise ValueError("delete_many needs a filter")
         res = await self.coll(name).delete_many(filt)
+        return res.deleted_count
+
+    async def delete_exact(self, name: str, docs: Sequence[dict]) -> int:
+        """Deletes each record only while it is stored exactly as given (as read: every field the same, in the same
+        order, none added or removed): one changed, rewritten or replaced since it was read stays (Phase 3.1, P0 7).
+        archive.py's retention only."""
+        if not docs:
+            return 0
+        from pymongo import DeleteOne
+
+        ops = [DeleteOne({"_id": d["_id"], "$expr": {"$eq": ["$$ROOT", {"$literal": d}]}}) for d in docs if d.get("_id") is not None]
+        if not ops:
+            return 0
+        res = await self.coll(name).bulk_write(ops, ordered=False)
         return res.deleted_count
 
     async def find(self, name: str, filt: Optional[dict] = None, sort: Optional[List[Tuple[str, int]]] = None, limit: int = 0,
@@ -211,14 +277,30 @@ class MemoryStore:
     async def ensure(self) -> None:
         return None
 
-    async def put(self, name: str, doc: dict) -> None:
+    async def put(self, name: str, doc: dict) -> bool:
         self._w(name)
+        cur = self.d[name].get(doc["_id"])
+        if cur is not None and "_rev" in doc and cur.get("_rev") is not None and cur["_rev"] > doc["_rev"]:
+            return False  # a newer revision is there
         self.d[name][doc["_id"]] = copy.deepcopy(clean(doc))
+        return True
 
     async def put_many(self, name: str, docs: Sequence[dict]) -> int:
+        n = 0
         for d in docs:
-            await self.put(name, d)
-        return len(docs)
+            n += 1 if await self.put(name, d) else 0
+        return n
+
+    async def cas_put(self, name: str, doc: dict, expect: Any) -> bool:
+        self._w(name)
+        cur = self.d[name].get(doc["_id"])
+        if expect is MISSING:
+            if cur is not None:
+                return False
+        elif cur is None or cur.get("_rev") != expect:
+            return False
+        self.d[name][doc["_id"]] = copy.deepcopy(clean(doc))
+        return True
 
     async def add_new(self, name: str, doc: dict) -> bool:
         self._w(name)
@@ -230,7 +312,14 @@ class MemoryStore:
     async def merge(self, name: str, _id: str, fields: dict) -> None:
         self._w(name)
         cur = self.d[name].setdefault(_id, {"_id": _id})
-        cur.update(copy.deepcopy(clean(fields)))
+        for k, v in copy.deepcopy(clean(fields)).items():  # "a.b" sets a nested field, as MongoDB's $set does
+            parts = k.split(".")
+            node = cur
+            for p_ in parts[:-1]:
+                if not isinstance(node.get(p_), dict):
+                    node[p_] = {}
+                node = node[p_]
+            node[parts[-1]] = v
 
     async def get(self, name: str, _id: str) -> Optional[dict]:
         return copy.deepcopy(self.d[name].get(_id))
@@ -243,6 +332,15 @@ class MemoryStore:
         for k in gone:
             del self.d[name][k]
         return len(gone)
+
+    async def delete_exact(self, name: str, docs: Sequence[dict]) -> int:
+        self._w(name)
+        n = 0
+        for d in docs:
+            if d.get("_id") is not None and d["_id"] in self.d[name] and self.d[name][d["_id"]] == clean(d):
+                del self.d[name][d["_id"]]
+                n += 1
+        return n
 
     async def find(self, name: str, filt: Optional[dict] = None, sort: Optional[List[Tuple[str, int]]] = None, limit: int = 0,
                    fields: Optional[Sequence[str]] = None) -> List[dict]:

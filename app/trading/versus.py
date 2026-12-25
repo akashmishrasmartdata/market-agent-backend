@@ -169,7 +169,9 @@ async def walk_meta(trades: Sequence[dict], ml, every: int = META_EVERY) -> Tupl
     states: List[dict] = []
     days = _by_day(trades)
     keys = list(days)
-    mm = MetaModel(ml, _Mem())
+    # A simulation's own model, in memory, never used to trade: it takes over as the live one did before MODEL_AUTO_PROMOTE
+    # (an owner's approval cannot be replayed), so the comparison still measures what the layer adds.
+    mm = MetaModel(ml, _Mem(), auto_promote=True)
     for b in range(0, len(keys), every):
         block = keys[b:b + every]
         prior = [sample_of(trades[i]) for k in keys[:b] for i in days[k]]

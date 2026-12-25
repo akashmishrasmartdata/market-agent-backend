@@ -54,15 +54,26 @@ def judge(got: dict, bt_avg: Optional[float], what: str = "Paper trading") -> tu
     return "in_line", f"In line with the backtest: {avg:+.2f}R a trade (90%: {lo:+.2f}R to {hi:+.2f}R) against the backtest's {bt_avg:+.2f}R."
 
 
+APART = ("option", "future")  # a backtest runs on the underlying's bars: an option's or a future's result is never compared with it
+
+
 def live_vs_backtest(strategies: Iterable[dict], samples: Iterable[dict]) -> List[dict]:
-    """strategies: {id, name, version, backtest}; samples: the learning samples (source, strategy, strategy_version, r).
-    Only samples of each strategy's current version count (older rules are another strategy); as the engine's own
-    check (Trader._maybe_pause), a sample from before versions were kept counts as version 1."""
+    """strategies: {id, name, version, backtest}; samples: the learning samples (source, strategy, strategy_version, r,
+    instrument). Only samples of each strategy's current version count (older rules are another strategy); as the
+    engine's own check (Trader._maybe_pause), a sample from before versions were kept counts as version 1. The backtest
+    is of the underlying (a stock's or the index's bars): only the samples traded on it (instrument equity, or not
+    recorded) are compared with it; the options' and the futures' results are shown apart (by_instrument), never
+    compared (an underlying's result is no evidence of an option's)."""
     by: Dict[tuple, List[float]] = {}
+    apart: Dict[tuple, List[float]] = {}
     for s in samples:
         if s.get("source") in ("live", "replay") and s.get("r") is not None:
             v = s.get("strategy_version")
-            by.setdefault((s.get("strategy"), "1" if v is None else str(v), s["source"]), []).append(float(s["r"]))
+            k = (s.get("strategy"), "1" if v is None else str(v), s["source"])
+            if s.get("instrument") in APART:
+                apart.setdefault(k + (s["instrument"],), []).append(float(s["r"]))
+            else:
+                by.setdefault(k, []).append(float(s["r"]))
     out = []
     for st in strategies:
         cur = "1" if st.get("version") is None else str(st["version"])
@@ -75,6 +86,16 @@ def live_vs_backtest(strategies: Iterable[dict], samples: Iterable[dict]) -> Lis
             got = outcome(by.get((st["id"], cur, src), []))
             got["verdict"], got["why"] = judge(got, bt_avg, what)
             row[src] = got
+        row["by_instrument"] = {}
+        for inst in APART:
+            for src in ("live", "replay"):
+                rs = apart.get((st["id"], cur, src, inst))
+                if rs:
+                    got = outcome(rs)
+                    got["verdict"] = "not_compared"
+                    got["why"] = (f"{len(rs)} {inst} trade{'s' if len(rs) != 1 else ''} ({src}): shown apart, never compared with the backtest of "
+                                  "the underlying (its result is no evidence of the " + inst + "'s)")
+                    row["by_instrument"].setdefault(inst, {})[src] = got
         out.append(row)
     rank = {"worse": 0, "better": 1, "in_line": 2, "too_few": 3, "no_backtest": 4}
     return sorted(out, key=lambda r: (rank.get(r["live"]["verdict"], 5), -r["live"]["trades"], r["name"]))

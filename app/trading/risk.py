@@ -6,10 +6,11 @@ recorded with the trade or the rejection, so the audit trail says exactly why.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class RiskConfig(BaseModel):
@@ -39,6 +40,14 @@ class RiskConfig(BaseModel):
     max_exposure_pct: float = Field(default=150.0, gt=0, le=1000, description="Most total market exposure (the value of everything held), % of capital")
     correlation_limit: float = Field(default=0.75, ge=0.3, le=1.0, description="Two positions moving together at least this much (5-minute returns) count as correlated")
     max_correlated: int = Field(default=2, ge=0, le=50, description="Most open positions in the same direction correlated with a new one; 0 = no check")
+
+    @field_validator("start_trading", "no_new_after", "square_off", mode="before")
+    @classmethod
+    def _hours_as_text(cls, v):
+        """Kept as text whatever was sent or stored (a number, null): whether it is a real HH:MM is checked when it is
+        saved (hours_problems, a 400 from the API) and when it is read (minute_of: the default instead), never here, so a
+        bad stored value can never stop a trader from loading and managing its open positions."""
+        return v if isinstance(v, str) else ("" if v is None else str(v))
 
 
 @dataclass
@@ -86,10 +95,64 @@ class Candidate:
     direction: Optional[str] = None  # the signal's direction (an option is always bought: side = long, direction = short for a put)
     win_prob: Optional[float] = None  # the chance of reaching the target before the stop (the trade plan: its record or the models)
     win_source: Optional[str] = None
+    # The quote comes with an order book (live quotes: paper and real): a spread that is not known then refuses the entry.
+    # A replay's (and the shadow paper test's) quotes are built from bars without a book: there the spread is not known
+    # and not checked, as before (the engine sets this from its view).
+    need_spread: bool = True
 
 
-def _hm(s: str) -> int:
-    return int(s[:2]) * 60 + int(s[3:5])
+# --- the trading hours (HH:MM, IST) -------------------------------------------------------------------------------------
+
+SESSION = (9 * 60 + 15, 15 * 60 + 30)  # NSE's normal session, IST minutes of the day
+HOURS = ("start_trading", "no_new_after", "square_off")
+_HHMM = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
+
+
+def hhmm(value) -> Optional[int]:
+    """'HH:MM' (24-hour, two digits each) -> the IST minute of the day; None for anything else ('0920', '9:20', '15:60',
+    1520, None). Never raises."""
+    if not isinstance(value, str):
+        return None
+    m = _HHMM.fullmatch(value)
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def _in_session(minute: Optional[int]) -> bool:
+    return minute is not None and SESSION[0] <= minute <= SESSION[1]
+
+
+def hours_problems(cfg: "RiskConfig") -> List[str]:
+    """What is wrong with the trading-hours settings, in words that say what to send (empty = all fine): each one a real
+    HH:MM time inside the session (09:15–15:30), new trades starting before they stop, and stopping no later than the
+    square-off. Checked when settings are saved (the API answers 400 with these)."""
+    out: List[str] = []
+    mins: Dict[str, int] = {}
+    for name in HOURS:
+        v = getattr(cfg, name, None)
+        m = hhmm(v)
+        if m is None:
+            out.append(f"{name} is {v!r}, not a time: send it as HH:MM, 24-hour with two digits each (e.g. {RiskConfig.model_fields[name].default!r})")
+        elif not _in_session(m):
+            out.append(f"{name} {v} is outside the trading session: send a time from 09:15 to 15:30")
+        else:
+            mins[name] = m
+    if "start_trading" in mins and "no_new_after" in mins and mins["start_trading"] >= mins["no_new_after"]:
+        out.append(f"start_trading ({cfg.start_trading}) must be earlier than no_new_after ({cfg.no_new_after})")
+    if "no_new_after" in mins and "square_off" in mins and mins["no_new_after"] > mins["square_off"]:
+        out.append(f"no_new_after ({cfg.no_new_after}) must not be later than square_off ({cfg.square_off})")
+    return out
+
+
+def minute_of(cfg: "RiskConfig", name: str) -> Tuple[int, Optional[str]]:
+    """A trading-hours setting as the IST minute of the day, for reading at trade time: a stored value that is not a real
+    HH:MM inside the session (saved before it was checked) falls back to the code's default, and why is returned so the
+    engine can report it. Never raises: a bad setting must never stop the exits."""
+    v = getattr(cfg, name, None)
+    m = hhmm(v)
+    if _in_session(m):
+        return m, None
+    d = RiskConfig.model_fields[name].default
+    return hhmm(d), f"the {name} setting {v!r} is not a valid HH:MM time in the session (09:15–15:30): the default {d} is used instead"
 
 
 def check(cfg: RiskConfig, book: Book, c: Candidate, minute_ist: int, now_ts: float) -> dict:
@@ -103,7 +166,9 @@ def check(cfg: RiskConfig, book: Book, c: Candidate, minute_ist: int, now_ts: fl
     add("Kill switch", not book.killed, "off" if not book.killed else "the kill switch is on")
     add("Events and safety", c.restriction is None, c.restriction or "nothing blocks trading here now")
     add("Trading suspended", book.suspended is None, book.suspended or "no")
-    add("Trading hours", _hm(cfg.start_trading) <= minute_ist < _hm(cfg.no_new_after), f"new trades {cfg.start_trading}–{cfg.no_new_after}")
+    (start, bad_start), (stop_new, bad_stop) = minute_of(cfg, "start_trading"), minute_of(cfg, "no_new_after")
+    add("Trading hours", start <= minute_ist < stop_new, f"new trades {start // 60:02d}:{start % 60:02d}–{stop_new // 60:02d}:{stop_new % 60:02d}"
+        + "".join(f" ({x})" for x in (bad_start, bad_stop) if x))
     add("Short selling", c.side == "long" or cfg.allow_short, "allowed" if cfg.allow_short else "switched off")
     waiting = sum(1 for p in book.open if p.get("pending"))  # entries placed and not filled yet: each becomes a trade when it fills
     add("Trades today", book.trades_today + waiting < cfg.max_trades_per_day,
@@ -140,7 +205,11 @@ def check(cfg: RiskConfig, book: Book, c: Candidate, minute_ist: int, now_ts: fl
     add("Reward to risk", rr_ok, rr_text)
     cost_share = c.charges_per_unit / c.reward_per_unit if c.reward_per_unit > 0 else 1
     add("Charges vs reward", cost_share <= cfg.max_cost_share, f"charges take {cost_share:.0%} of the reward (most {cfg.max_cost_share:.0%})")
-    add("Spread", c.spread_bps is None or c.spread_bps <= cfg.max_spread_bps, "unknown" if c.spread_bps is None else f"{c.spread_bps:.1f} bps (most {cfg.max_spread_bps:g})")
+    if c.spread_bps is None:
+        # A live quote with no two-sided book: the cost of getting in and out is not known, so no new trade on it.
+        add("Spread", not c.need_spread, "unknown: the quote has no bid and ask" if c.need_spread else "unknown (a replay's quotes have no order book)")
+    else:
+        add("Spread", c.spread_bps <= cfg.max_spread_bps, f"{c.spread_bps:.1f} bps (most {cfg.max_spread_bps:g})")
     add("Fresh price", c.quote_age_s is not None and c.quote_age_s <= cfg.stale_quote_seconds,
         "no price" if c.quote_age_s is None else f"{c.quote_age_s:.0f} s old (most {cfg.stale_quote_seconds} s)")
     if cfg.max_correlated > 0 and book.open:

@@ -472,6 +472,12 @@ def test_live_is_compared_with_the_backtest_of_the_same_rules():
     assert rows["c"]["live"]["verdict"] == "too_few"
     assert rows["d"]["live"]["verdict"] == "no_backtest" and rows["d"]["live"]["trades"] == 3  # no version yet = version 1
     assert compare.live_vs_backtest(sts, samples)[0]["strategy"] == "a"  # the worst news first
+    # an index strategy's options trades are never compared with the underlying's backtest: shown apart
+    opts = [dict(x, instrument="option", r=-2.0) for x in _samples("b", 15, 0.0)] + [dict(x, instrument="future") for x in _samples("b", 4, 0.1)]
+    rows = {r["strategy"]: r for r in compare.live_vs_backtest(sts, samples + opts)}
+    assert rows["b"]["live"]["trades"] == 30 and rows["b"]["live"]["verdict"] == "in_line"  # unchanged by the options' losses
+    assert rows["b"]["by_instrument"]["option"]["live"]["trades"] == 15 and rows["b"]["by_instrument"]["option"]["live"]["verdict"] == "not_compared"
+    assert rows["b"]["by_instrument"]["future"]["live"]["trades"] == 4 and rows["a"]["by_instrument"] == {}
 
 
 def _t(tid, mins, strategy="s1", und="AAA", side="long", r=0.5, entry=100.0, instrument="equity", reason="target", tf="5m"):

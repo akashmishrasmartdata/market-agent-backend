@@ -5,6 +5,7 @@ automatic pause). Its rules bar by bar are in test_builtin_strategies.py."""
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -296,8 +297,8 @@ def test_live_paper_a_crossed_stop_entry_goes_in_at_the_market():
         oid = await tr._place_stop(_stop_plan(tr, sid, 1000.0), 1000.0, now)
         px = {"q": 999.0}
 
-        async def quotes(keys):
-            return {k: _quotes(px["q"])[STOCK.key] for k in keys}
+        async def quotes(keys):  # a live quote of the look (a stop entry fires only on a fresh one)
+            return {k: dataclasses.replace(_quotes(px["q"])[STOCK.key], time=now + 30) for k in keys}
 
         tr.view.quotes = quotes
         tr.view.ranges = lambda keys: {}

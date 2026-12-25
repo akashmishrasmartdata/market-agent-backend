@@ -83,6 +83,58 @@ class Cache:
         coll = db.mongo().coll(db.TradingCache.__tablename__)
         await coll.update_one({"_id": key, "value.owner": owner}, {"$set": {"value": {"owner": None, "until": 0, "at": time.time()}}})
 
+    # --- fenced writes (the options trial, app/trading/opt_trial.py): only the lease's holder writes its books --------
+    # The lease's epoch is a number kept beside its value (the document's own "epoch" field, so take_lease and
+    # release_lease, which set the value only, never lose it). take_lease_fenced moves it up each time the lease passes
+    # to an owner that did not hold it (take_lease, unchanged, leaves it). A fenced entry keeps the epoch of its last
+    # write ("fence", beside its value): get() reads the value as always, and an entry written before fences existed
+    # has none (any epoch may write it). put_fenced also checks the lease's owner, so a holder that lost the lease
+    # writes nothing more, whichever way it was taken.
+
+    async def take_lease_fenced(self, key: str, owner: str, now: float, until: float) -> Optional[int]:
+        """take_lease, in the same one atomic step, and the lease's epoch then: the same while `owner` renews its own
+        lease, one more when it passes to `owner` from another owner (or from none). None while another owner's lease
+        runs (nothing changes)."""
+        from pymongo import ReturnDocument
+        from pymongo.errors import DuplicateKeyError
+
+        coll = db.mongo().coll(db.TradingCache.__tablename__)
+        try:
+            doc = await coll.find_one_and_update(
+                {"_id": key, "$or": [{"value.owner": owner}, {"value.owner": None}, {"value.until": {"$lte": now}}]},
+                [{"$set": {"epoch": {"$cond": [{"$eq": ["$value.owner", owner]}, {"$ifNull": ["$epoch", 1]}, {"$add": [{"$ifNull": ["$epoch", 0]}, 1]}]},
+                           "value": {"$literal": {"owner": owner, "until": until, "at": now}}, "updated_at": datetime.now(timezone.utc)}}],
+                upsert=True, return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:  # the lease is there and is another owner's, still running
+            return None
+        return int(doc["epoch"])
+
+    async def put_fenced(self, key: str, value: Any, lease_key: str, owner: str, epoch: int) -> bool:
+        """put, only while `owner` still holds the lease `lease_key` at `epoch`, and never over a write made under a
+        later epoch (the entry's fence is compared and set with the value in one atomic step). False: nothing written."""
+        from pymongo.errors import DuplicateKeyError
+
+        from ..mongo import json_value
+
+        doc = json_value(clean(value))  # as put stores it (a JSON column), taken before any wait
+        coll = db.mongo().coll(db.TradingCache.__tablename__)
+        lease = await coll.find_one({"_id": lease_key}, {"value": 1, "epoch": 1})
+        if not lease or (lease.get("value") or {}).get("owner") != owner or lease.get("epoch") != epoch:
+            return False
+        try:
+            await coll.update_one({"_id": key, "$or": [{"fence": {"$exists": False}}, {"fence": {"$lte": epoch}}]},
+                                  {"$set": {"value": doc, "fence": epoch, "updated_at": datetime.now(timezone.utc)}}, upsert=True)
+        except DuplicateKeyError:  # written meanwhile under a later epoch (another instance holds the lease now)
+            return False
+        return True
+
+    async def raise_fence(self, keys: Iterable[str], epoch: int) -> None:
+        """From now on these entries refuse a fenced write of an epoch below `epoch` (a new holder of the lease, before
+        it reads them: a write of the holder before it lands either before this, and is read, or is refused)."""
+        coll = db.mongo().coll(db.TradingCache.__tablename__)
+        await coll.update_many({"_id": {"$in": list(keys)}}, {"$max": {"fence": int(epoch)}})
+
 
 # Live entries, exits and risk stops also go to the server log, so the host's log keeps a copy if the database is lost.
 LOGGED_KINDS = ("entry", "exit", "risk", "manage")

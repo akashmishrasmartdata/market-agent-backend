@@ -27,6 +27,11 @@ per-call fit, or the per-instrument models).
   strategy_selection   the bandit's allocation by market regime (allocation.py), checked walk-forward: day by day, the
                        sizes it would have given from the trades before that day, applied to that day's trades.
 
+A model that passes takes over by itself only with MODEL_AUTO_PROMOTE on (config.py; off by default): otherwise it is kept
+as a pending candidate (its metrics, when and why) next to the champion in use, and becomes the champion only when the owner
+approves it (approve / reject below, the API's /pipelines/{key}/candidates/{slot}/approve). Retiring a champion that fails
+its own check is a safety action and is never held back.
+
 Scheduled after the market's close (from RUN_FROM, never during the session), each at its own interval, one at a time;
 also on demand (heavy ones only outside market hours) and when live drift is seen (direction: the champion's live hit
 rate below its tested accuracy). Every run is kept (RUNS_KEPT per pipeline) with its data, scores and decision.
@@ -44,6 +49,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .. import config
 from ..intraday import DEFAULT_SYMBOLS, finished, in_session
 from ..market.data import MarketDataError
 from ..ml_server import MlServerError
@@ -207,7 +213,7 @@ class Pipelines:
 
     async def record(self, key: str) -> dict:
         got = await self.cache.get(KEY + key)
-        base = {"key": key, **SPECS[key], "state": "never run", "champion": {}, "runs": [], "drift": None, "last_run": None}
+        base = {"key": key, **SPECS[key], "state": "never run", "champion": {}, "pending": {}, "runs": [], "drift": None, "last_run": None}
         return {**base, **(got or {}), **{k: SPECS[key][k] for k in SPECS[key]}}
 
     async def _save(self, rec: dict) -> None:
@@ -344,13 +350,86 @@ class Pipelines:
             rec["runs"] = (rec.get("runs") or [])[-(RUNS_KEPT - 1):] + [run]
             rec["last_run"] = started
             rec["state"] = {"promoted": "ok", "kept champion": "ok", "evaluated": "ok", "retired": "retired", "no model": "no model",
-                            "waiting": "waiting", "error": "error"}.get(run["decision"], "ok")
+                            "waiting": "waiting", "error": "error", "candidate pending": "candidate pending"}.get(run["decision"], "ok")
             if trigger == "drift" and rec.get("drift"):
                 rec["drift"]["handled"] = True
             await self._save(rec)
         if run["decision"] in ("promoted", "retired") and key in USED_BY_TRADER:
             await self._changed()
         return run
+
+    # --- promotion: by itself only with MODEL_AUTO_PROMOTE, else the owner's approval ------------------------------------
+
+    @staticmethod
+    def _passed(champions: dict, pending: dict, slot: str, new: dict, champ_fails: bool, why: str, metrics: Any) -> str:
+        """A new model that passed its held-out checks, for one slot (a bar size, "5m", "nifty"). MODEL_AUTO_PROMOTE on:
+        it becomes the champion now, as before ("promoted"). Off (the default): it is kept as the slot's pending candidate,
+        with its metrics, when and why, and the champion in use stays ("candidate pending") — unless that champion now
+        fails its own check, which retires it at once (a safety action: "retired"; the trader goes back to what it did
+        before a champion, never to the unapproved candidate)."""
+        if config.MODEL_AUTO_PROMOTE:
+            champions[slot] = new
+            pending.pop(slot, None)
+            return "promoted"
+        pending[slot] = {"candidate": new, "metrics": metrics, "at": time.time(), "why": why,
+                         "replaces": (champions.get(slot) or {}).get("id"), "state": "waiting for the owner's approval (MODEL_AUTO_PROMOTE is off)"}
+        if champ_fails and slot in champions:
+            champions.pop(slot, None)
+            return "retired"
+        return "candidate pending"
+
+    async def candidates(self) -> List[dict]:
+        """Every model waiting for the owner's approval: per pipeline and slot, the candidate, its metrics, when and why,
+        and the champion it would replace (none = nothing in use there now)."""
+        out: List[dict] = []
+        for key in SPECS:
+            if key == "trade_outcome":
+                continue
+            rec = await self.record(key)
+            for slot, c in (rec.get("pending") or {}).items():
+                out.append({"pipeline": key, "name": SPECS[key]["name"], "slot": slot, **c, "champion_now": (rec.get("champion") or {}).get(slot)})
+        if self.meta is not None:
+            st = await self.meta.load()
+            c = st.get("pending")
+            if c:
+                out.append({"pipeline": "trade_outcome", "name": SPECS["trade_outcome"]["name"], "slot": "all", "candidate": c,
+                            "metrics": {"auc": c.get("auc"), "holdout": c.get("holdout"), "trades": c.get("trades")}, "at": c.get("at"),
+                            "why": c.get("why"), "replaces": (st.get("champion") or {}).get("model_id"), "champion_now": st.get("champion"),
+                            "state": "waiting for the owner's approval (MODEL_AUTO_PROMOTE is off)"})
+        return out
+
+    async def decide(self, key: str, slot: str, approve: bool, by: Optional[str] = None, note: str = "") -> dict:
+        """The owner's decision on a pending candidate: approved, it becomes the slot's champion (the traders use it at
+        once); rejected, it is dropped and the champion stays. The only way a candidate becomes a champion while
+        MODEL_AUTO_PROMOTE is off."""
+        if key not in SPECS:
+            raise PipelineError(f"no pipeline {key!r}; there are: {', '.join(SPECS)}", 404)
+        if key == "trade_outcome":
+            if self.meta is None:
+                raise PipelineError("no trade-outcome model here", 404)
+            try:
+                return await (self.meta.approve(by, note) if approve else self.meta.reject(by, note))
+            except ValueError as exc:
+                raise PipelineError(str(exc), 404) from exc
+        if self._lock.locked():
+            raise PipelineError(f"the {SPECS[self.running or key]['name']} pipeline is running; decide when it has finished", 409)
+        async with self._lock:
+            rec = await self.record(key)
+            pending = dict(rec.get("pending") or {})
+            c = pending.pop(slot, None)
+            if c is None:
+                raise PipelineError(f"the {SPECS[key]['name']} pipeline has no candidate waiting for {slot!r}", 404)
+            champions = dict(rec.get("champion") or {})
+            entry = {"at": time.time(), "slot": slot, "candidate": (c.get("candidate") or {}).get("id"), "by": by or "owner", "note": note,
+                     "decision": "approved" if approve else "rejected", "replaced": (champions.get(slot) or {}).get("id")}
+            if approve:
+                champions[slot] = {**(c.get("candidate") or {}), "approved": {"at": entry["at"], "by": entry["by"], "note": note}}
+            rec.update(champion=champions, pending=pending, state="candidate pending" if pending else "ok" if champions else "no model")
+            rec["decisions"] = (rec.get("decisions") or [])[-(RUNS_KEPT - 1):] + [entry]
+            await self._save(rec)
+        if approve and key in USED_BY_TRADER:
+            await self._changed()
+        return {"pipeline": key, "slot": slot, **entry, "champion": champions.get(slot)}
 
     # --- data ----------------------------------------------------------------------------------------------------------
 
@@ -397,8 +476,9 @@ class Pipelines:
     async def _run_direction(self, rec: dict) -> dict:
         ml = self.services.ml
         champions = dict(rec.get("champion") or {})
+        pending = dict(rec.get("pending") or {})
         out: dict = {"frames": {}}
-        promoted = retired = False
+        promoted = retired = waiting = False
         series5, skipped = await self._dataset("5m", DIRECTION_DAYS)
         out["data"] = {"symbols": [s["symbol"] for s in series5], "skipped": skipped, "days": DIRECTION_DAYS}
         if len(series5) < 2:
@@ -411,11 +491,13 @@ class Pipelines:
             frame = {"ahead": ahead, "sessions": res.get("sessions"), "tested": res.get("test_sessions"), "rows": res.get("tested_rows"),
                      "metrics": verdict["metrics"], "checks": verdict["checks"], "candidate": res.get("model_id")}
             if verdict["promote"]:
-                champions[tf] = {"id": res.get("model_id"), "ahead": ahead, "until": res.get("last_session"), "since": time.time(),
-                                 "accuracy": verdict["metrics"]["pooled"]["accuracy"], "edge": verdict["edge_by_model"],
-                                 "metrics": verdict["metrics"]}
-                frame["decision"] = "promoted"
-                promoted = True
+                new = {"id": res.get("model_id"), "ahead": ahead, "until": res.get("last_session"), "since": time.time(),
+                       "accuracy": verdict["metrics"]["pooled"]["accuracy"], "edge": verdict["edge_by_model"], "metrics": verdict["metrics"]}
+                frame["decision"] = self._passed(champions, pending, tf, new, bool(champ and verdict["champion_fails"]), verdict["why"],
+                                                 verdict["metrics"])
+                promoted |= frame["decision"] == "promoted"
+                retired |= frame["decision"] == "retired"
+                waiting |= frame["decision"] != "promoted"
             elif champ and verdict["champion_fails"]:
                 champions.pop(tf, None)
                 frame["decision"] = "retired"
@@ -424,15 +506,17 @@ class Pipelines:
                 frame["decision"] = "kept champion" if champ else "no model"
             frame["why"] = verdict["why"]
             out["frames"][tf] = frame
-        decision = "promoted" if promoted else "retired" if retired else ("kept champion" if champions else "no model")
+        decision = ("promoted" if promoted else "retired" if retired else "candidate pending" if waiting
+                    else ("kept champion" if champions else "no model"))
         why = "; ".join(f"{tf}: {f['why']}" for tf, f in out["frames"].items())
-        return {**out, "decision": decision, "why": why, "_record": {"champion": champions}}
+        return {**out, "decision": decision, "why": why, "_record": {"champion": champions, "pending": pending}}
 
     # --- kronos --------------------------------------------------------------------------------------------------------
 
     async def _run_kronos(self, rec: dict) -> dict:
         ml = self.services.ml
         champions = dict(rec.get("champion") or {})
+        pending = dict(rec.get("pending") or {})
         champ = champions.get("5m")
         series, skipped = await self._dataset("5m", 90)
         if not series:
@@ -451,12 +535,16 @@ class Pipelines:
                "metrics": {"cross_entropy": ce, "forecasts": fc, "steps": res.get("steps"), "loss_start": res.get("loss_start"),
                            "loss_end": res.get("loss_end"), "train_seconds": res.get("train_seconds")},
                "evaluation": fc.get("pretrained"), "candidate": res.get("variant_id")}
+        champ_fails = bool(champ and ce.get("champion") is not None and ce.get("pretrained") is not None and ce["champion"] > ce["pretrained"])
         if res.get("better") and skill_ok:
-            champions["5m"] = {"id": res.get("variant_id"), "ahead": DIRECTION_FRAMES["5m"], "since": time.time(), "cross_entropy": ce.get("fine_tuned"),
-                               "skill": tuned_skill, "direction_hit_rate": (fc.get("fine_tuned") or {}).get("direction_hit_rate")}
+            new = {"id": res.get("variant_id"), "ahead": DIRECTION_FRAMES["5m"], "since": time.time(), "cross_entropy": ce.get("fine_tuned"),
+                   "skill": tuned_skill, "direction_hit_rate": (fc.get("fine_tuned") or {}).get("direction_hit_rate")}
             why = f"the fine-tuned weights forecast the held-out bars better (cross-entropy {ce.get('fine_tuned')} vs {ref} {ce.get(ref)})"
-            return {**run, "decision": "promoted", "why": why, "_record": {"champion": champions}}
-        if champ and ce.get("champion") is not None and ce.get("pretrained") is not None and ce["champion"] > ce["pretrained"]:
+            how = self._passed(champions, pending, "5m", new, champ_fails, why, run["metrics"])
+            if how == "retired":
+                why += "; the fine-tuned champion in use now forecasts them worse than the pre-trained weights: back to the pre-trained until you decide"
+            return {**run, "decision": how, "why": why, "_record": {"champion": champions, "pending": pending}}
+        if champ_fails:
             champions.pop("5m", None)
             return {**run, "decision": "retired", "_record": {"champion": champions},
                     "why": "the fine-tuned champion now forecasts the held-out bars worse than the pre-trained weights: back to the pre-trained"}
@@ -475,6 +563,7 @@ class Pipelines:
         body = series_body("NIFTY", bars)
         holdout = HOLDOUT_SESSIONS * BARS_PER_SESSION_5M
         champions = dict(rec.get("champion") or {})
+        pending = dict(rec.get("pending") or {})
         champ = champions.get("nifty")
         refit = {"keep": True, "holdout": holdout}
         if champ:
@@ -511,10 +600,13 @@ class Pipelines:
         better = bool(h.get("better"))
         run = {"data": data, "metrics": metrics, "candidate": res.get("model_id")}
         if passes and better:
-            champions["nifty"] = {"id": res.get("model_id"), "since": time.time(), "metrics": metrics, "instrument": source,
-                                  "volume": "volume_z" in (res.get("features") or []) if kind == "isolation_forest" else None}
-            return {**run, "decision": "promoted", "why": f"the new fit {own}" + (" and beats the champion there" if champ else ""),
-                    "_record": {"champion": champions}}
+            new = {"id": res.get("model_id"), "since": time.time(), "metrics": metrics, "instrument": source,
+                   "volume": "volume_z" in (res.get("features") or []) if kind == "isolation_forest" else None}
+            why = f"the new fit {own}" + (" and beats the champion there" if champ else "")
+            how = self._passed(champions, pending, "nifty", new, bool(champ and champ_fails), why, metrics)
+            if how == "retired":
+                why += "; the champion in use no longer passes its own check on the latest bars: the trader fits on each call until you decide"
+            return {**run, "decision": how, "why": why, "_record": {"champion": champions, "pending": pending}}
         if champ and champ_fails:
             champions.pop("nifty", None)
             return {**run, "decision": "retired", "_record": {"champion": champions},
@@ -645,6 +737,8 @@ class Pipelines:
                     "no edge": "no model", "learning": "no model", "waiting": "waiting", "error": "error"}.get(state, "kept champion")
         if (st.get("decision") or "").startswith("rolled back"):
             decision = "retired"
+        elif (st.get("decision") or "").startswith("a new model passed"):  # MODEL_AUTO_PROMOTE off: it waits for the owner (meta.py)
+            decision = "candidate pending"
         return {"decision": decision, "why": st.get("decision") or st.get("note"), "metrics": {k: st.get(k) for k in
                 ("trades", "live_trades", "win_rate", "models", "holdout", "live_check", "champion")},
                 "_record": {"champion": {"all": st["champion"]} if st.get("champion") and st.get("useful") else {}}}

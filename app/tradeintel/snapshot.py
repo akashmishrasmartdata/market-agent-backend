@@ -481,9 +481,10 @@ def intelligence(rows: List[list], now: float) -> Optional[dict]:
 SIDE_FIELDS = ("ltp", "bid", "ask", "bid_qty", "ask_qty", "volume", "oi", "chg_oi", "iv", "delta", "gamma", "theta", "vega")
 
 
-def chain_doc(chain: dict, near: Optional[int] = None) -> Optional[dict]:
+def chain_doc(chain: dict, near: Optional[int] = None, keys: bool = False) -> Optional[dict]:
     """A chain as compact columns (strikes and, for CE and PE, each field's values in strike order). near: only this
-    many strikes each side of the ATM. Greeks and IV are Upstox's own (provider values); rho is not given by Upstox."""
+    many strikes each side of the ATM. keys: each contract's Upstox instrument key too (the recorder's in-memory ring,
+    to match a traded leg to its own contract). Greeks and IV are Upstox's own (provider values); rho is not given."""
     rows = list(chain.get("rows") or [])
     s = chain.get("summary") or {}
     if not rows:
@@ -495,6 +496,8 @@ def chain_doc(chain: dict, near: Optional[int] = None) -> Optional[dict]:
     doc = {"strikes": [r["strike"] for r in rows]}
     for side in ("ce", "pe"):
         doc[side] = {f: [_r((r.get(side) or {}).get(f), 4) for r in rows] for f in SIDE_FIELDS}
+    if keys:
+        doc["keys"] = {side: [(r.get(side) or {}).get("key") for r in rows] for side in ("ce", "pe")}
     doc["source"] = "Upstox option chain (IV and Greeks as Upstox gives them; rho not given)"
     return doc
 
@@ -524,12 +527,17 @@ def options_part(chain: Optional[dict], chain_at: Optional[float], nxt: Optional
             if i is not None and i - 2 >= 0 and i + 2 < len(rows):
                 p_iv, c_iv = _num((rows[i - 2].get("pe") or {}).get("iv")), _num((rows[i + 2].get("ce") or {}).get("iv"))
                 skew = _r(p_iv - c_iv) if p_iv and c_iv else None
-        hc = max(rows, key=lambda r: (r.get("ce") or {}).get("oi") or 0) if rows else None
-        hp = max(rows, key=lambda r: (r.get("pe") or {}).get("oi") or 0) if rows else None
+        # the highest OI among the strikes whose OI Upstox gave (a missing OI is unknown, never 0), and how many gave it
+        ce_oi = [r for r in rows if _num((r.get("ce") or {}).get("oi")) is not None]
+        pe_oi = [r for r in rows if _num((r.get("pe") or {}).get("oi")) is not None]
+        hc = max(ce_oi, key=lambda r: _num(r["ce"]["oi"])) if ce_oi else None
+        hp = max(pe_oi, key=lambda r: _num(r["pe"]["oi"])) if pe_oi else None
         exp = chain.get("expiry")
         dte_days = (date.fromisoformat(exp) - ist(now).date()).days if exp else None
         out.update({
-            "expiry": exp, "read_s_ago": round(now - chain_at) if chain_at else None, "days_to_expiry": s.get("days_to_expiry"), "calendar_days_to_expiry": dte_days,
+            "expiry": exp, "read_s_ago": round(max(0.0, now - chain_at)) if chain_at else None,
+            "oi_coverage": {"strikes": len(rows), "ce_with_oi": len(ce_oi), "pe_with_oi": len(pe_oi),
+                            "note": "Upstox's own summary (PCR, totals, max pain) counts a missing OI as 0"}, "days_to_expiry": s.get("days_to_expiry"), "calendar_days_to_expiry": dte_days,
             "expiry_day": dte_days == 0 if dte_days is not None else None, "lot_size": chain.get("lot_size"),
             **{k: s.get(k) for k in ("spot", "atm_strike", "pcr_oi", "pcr_volume", "total_ce_oi", "total_pe_oi", "ce_chg_oi", "pe_chg_oi", "max_pain",
                                      "support", "resistance", "atm_iv", "expected_move", "expected_move_pct", "atm_straddle")},
@@ -544,11 +552,15 @@ def options_part(chain: Optional[dict], chain_at: Optional[float], nxt: Optional
         out["term_structure_iv_pts"] = _r(b - a) if a and b else None
     if fut and fut.get("oi") and fut_open_oi:
         d_oi = fut["oi"] - fut_open_oi
-        up = (fut.get("change") or 0) > 0
+        chg = _num(fut.get("change"))
         out["fut_oi"] = fut["oi"]
         out["fut_oi_change"] = _r(d_oi, 0)
         out["fut_oi_change_pct"] = pct(fut["oi"], fut_open_oi)
-        out["fut_oi_buildup"] = ("long buildup" if up else "short buildup") if d_oi > 0 else ("short covering" if up else "long unwinding") if d_oi < 0 else "flat"
+        if chg is None:  # the price change unknown: the buildup is unknown, never guessed from a missing value
+            out["fut_oi_buildup"] = None
+        else:
+            up = chg > 0
+            out["fut_oi_buildup"] = ("long buildup" if up else "short buildup") if d_oi > 0 else ("short covering" if up else "long unwinding") if d_oi < 0 else "flat"
     return out or None
 
 

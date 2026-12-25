@@ -88,7 +88,7 @@ def test_the_retrospective_day_is_never_a_feature():
     assert retro["retrospective"] is True and retro["direction"] == "bullish"
     assert not [k for k in A.FEATURES if "retro" in k] and not [k for k in A.CATEGORIES if "retro" in k]
     row = {"trade_id": "t", "day": DAY.isoformat(), "open": False, "net": 10.0, "result": "WIN", "entry_at": ep(DAY, 10, 0), "m_snapshot_id": "m",
-           "m_at": ep(DAY, 9, 59, 30), "retro_day": retro, "retro_direction": "bullish"}
+           "m_at": ep(DAY, 9, 59, 30), "m_available_at": ep(DAY, 9, 59, 35), "retro_day": retro, "retro_direction": "bullish"}
     ds = A.dataset([row])
     assert not [k for k in ds["rows"][0] if "retro" in k]
 
@@ -112,7 +112,7 @@ def test_a_contract_s_features_come_from_chains_recorded_before_the_entry():
 
 def trow(i, day, entry, exit_, net, sid="s", **kw):
     r = {"trade_id": f"t{i}", "sid": sid, "day": day, "open": False, "net": net, "result": "WIN" if net > 0 else "LOSS", "entry_at": entry,
-         "exit_at": exit_, "m_snapshot_id": f"m{i}", "m_at": entry - 30, "m_regime": "sideways", "market_complete": True}
+         "exit_at": exit_, "m_snapshot_id": f"m{i}", "m_at": entry - 30, "m_available_at": entry - 25, "m_regime": "sideways", "market_complete": True}
     r.update(kw)
     return r
 
@@ -121,6 +121,8 @@ def test_the_strategy_s_history_counts_only_trades_closed_before_the_entry():
     d = DAY.isoformat()
     rows = [trow(1, d, ep(DAY, 10, 0), ep(DAY, 11, 0), 100.0), trow(2, d, ep(DAY, 10, 30), ep(DAY, 12, 0), -50.0),
             trow(3, d, ep(DAY, 11, 30), ep(DAY, 13, 0), 20.0), trow(4, d, ep(DAY, 12, 30), ep(DAY, 13, 30), 5.0)]
+    for r in rows:  # its result was in the database at its exit (3.1: the history needs that time; unknown leaves it empty)
+        r["outcome_available_at"] = r["exit_at"]
     h = A.strategy_history(rows)
     assert h["t1"]["s_prev_trades"] == 0 and h["t2"]["s_prev_trades"] == 0  # t1 was still open at t2's entry
     assert h["t3"]["s_prev_trades"] == 1 and h["t4"]["s_prev_trades"] == 2
@@ -280,7 +282,7 @@ def test_retention_deletes_only_verified_matching_raw_days_and_never_the_critica
     assert len(st.d["sector_snapshots"]) == 9
     a.cfg.retention_days = (DAY - date(2026, 12, 3)).days  # the days before 3 Dec
     # corrupt the file of one day, add a record the archive lacks to another
-    p = tmp_path / AR.Archiver.key("sector_snapshots", "2026-12-01")
+    p = tmp_path / AR.Archiver.file_of(st.d["archive_manifests"]["arc:sector_snapshots:2026-12-01"])
     p.write_bytes(b"not a parquet file")
     asyncio.run(st.put("indicator_snapshots", {"_id": "late", "day": "2026-12-02", "at": 2e9}))
     asyncio.run(a.retention(NOW))

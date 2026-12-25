@@ -134,6 +134,13 @@ def _passed(sid: str, version: int, definition: dict) -> dict:
             "at": time.time(), "candidates": []}
 
 
+@pytest.fixture
+def auto_apply(monkeypatch):
+    """These tests are about a passing change applied by itself: the server's switch on (OPTIMIZER_AUTO_APPLY). The
+    default (off: proposed only) is tested at the end of this file."""
+    monkeypatch.setattr(config, "OPTIMIZER_AUTO_APPLY", True, raising=False)
+
+
 def _job(monkeypatch, busy=None, live_enabled=False):
     async def fake(market, definition, symbols, days, plan, progress):
         return _passed("ema-crossover", 1, definition)
@@ -152,7 +159,7 @@ async def _version(sid: str) -> tuple:
         return row.version, row.definition
 
 
-def test_a_passed_change_becomes_the_next_version_and_is_rolled_back_when_live_does_worse(monkeypatch):
+def test_a_passed_change_becomes_the_next_version_and_is_rolled_back_when_live_does_worse(monkeypatch, auto_apply):
     async def go():
         await store.ensure_builtins()
         o = _job(monkeypatch)
@@ -175,7 +182,7 @@ def test_a_passed_change_becomes_the_next_version_and_is_rolled_back_when_live_d
     assert after["applied"][-1]["state"] == "rolled back" and after["applied"][-1]["back_to"] == v2
 
 
-def test_a_change_is_only_proposed_during_a_paper_run_or_on_a_real_orders_server_then_applied_by_hand(monkeypatch):
+def test_a_change_is_only_proposed_during_a_paper_run_or_on_a_real_orders_server_then_applied_by_hand(monkeypatch, auto_apply):
     async def go():
         await store.ensure_builtins()
         o = _job(monkeypatch, busy="a paper run of Desk uses it")
@@ -222,7 +229,7 @@ def test_the_evening_schedule_takes_the_strategy_in_use_waiting_longest_one_at_a
     assert again is None and third is None  # ema-crossover ran a day ago (every 7 days), momentum just now
 
 
-def test_the_optimizer_routes(client, monkeypatch):
+def test_the_optimizer_routes(client, monkeypatch, auto_apply):
     v = client.get("/v1/trading/optimizer", headers=KEY)
     assert v.status_code == 200 and v.json()["settings"]["auto_apply"] is True and v.json()["settings"]["every_days"] == 7
     r = client.put("/v1/trading/optimizer/settings", json={"auto_apply": False, "days": 250}, headers=KEY)
@@ -237,3 +244,74 @@ def test_the_optimizer_routes(client, monkeypatch):
     assert client.post("/v1/trading/optimizer/ema-crossover/apply", headers=KEY).status_code == 404
     assert client.post("/v1/trading/optimizer/ema-crossover/undo", headers=KEY).status_code == 404
     assert client.get("/v1/trading/optimizer").status_code == 401
+
+
+# --- OPTIMIZER_AUTO_APPLY: off unless the server says exactly 1 / on / true / yes ---------------------------------------------
+
+
+@pytest.mark.parametrize("value,on", [(None, False), ("", False), ("0", False), ("enabled", False), ("2", False), ("of", False),
+                                      ("1", True), ("on", True), ("TRUE", True), ("yes", True)])
+def test_optimizer_auto_apply_is_off_by_default_and_parsed_strictly(value, on):
+    import os
+    import subprocess
+    import sys
+
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}  # a clean environment: nothing else read
+    if value is not None:
+        env["OPTIMIZER_AUTO_APPLY"] = value
+    out = subprocess.run([sys.executable, "-c", "from app import config; print(config.OPTIMIZER_AUTO_APPLY)"], env=env, cwd=os.path.dirname(os.path.dirname(__file__)),
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-500:]
+    assert out.stdout.strip() == str(on)
+    assert config.OPTIMIZER_AUTO_APPLY is False  # the tests' environment does not set it
+
+
+def test_with_auto_apply_off_a_passing_change_is_only_proposed_and_the_rules_in_use_stay(monkeypatch):
+    monkeypatch.setattr(config, "OPTIMIZER_AUTO_APPLY", False, raising=False)
+
+    async def go():
+        await store.ensure_builtins()
+        o = _job(monkeypatch)
+        await o.set_settings(auto_apply=True)  # the optimizer's own setting on: still nothing applied by itself
+        v0, d0 = await _version("ema-crossover")
+        await o.start("ema-crossover")
+        await o.task
+        v1, d1 = await _version("ema-crossover")
+        rec = await o.record("ema-crossover")
+        st = await o.settings()
+        await o.apply("ema-crossover")  # the owner applies it by hand
+        v2, d2 = await _version("ema-crossover")
+        return v0, d0, v1, d1, rec, st, v2, d2
+
+    v0, d0, v1, d1, rec, st, v2, d2 = run(go())
+    run_ = rec["runs"][-1]
+    assert run_["decision"] == "passed" and run_["applied"] is False and "OPTIMIZER_AUTO_APPLY" in run_["proposed"]
+    assert v1 == v0 and d1 == d0 and rec.get("applied", []) == []  # nothing applied: the parameters in use stay
+    assert st["auto_apply"] is False and st["auto_apply_setting"] is True and st["auto_apply_allowed"] is False
+    assert v2 == v0 + 1 and d2["session_end"] == "14:00"  # applied only by the owner's hand
+
+
+def test_with_auto_apply_on_a_passing_change_is_applied_as_today(monkeypatch, auto_apply):
+    async def go():
+        await store.ensure_builtins()
+        o = _job(monkeypatch)
+        v0, _ = await _version("ema-crossover")
+        await o.start("ema-crossover")
+        await o.task
+        v1, d1 = await _version("ema-crossover")
+        return v0, v1, d1, (await o.record("ema-crossover"))["runs"][-1], await o.settings()
+
+    v0, v1, d1, run_, st = run(go())
+    assert v1 == v0 + 1 and d1["session_end"] == "14:00" and run_["applied"] == {"from": v0, "to": v1} and "proposed" not in run_
+    assert st["auto_apply"] is True and st["auto_apply_allowed"] is True
+
+
+def test_a_switch_off_on_the_server_never_overwrites_the_owners_saved_auto_apply(client, monkeypatch):
+    monkeypatch.setattr(config, "OPTIMIZER_AUTO_APPLY", False, raising=False)
+    s = client.get("/v1/trading/optimizer", headers=KEY).json()["settings"]
+    assert s["auto_apply"] is False and s["auto_apply_setting"] is True and s["auto_apply_allowed"] is False
+    r = client.put("/v1/trading/optimizer/settings", json={"days": 250}, headers=KEY)
+    assert r.status_code == 200 and r.json()["auto_apply_setting"] is True and r.json()["auto_apply"] is False  # kept as saved
+    monkeypatch.setattr(config, "OPTIMIZER_AUTO_APPLY", True)
+    s = client.get("/v1/trading/optimizer", headers=KEY).json()["settings"]
+    assert s["auto_apply"] is True and s["days"] == 250

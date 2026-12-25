@@ -14,6 +14,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from . import records as R, snapshot as S
+from .recorder import _sid8, book_of
 
 logger = logging.getLogger("tradeintel.shadow")
 LABEL = {"hypothetical": True, "mode": "shadow",
@@ -21,9 +22,12 @@ LABEL = {"hypothetical": True, "mode": "shadow",
 
 
 class ShadowNotes:
-    def __init__(self, recorder) -> None:
+    def __init__(self, recorder, trial=None) -> None:
         self.rec = recorder
+        self.trial = trial  # the shadow trial (its books' ids in the signals' ids); main.py sets it
         self._sig: Dict[str, dict] = {}
+        self._eps = R.Episodes()
+        self._day: Optional[str] = None
         self._n: Dict[str, int] = {}
         self._marks: Dict[str, dict] = {}
         self._open: Dict[str, dict] = {}
@@ -42,18 +46,29 @@ class ShadowNotes:
     def note_signal(self, sid: str, s, sig: dict, now: float, st_before: dict, fut_ltp: Optional[float]) -> Optional[str]:
         try:
             d = S.day_of(now)
-            key = f"{sid}:{d}:{st_before.get('trades', 0)}:{R.version_id(s) if s is not None else ''}:{str(sig.get('why'))[:80]}"
-            doc = self._sig.get(key)
-            if doc is None:
-                n = self._n.get(f"{sid}:{d}", 0) + 1
-                self._n[f"{sid}:{d}"] = n
-                doc = R.signal_doc(f"shsig:{sid}:{d}:{n}", s, sid, sig, now, self.rec.decision_snapshot(now), st_before, fut_ltp) | LABEL
-                self._sig[key] = doc
+            book = book_of(self.trial, sid)
+            if self._day != d:
+                self._day, self._eps = d, R.Episodes()
+            base = _sid8(R.opportunity_base(s, sid, book, d, st_before, sig))
+            key = self._eps.current(base, now)
+            doc = self._sig.get(key) if key else None
+            if doc is None:  # a new opportunity (records.opportunity_base / Episodes): never an earlier one's id
+                sig_id = f"shsig:{sid}:{d}:{base}:{int(now * 1000)}"
+                prev = self._eps.start(base, sig_id, now)
+                old = self._sig.pop(prev["key"], None) if prev and not prev["ended"] else None
+                if old is not None and old.get("outcome") in ("pending", "retrying"):
+                    old.update({"ended": "lapsed", "ended_at": prev["last_at"]})
+                    self._push("signal", "shadow_signals", dict(old))
+                doc = R.signal_doc(sig_id, s, sid, sig, now, self.rec.decision_snapshot(now), st_before, fut_ltp) | LABEL
+                doc.update({"book_id": book if book != sid else None, "occurrence": f"{self.rec.owner}:{int(now * 1000)}", "opportunity_id": sig_id,
+                            "opportunity_base": base, "episode_start": now, "previous_id": prev["key"] if prev else None})
+                self._sig[sig_id] = doc
+            self._eps.seen(base, now)
             doc["attempts"] += 1
             doc["last_at"] = now
             if doc["attempts"] == 1:
-                self._push("put", "shadow_signals", dict(doc))
-            return key
+                self._push("signal", "shadow_signals", dict(doc))
+            return doc["_id"]
         except Exception as exc:  # noqa: BLE001
             self._err("signal", exc)
             return None
@@ -64,6 +79,8 @@ class ShadowNotes:
             return
         try:
             before = (doc.get("outcome"), doc.get("rejection"))
+            if trade_id or final:
+                self._eps.end(doc.get("opportunity_base"))
             if trade_id:
                 doc.update({"outcome": "traded (hypothetical)", "trade_id": f"shadow:{trade_id}", "rejection": None})
                 self._sig.pop(key, None)
@@ -73,7 +90,7 @@ class ShadowNotes:
                     self._sig.pop(key, None)
             n = doc["attempts"]
             if trade_id or final or before != (doc.get("outcome"), doc.get("rejection")) or n <= 2 or (n & (n - 1)) == 0 or n % 60 == 0:
-                self._push("put", "shadow_signals", dict(doc))
+                self._push("signal", "shadow_signals", dict(doc))
         except Exception as exc:  # noqa: BLE001
             self._err("signal result", exc)
 
@@ -105,6 +122,16 @@ class ShadowNotes:
             self._push("shadow_trade", "shadow_trades", doc)
         except Exception as exc:  # noqa: BLE001
             self._err("trade close", exc)
+
+    def note_evaluation(self, sid: str, book_id: Optional[str], status: str, reason: str, now: float, detail: Optional[dict] = None) -> None:
+        """A shadow look's outcome: counted apart (mode "shadow"), never mixed with the paper books' evaluations."""
+        try:
+            self.rec.note_evaluation(sid, book_id, status, reason, now, detail, mode="shadow")
+        except Exception as exc:  # noqa: BLE001
+            self._err("evaluation", exc)
+
+    def note_unresolved(self, *a, **kw) -> None:
+        return None  # a hypothetical position: nothing to resolve in any book
 
     def note_event(self, *a, **kw) -> None:
         return None

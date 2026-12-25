@@ -34,6 +34,27 @@ def api_key() -> str:
     return os.getenv("BACKEND_API_KEY", "")
 
 
+def admin_username() -> str:
+    """The dashboard's admin account (app/sessions.py): it signs in with ADMIN_USERNAME / ADMIN_PASSWORD and manages the
+    other users. Read on every call, like the key."""
+    return (os.getenv("ADMIN_USERNAME", "") or "admin").strip().lower()
+
+
+def admin_password() -> str:
+    """Empty = the admin cannot sign in (X-API-Key, i.e. the frontend's own server, still can)."""
+    return os.getenv("ADMIN_PASSWORD", "")
+
+
+def session_days() -> int:
+    """How long a sign-in lasts without the password (the refresh token: SESSION_DAYS, 1-365, default 30)."""
+    return max(1, min(365, _int("SESSION_DAYS", 30)))
+
+
+def access_token_hours() -> int:
+    """How long one access token lasts before the browser refreshes it (ACCESS_TOKEN_HOURS, 1-24, default 4)."""
+    return max(1, min(24, _int("ACCESS_TOKEN_HOURS", 4)))
+
+
 VERSION = "0.1.0"
 
 # The database: MongoDB Atlas only (app/mongo.py keeps every table of app/db.py as a collection). The connection string
@@ -143,6 +164,20 @@ SINGLE_STRATEGY = _on("SINGLE_STRATEGY")
 # so autonomous trading stays off until a validated version is approved. Replays (and the shadow paper test) still
 # trade. On unless set to 0 / off / false / no.
 REQUIRE_VALIDATED_STRATEGY = _on("REQUIRE_VALIDATED_STRATEGY")
+# The models' retraining pipelines (app/trading/pipelines.py) and the trade-outcome model (app/trading/meta.py): a new model
+# that passes its held-out checks takes over by itself only when MODEL_AUTO_PROMOTE is exactly 1 / on / true / yes. Off
+# (the default, a typo or an empty value included): it is kept as a pending candidate (its metrics, when and why) and the
+# model in use stays until the owner approves it (POST /v1/trading/pipelines/{key}/candidates/{slot}/approve) or rejects
+# it. A model in use that fails its own check is still retired automatically (a safety action). Read at every decision,
+# so tests may change it.
+MODEL_AUTO_PROMOTE = _strict_on("MODEL_AUTO_PROMOTE")
+# The optimizer (app/trading/optimize.py): a strategy-parameter change that passes its backtest and the unseen sessions is
+# applied as the strategy's next version by itself only when OPTIMIZER_AUTO_APPLY is exactly 1 / on / true / yes (and the
+# optimizer's own auto-apply setting is on, the server is paper-only and no paper run uses the strategy). Off (the
+# default, a typo or an empty value included): it is kept as a proposed change and the parameters in use stay until the
+# owner applies it (POST /v1/trading/optimizer/{strategy}/apply). Rolling back an applied change that does worse live is
+# not affected. Read at every run, so tests may change it.
+OPTIMIZER_AUTO_APPLY = _strict_on("OPTIMIZER_AUTO_APPLY")
 
 # The option chain recorder (app/intelligence/options_recorder.py): NIFTY and BANKNIFTY near-the-money chains, IV,
 # futures OI and India VIX recorded every 5 minutes in market hours (with the scheduler). On unless set to 0 / off.
@@ -172,5 +207,6 @@ TRADE_INTEL = _on("TRADE_INTEL")
 # On first start, with no agent in the database, create the Stock Market Intelligence agent (app/agent/defaults.py).
 SEED_DEFAULT_AGENT = _on("SEED_DEFAULT_AGENT")
 
-# Browsers allowed to call the API (comma-separated origins, e.g. http://localhost:5173). Empty = none.
+# Browsers allowed to call the API (comma-separated origins, e.g. http://localhost:5173, or the static-site frontend's
+# https://...onrender.com). Empty = none.
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]

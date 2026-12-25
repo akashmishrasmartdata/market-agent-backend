@@ -11,8 +11,8 @@ import json
 import os
 import statistics
 import time
-from datetime import timedelta
-from typing import List, Optional
+from datetime import date, timedelta
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -139,20 +139,27 @@ def _after_sessions(n: int) -> str:
 
 
 def _archive_status(rows: List[dict]) -> dict:
+    versions = sum(1 for x in rows if x.get("kind") == "version")
+    rows = [x for x in rows if x.get("kind") not in ("version", "lease")]  # each day's pointer (its latest verified version)
     if not rows:
         return {"configured": bool(os.environ.get("TI_ARCHIVE")), "files": 0, "note": "no archive written yet"}
     ok = [x for x in rows if x.get("verified")]
     return {"configured": True, "files": len(rows), "verified": len(ok), "raw_mb": round(sum(x.get("raw_mb") or 0 for x in rows), 2),
             "archive_mb": round(sum(x.get("bytes") or 0 for x in rows) / 1e6, 2), "last": rows[0].get("created_at"),
-            "deleted_from_db": sum(1 for x in rows if x.get("deleted_at"))}
+            "deleted_from_db": sum(1 for x in rows if x.get("deleted_at")), "file_versions": versions,
+            "deleting_interrupted": sum(1 for x in rows if x.get("deleting") and not x.get("deleted_at"))}
 
 
 DURABILITY = {
     "queue": "the trial's records wait in memory, in order, while the database cannot take them; the critical ones are never dropped for room",
-    "stop": "a stop writes the queue (10 s); what is left goes to the local spool (TI_SPOOL_DIR)",
-    "restart_same_disk": "the spool is read back first",
-    "restart_new_disk": "Render gives a deploy a new disk: the spool is gone; trades are rebuilt from the trial's books, and an earlier run's "
-                        "unwritten records are counted in a records_lost row",
+    "wal": "every critical record (trades, legs, events, signals, rejections, evaluations) is first written to a local log (WAL in "
+           "TI_SPOOL_DIR, one folder per run, flushed at once, fsync at most each second) and leaves it only when the database has "
+           "acknowledged it; past the memory's room it stays in the WAL and is read back in order",
+    "stop": "a stop writes the queue (10 s); what is left stays in the WAL",
+    "restart_same_disk": "a new run claims a dead run's WAL (atomic rename, heartbeat, fencing: one claimer), copies its records to its own WAL "
+                         "first, then writes them once (revision-checked: an older record never replaces a newer one)",
+    "restart_new_disk": "without a persistent disk a deploy gets a new disk: the WAL is gone; trades are rebuilt from the trial's books, and an "
+                        "earlier run's unwritten records are counted in a records_lost row (a Render persistent disk at TI_SPOOL_DIR keeps it)",
     "refused_record": "tried 3 times, then kept whole as JSON in a write_failed row",
     "quota": "Atlas over its quota refuses every write: handled as an outage; the guard stops the raw series well before",
     "market_snapshots": "taken only while they can be written; a missing minute is a gap row",
@@ -342,7 +349,8 @@ async def _export_meta(st, dataset: str, rows: List[dict], f, t, sid: Optional[s
 async def export(request: Request, dataset: str = "trades", format: str = "csv", frm: Optional[str] = Query(None, alias="from"),
                  to: Optional[str] = None, sid: Optional[str] = None, regime: Optional[str] = None, feature_groups: Optional[str] = None,
                  complete_only: bool = False, family: Optional[str] = None, train: float = Query(0.6, gt=0, lt=1),
-                 valid: float = Query(0.2, ge=0, lt=1), embargo_days: int = Query(1, ge=0, le=10), meta: bool = False) -> Response:
+                 valid: float = Query(0.2, ge=0, lt=1), embargo_days: int = Query(1, ge=0, le=10), meta: bool = False,
+                 source: str = "paper") -> Response:
     """A file of these days' records: dataset = trades (flat, with the market at the decision) | legs | events | signals |
     rejected | days | learning | snapshots | data_quality | ml (the research dataset; family = one of the model families
     for its prepared matrix); format = csv | json | parquet. Filters: sid, the dates, regime (an entry regime class),
@@ -357,24 +365,26 @@ async def export(request: Request, dataset: str = "trades", format: str = "csv",
         raise HTTPException(400, f"family is for dataset=ml, one of {', '.join(RS.FAMILIES)}.")
     if dataset == "ml" and train + valid >= 1:
         raise HTTPException(400, "train + valid must leave a test part (under 1).")
+    if source not in A.SOURCES or (source != "paper" and dataset not in ("trades", "ml")):
+        raise HTTPException(400, "source is paper, or shadow for dataset=trades | ml (hypothetical trades, never pooled with paper).")
     groups = _groups(feature_groups)
     f, t = _span(frm, to)
     sid = _sid(request, sid)
     st = _store(request)
     ds = None
-    filters = {"regime": regime, "feature_groups": groups, "complete_only": complete_only, "family": family}
+    filters = {"regime": regime, "feature_groups": groups, "complete_only": complete_only, "family": family, "source": source}
     if dataset == "trades":
-        rows = [r for r in await A.trades_with_market(st, f, t, sid, limit=100000)
+        rows = [r for r in await A.trades_with_market(st, f, t, sid, limit=100000, source=source)
                 if _regime_ok(r, regime) and (not complete_only or r.get("market_complete") is not False)]
     elif dataset == "ml":
-        ds = A.dataset(await A.trades_with_market(st, f, t, sid, closed_only=True, limit=100000), train, valid, embargo_days,
-                       complete_only=complete_only, feature_groups=groups, regime=regime)
+        ds = A.dataset(await A.trades_with_market(st, f, t, sid, closed_only=True, limit=100000, source=source), train, valid, embargo_days,
+                       complete_only=complete_only, feature_groups=groups, regime=regime, source=source)
         rows = RS.model_matrix(ds, family)["rows"] if family else ds["rows"]
         filters.update({"train": train, "valid": valid, "embargo_days": embargo_days})
     else:
         q = A.day_filter(f, t, None if dataset in ("snapshots", "data_quality") else sid)
         rows = await st.find(EXPORTS[dataset], q, sort=[("at", 1)] if dataset not in ("days",) else [("day", 1)], limit=200000)
-    name = f"tradeintel-{dataset}{'-' + family if family else ''}{'-' + sid if sid else ''}-{f.isoformat()}-to-{t.isoformat()}.{format}"
+    name = f"tradeintel-{dataset}{'-shadow' if source == 'shadow' else ''}{'-' + family if family else ''}{'-' + sid if sid else ''}-{f.isoformat()}-to-{t.isoformat()}.{format}"
     head = {"Content-Disposition": f'attachment; filename="{name}"'}
     if format == "csv":
         return Response(A.to_csv(rows), media_type="text/csv; charset=utf-8", headers=head)
@@ -389,19 +399,56 @@ async def export(request: Request, dataset: str = "trades", format: str = "csv",
     return Response(body, media_type="application/vnd.apache.parquet", headers=head)
 
 
+def _ds_params(f, t, sid, train, valid, embargo_days, regime, groups, complete_only, pit_strict, normal_only, kind, feature_time, folds, source) -> dict:
+    return {"from": f.isoformat(), "to": t.isoformat(), "sid": sid, "train": train, "valid": valid, "embargo_days": embargo_days, "regime": regime,
+            "feature_groups": groups, "complete_only": complete_only, "pit_strict": pit_strict, "normal_only": normal_only, "kind": kind,
+            "feature_time": feature_time, "folds": folds, "source": source}
+
+
+async def _make_dataset(request: Request, frm, to, sid, train, valid, embargo_days, regime, feature_groups, complete_only, pit_strict, normal_only,
+                        kind, feature_time, folds, source, frozen_id=None, with_params: bool = False):
+    if train + valid >= 1:
+        raise HTTPException(400, "train + valid must leave a test part (under 1).")
+    if kind not in (None, "normal", "manual", "rebuilt", "all"):
+        raise HTTPException(400, "kind is normal, manual, rebuilt or all.")
+    if feature_time not in ("decision", "fill"):
+        raise HTTPException(400, "feature_time is decision or fill.")
+    if source not in A.SOURCES:
+        raise HTTPException(400, f"source is one of {', '.join(A.SOURCES)}.")
+    groups = _groups(feature_groups)
+    f, t = _span(frm, to)
+    sid = _sid(request, sid)
+    st = _store(request)
+    frozen = None
+    if frozen_id:
+        kept = await st.get("ml_dataset_versions", frozen_id)
+        if not kept or not kept.get("split_of"):
+            raise HTTPException(404, f"no kept dataset {frozen_id} with its split (POST /dataset/freeze keeps one).")
+        frozen = kept["split_of"]
+    ds = A.dataset(await A.trades_with_market(st, f, t, sid, closed_only=True, limit=100000, source=source), train, valid, embargo_days,
+                   complete_only=complete_only, feature_groups=groups, regime=regime, pit_strict=pit_strict, normal_only=normal_only, frozen=frozen,
+                   feature_time=feature_time, folds=folds, kind=kind, source=source)
+    if with_params:
+        return ds, _ds_params(f, t, sid, train, valid, embargo_days, regime, groups, complete_only, pit_strict, normal_only, kind, feature_time, folds, source)
+    return ds
+
+
 @router.get("/dataset")
 async def dataset(request: Request, frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None, sid: Optional[str] = None,
                   train: float = Query(0.6, gt=0, lt=1), valid: float = Query(0.2, ge=0, lt=1), embargo_days: int = Query(1, ge=0, le=10),
-                  rows: bool = False, regime: Optional[str] = None, feature_groups: Optional[str] = None, complete_only: bool = False) -> dict:
-    """The research dataset (point in time: features from each trade's decision snapshot only; split by day, oldest
-    first, with an embargo between the parts). Its description, and its rows with rows=true. INSUFFICIENT DATA until
-    there are enough sessions and trades; no model is trained or used here."""
-    if train + valid >= 1:
-        raise HTTPException(400, "train + valid must leave a test part (under 1).")
-    groups = _groups(feature_groups)
-    f, t = _span(frm, to)
-    ds = A.dataset(await A.trades_with_market(_store(request), f, t, _sid(request, sid), closed_only=True, limit=100000), train, valid, embargo_days,
-                   complete_only=complete_only, feature_groups=groups, regime=regime)
+                  rows: bool = False, regime: Optional[str] = None, feature_groups: Optional[str] = None, complete_only: bool = False,
+                  pit_strict: bool = True, normal_only: bool = True, frozen_id: Optional[str] = None, kind: Optional[str] = None,
+                  feature_time: str = "decision", folds: int = Query(0, ge=0, le=10), source: str = "paper") -> dict:
+    """The research dataset (point in time: features from each trade's decision snapshot only, complete before the
+    decision; split by day, oldest first, with an embargo between the parts). Its description, and its rows with
+    rows=true. Defaults are for training: pit_strict (only rows whose point in time is verified: the unverified v1 rows
+    are left out) and normal_only (no manual exits or rebuilt trades; kind=manual | rebuilt gives those apart, kind=all
+    every trade, research only). feature_time: decision (default: no feature known only at the fill) or fill. folds:
+    walk-forward folds. source: paper (default) or shadow (hypothetical trades, never pooled with paper). frozen_id: a
+    kept dataset's split (its trades keep their parts; newer ones are "new", later ones for a kept day "late").
+    INSUFFICIENT DATA until there are enough sessions and trades; no model is trained or used here."""
+    ds = await _make_dataset(request, frm, to, sid, train, valid, embargo_days, regime, feature_groups, complete_only, pit_strict, normal_only,
+                             kind, feature_time, folds, source, frozen_id)
     ds["readiness"] = RS.readiness(ds)
     if not rows:
         ds = {**ds, "rows": len(ds["rows"])}
@@ -459,21 +506,49 @@ async def features(request: Request) -> dict:
 @router.post("/dataset/version")
 async def dataset_version(request: Request, frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None, sid: Optional[str] = None,
                           train: float = Query(0.6, gt=0, lt=1), valid: float = Query(0.2, ge=0, lt=1), embargo_days: int = Query(1, ge=0, le=10),
-                          regime: Optional[str] = None, feature_groups: Optional[str] = None, complete_only: bool = False) -> dict:
-    """Keeps this dataset's description in ml_dataset_versions (how to make it again and which trades it holds; its rows
-    come from the records). The same dataset gives the same id: it is kept once."""
-    if train + valid >= 1:
-        raise HTTPException(400, "train + valid must leave a test part (under 1).")
-    groups = _groups(feature_groups)
-    f, t = _span(frm, to)
-    sid = _sid(request, sid)
+                          regime: Optional[str] = None, feature_groups: Optional[str] = None, complete_only: bool = False,
+                          pit_strict: bool = True, normal_only: bool = True, kind: Optional[str] = None, feature_time: str = "decision",
+                          folds: int = Query(0, ge=0, le=10), source: str = "paper") -> dict:
+    """Keeps this dataset's description in ml_dataset_versions (how to make it again, which trades it holds and in
+    which part, and its rows' SHA-256; not its rows: POST /dataset/freeze keeps those). The same dataset gives the same
+    id: it is kept once. POST /dataset/verify makes it again and compares."""
     st = _store(request)
-    ds = A.dataset(await A.trades_with_market(st, f, t, sid, closed_only=True, limit=100000), train, valid, embargo_days,
-                   complete_only=complete_only, feature_groups=groups, regime=regime)
-    params = {"from": f.isoformat(), "to": t.isoformat(), "sid": sid, "train": train, "valid": valid, "embargo_days": embargo_days,
-              "regime": regime, "feature_groups": groups, "complete_only": complete_only}
+    ds, params = await _make_dataset(request, frm, to, sid, train, valid, embargo_days, regime, feature_groups, complete_only, pit_strict,
+                                     normal_only, kind, feature_time, folds, source, with_params=True)
     new = await st.add_new("ml_dataset_versions", A.dataset_meta(ds, params))
-    return {"id": ds["id"], "new": new, "rows": len(ds["rows"]), "status": ds["status"], "splits": ds["splits"]}
+    return {"id": ds["id"], "new": new, "rows": len(ds["rows"]), "status": ds["status"], "splits": ds["splits"], "content_sha256": ds["content_sha256"]}
+
+
+@router.post("/dataset/verify")
+async def dataset_verify(request: Request, id: str) -> dict:
+    """Makes a kept dataset again from the records (its own parameters and its kept split) and compares: the same
+    trades, the same parts and the same rows' SHA-256, or what differs (a record changed or added since)."""
+    st = _store(request)
+    kept = await st.get("ml_dataset_versions", id)
+    if not kept:
+        raise HTTPException(404, f"no kept dataset {id}.")
+    p = kept.get("params") or {}
+    f, t = _span(p.get("from"), p.get("to"))
+    src = p.get("source") or "paper"
+    # a dataset kept before Phase 3 was made with pit_strict / normal_only off: its own parameters are used, never the new defaults
+    ds = A.dataset(await A.trades_with_market(st, f, t, p.get("sid"), closed_only=True, limit=100000, source=src), p.get("train", 0.6), p.get("valid", 0.2),
+                   p.get("embargo_days", 1), complete_only=p.get("complete_only", False), feature_groups=p.get("feature_groups") or None,
+                   regime=p.get("regime"), pit_strict=p.get("pit_strict", False), normal_only=p.get("normal_only", False), frozen=kept.get("split_of"),
+                   feature_time=p.get("feature_time") or "decision", folds=p.get("folds") or 0, kind=p.get("kind"), source=src)
+    stored = await A.load_frozen(st, id) if kept.get("rows_stored") or kept.get("state") else None
+    now_split = {r["trade_id"]: r["split"] for r in ds["rows"]}
+    was = kept.get("split_of") or {k: None for k in kept.get("trade_ids") or []}
+    gone = sorted(set(was) - set(now_split))
+    added = sorted(set(now_split) - set(was))
+    moved = sorted(k for k in set(was) & set(now_split) if was[k] is not None and was[k] != now_split[k])
+    same_rows = [r for r in ds["rows"] if r["trade_id"] in was]
+    sha = A.rows_sha256(same_rows)
+    return {"id": id, "kept_sha256": kept.get("content_sha256"), "now_sha256_of_kept_trades": sha,
+            "same": bool(kept.get("content_sha256")) and sha == kept.get("content_sha256") and not gone and not moved,
+            "missing_trades": gone, "new_trades": added, "moved_split": moved, "late_trades": ds.get("late"),
+            "frozen_rows": None if stored is None else {"ok": stored["ok"], "problems": stored["problems"], "rows": len(stored["rows"]), "state": kept.get("state")},
+            "note": "new trades never enter the kept parts (they are 'new'); a different SHA-256 with the same trades means a kept record changed "
+                    "(for example a trade's post-trade marks were merged after the dataset was kept)"}
 
 
 @router.get("/datasets")
@@ -483,6 +558,279 @@ async def datasets(request: Request) -> dict:
     models = await _store(request).find("ml_model_versions", {}, sort=[("created_at", -1)], limit=200)
     return {"datasets": rows, "models": models,
             "note": "no model is trained yet: a model needs enough independent sessions and trades, and stays in research (it never trades)"}
+
+
+@router.post("/dataset/freeze")
+async def dataset_freeze(request: Request, frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None, sid: Optional[str] = None,
+                         train: float = Query(0.6, gt=0, lt=1), valid: float = Query(0.2, ge=0, lt=1), embargo_days: int = Query(1, ge=0, le=10),
+                         regime: Optional[str] = None, feature_groups: Optional[str] = None, complete_only: bool = False,
+                         pit_strict: bool = True, normal_only: bool = True, kind: Optional[str] = None, feature_time: str = "decision",
+                         folds: int = Query(0, ge=0, le=10), source: str = "paper", confirm: bool = False) -> dict:
+    """Freezes this dataset: its exact rows (dataset_rows, chunks with their own SHA-256), its feature schema, every
+    row's part and the rows' SHA-256, written once and never replaced (a trade recorded later never changes it; it
+    shows as "late" or "new" against it). confirm=true. Nothing is trained."""
+    if not confirm:
+        raise HTTPException(400, "A freeze needs confirm=true (it writes the dataset's rows once; they are never replaced).")
+    st = _store(request)
+    ds, params = await _make_dataset(request, frm, to, sid, train, valid, embargo_days, regime, feature_groups, complete_only, pit_strict,
+                                     normal_only, kind, feature_time, folds, source, with_params=True)
+    if not ds["rows"]:
+        raise HTTPException(409, "No rows to freeze for these settings (" + "; ".join(ds.get("why") or ["no closed trades"]) + ").")
+    out = await A.freeze(st, ds, params)
+    if not out.get("ok"):  # never reported as frozen when it does not verify (Phase 3.1)
+        raise HTTPException(409, f"The dataset was not frozen: {out.get('id')} is {out.get('state')}, its rows did not verify after they were "
+                                 "written (" + "; ".join(out.get("problems") or ["unknown"]) + "). Nothing is served from it; freeze it again.")
+    return {**out, "status": ds["status"], "splits": ds["splits"], "schema": ds.get("schema"), "for_training": ds.get("for_training"),
+            "note": "frozen for research (VERIFIED); no model is trained, promoted or used"}
+
+
+@router.get("/dataset/frozen")
+async def dataset_frozen(request: Request, id: str, rows: bool = False, format: Optional[str] = None) -> Response:
+    """A frozen dataset's description and its exact rows with the integrity check (every chunk's SHA-256, the whole
+    rows' SHA-256 and the count). format = csv | json | parquet gives the rows as a file (the integrity is checked
+    first: a dataset that fails it is not served as a file)."""
+    got = await A.load_frozen(_store(request), id)
+    if got["meta"] is None:
+        raise HTTPException(404, f"no kept dataset {id}.")
+    if format:
+        if format not in ("csv", "json", "parquet"):
+            raise HTTPException(400, "format is csv, json or parquet.")
+        if not got["ok"]:
+            raise HTTPException(409, "The frozen dataset fails its integrity check: " + "; ".join(got["problems"]))
+        head = {"Content-Disposition": f'attachment; filename="tradeintel-frozen-{id.replace(":", "-")}.{format}"'}
+        m = got["meta"]
+        info = {"dataset_id": id, "version": m.get("version"), "content_sha256": m.get("content_sha256"), "params": m.get("params"),
+                "schema": m.get("schema"), "splits": m.get("splits"), "frozen_at": m.get("frozen_at"), "status": m.get("status"),
+                "validation": "NOT VALIDATED", "features": m.get("features")}
+        if format == "csv":
+            return Response(A.to_csv(got["rows"]), media_type="text/csv; charset=utf-8", headers=head)
+        if format == "json":
+            return Response(json.dumps({"meta": info, "rows": got["rows"]}, default=str), media_type="application/json", headers=head)
+        try:
+            return Response(A.to_parquet(got["rows"], info), media_type="application/vnd.apache.parquet", headers=head)
+        except ImportError as exc:
+            raise HTTPException(501, "Parquet needs pyarrow on the server; CSV and JSON work without it.") from exc
+    body = {"meta": {k: v for k, v in got["meta"].items() if k not in ("trade_ids", "split_of", "row_ids")}, "ok": got["ok"], "problems": got["problems"],
+            "rows": got["rows"] if rows else len(got["rows"])}
+    return Response(json.dumps(body, default=str), media_type="application/json")
+
+
+@router.get("/dataset/pit")
+async def dataset_pit(request: Request, trade_id: str, source: str = "paper") -> dict:
+    """One trade's point-in-time check: its decision time, when each source was known (the market snapshot, the
+    contracts' chain, the strategy's earlier exits) and each feature group's state (verified, after_decision, at_fill
+    or none). A group not verified is left empty in the dataset."""
+    if source not in A.SOURCES:
+        raise HTTPException(400, f"source is one of {', '.join(A.SOURCES)}.")
+    st = _store(request)
+    doc = await st.get(A.SOURCES[source], trade_id)
+    if not doc:
+        raise HTTPException(404, f"no {source} trade {trade_id}.")
+    d = date.fromisoformat(doc["day"])
+    rows = await A.trades_with_market(st, d, d, doc.get("sid"), limit=100000, source=source)
+    mine = next((r for r in rows if r.get("trade_id") == trade_id), None)
+    if mine is None:
+        raise HTTPException(404, f"trade {trade_id} has no row.")
+    sh = A.strategy_history(rows, strict=True).get(trade_id) or {}
+    groups = A.feature_pit(mine, sh)
+    return {"trade_id": trade_id, "sid": mine.get("sid"), "version_id": mine.get("version_id"), "book_id": mine.get("book_id"),
+            "decision_at": mine.get("decision_at"), "decision_at_source": mine.get("decision_at_source"), "entry_at": mine.get("entry_at"),
+            "fill_at": mine.get("fill_at"), "quote_at": mine.get("quote_at"), "exit_decision_at": mine.get("exit_decision_at"),
+            "exit_fill_at": mine.get("exit_fill_at"),
+            "snapshot": {"id": mine.get("m_snapshot_id"), "at": mine.get("m_at"), "available_at": mine.get("m_available_at"), "state": A.pit_state(mine)},
+            "contract_available_at": mine.get("c_available_at"), "strategy_history": {"state": sh.get("_state"), "available_at": sh.get("_prior_max_avail"),
+                                                                                      "earlier_unknown": sh.get("_unknown")},
+            "outcome_available_at": mine.get("outcome_available_at"), "groups": groups,
+            "note": "the strategy-history check here uses the same day's trades only; the dataset checks every earlier trade"}
+
+
+@router.get("/evaluations")
+async def evaluations(request: Request, frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None, sid: Optional[str] = None,
+                      mode: str = "paper", changes: bool = False) -> dict:
+    """Every look of each strategy (also those with no trade): how many, each status's count (NO_SIGNAL, STALE_DATA,
+    OUTSIDE_ENTRY_WINDOW, SIGNAL_GENERATED, TRADE_EXECUTED, ...), the most frequent reasons, and the minutes each was
+    switched on. changes=true adds each status change with its decision snapshot and regime. A strategy exposes its
+    state, not each condition's result: none is invented."""
+    if mode not in ("paper", "shadow"):
+        raise HTTPException(400, "mode is paper or shadow.")
+    f, t = _span(frm, to)
+    st = _store(request)
+    q = A.day_filter(f, t, _sid(request, sid))
+    docs = await st.find("strategy_evaluations", q, sort=[("day", 1)], limit=50000)
+    evs = [d for d in docs if d.get("kind") == "evaluations" and (d.get("mode") or "paper") == mode]
+    av = [d for d in docs if d.get("kind") == "availability"]
+    names = _strategies(request)
+    out: Dict[str, dict] = {}
+    for d in evs:
+        g = out.setdefault(d["sid"], {"sid": d["sid"], "name": names.get(d["sid"], d["sid"]), "days": {}})
+        day = g["days"].setdefault(d["day"], {"books": {}, "availability": None})
+        tot = R.eval_totals([d])
+        if changes:
+            tot["changes"] = [c for part in (d.get("runs") or {}).values() for c in part.get("changes") or []]
+        day["books"][d.get("book_id") or "?"] = tot
+    av_by: Dict[tuple, List[dict]] = {}
+    for d in av:  # since 3.1 one record a strategy version and book: a day's are added up (by_book splits them)
+        av_by.setdefault((d["sid"], d["day"]), []).append(d)
+    for (sid_, day_), ds_ in av_by.items():
+        g = out.setdefault(sid_, {"sid": sid_, "name": names.get(sid_, sid_), "days": {}})
+        g["days"].setdefault(day_, {"books": {}, "availability": None})["availability"] = R.avail_totals(ds_, _session_minutes(day_))
+    for g in out.values():
+        tot = R.eval_totals([d for d in evs if d["sid"] == g["sid"]])
+        g["totals"] = tot
+        g["sessions"] = len(g["days"])
+        g["no_trade_sessions"] = sum(1 for x in g["days"].values() if not any(b.get("executions") for b in x["books"].values()))
+        g["minutes_on"] = sum((x.get("availability") or {}).get("minutes_on", 0) for x in g["days"].values())
+        g["minutes_unobserved"] = sum((x.get("availability") or {}).get("minutes_unobserved") or 0 for x in g["days"].values())
+    shown = [g for g in out.values() if g["totals"]["looks"] or g["minutes_on"]]  # a strategy off all along: not listed
+    return {"from": f.isoformat(), "to": t.isoformat(), "mode": mode, "strategies": sorted(shown, key=lambda g: g["sid"]),
+            "off_all_along": sorted(g["sid"] for g in out.values() if g not in shown),
+            "statuses": "POSITION_ALREADY_OPEN, STRATEGY_OFF, BOOK_OUTDATED, MISSING_DATA, MAX_TRADES_REACHED, OUTSIDE_ENTRY_WINDOW, STALE_DATA, "
+                        "NO_SIGNAL, DAY_FILTERED, DONE_FOR_DAY, SIGNAL_GENERATED, TRADE_EXECUTED, INSUFFICIENT_MARGIN, LOW_LIQUIDITY, "
+                        "CONTRACT_UNAVAILABLE, RULE_NOT_MET, ENTRY_REFUSED, SYSTEM_ERROR",
+            "note": "looks (one a look), signals (SIGNAL_GENERATED) and executions (TRADE_EXECUTED) are counted apart; outcomes are what came of "
+                    "each signal in its look. Counts of looks, not opportunities: one setup seen in many looks is one opportunity. Unobserved "
+                    "minutes: the recorder sampled nothing (down or not holding the lease), never counted as no-trade time. Recorded since "
+                    "the Phase 3 recorder (earlier days have none)"}
+
+
+def _session_minutes(day: str) -> int:
+    """The session's minutes up to now (a past day: all of them; today: so far)."""
+    today = A.today().isoformat()
+    if day < today:
+        return R.SESSION_MINUTES
+    if day > today:
+        return 0
+    m = S.minute_of(time.time())
+    return max(0, min(R.SESSION_MINUTES, m - (9 * 60 + 15)))
+
+
+async def _research_rows(request: Request, frm, to, source: str, sid: Optional[str] = None) -> tuple:
+    if source not in A.SOURCES:
+        raise HTTPException(400, f"source is one of {', '.join(A.SOURCES)} (never pooled: a shadow trade is hypothetical).")
+    f, t = _span(frm, to)
+    rows = await A.trades_with_market(_store(request), f, t, _sid(request, sid), closed_only=True, limit=100000, source=source)
+    return f, t, rows
+
+
+def _by(by: str):
+    try:
+        return RS.group_key(by)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/matrix")
+async def research_matrix(request: Request, dim: str = "volatility", frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None,
+                          by: str = "strategy", source: str = "paper", sid: Optional[str] = None) -> dict:
+    """Strategies (by strategy | version | book) x one market dimension's classes at entry (trend, trend_strength,
+    structure, volatility, vix, opening, breadth, concentration, sector, iv_level, iv_change, pcr, liquidity, sentiment,
+    news, session, expiry, dte, weekday): each cell's trades, sessions, win rate with its 95% interval, net, average,
+    profit factor, max drawdown, charges, expectancy with a day-block bootstrap interval, risk-adjusted return and
+    record completeness. Net after charges. NOT VALIDATED: research only."""
+    f, t, rows = await _research_rows(request, frm, to, source, sid)
+    try:
+        m = RS.matrix(rows, dim, _by(by), _strategies(request))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {**m, "from": f.isoformat(), "to": t.isoformat(), "by": by, "source": source, "dimensions": {k: v[0] for k, v in RS.MATRIX_DIMS.items()},
+            "hypothetical": source == "shadow"}
+
+
+@router.get("/report")
+async def research_report(request: Request, period: str = "day", frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None,
+                          by: str = "strategy", source: str = "paper") -> dict:
+    """Results by period (day | week | month | all = the dates given, a custom range) and strategy, net after charges,
+    with each strategy's switched-on sessions without a trade and the recorder's downtime (gaps) in the period."""
+    if period not in ("day", "week", "month", "all"):
+        raise HTTPException(400, "period is day, week, month or all.")
+    f, t, rows = await _research_rows(request, frm, to, source)
+    st = _store(request)
+    rep = RS.period_report(rows, period, _by(by))
+    on = await st.find("daily_strategy_metrics", A.day_filter(f, t), fields=("sid", "day", "on", "trades", "evaluations", "availability"), limit=200000)
+    gaps = await st.find("data_quality_events", {**A.day_filter(f, t), "kind": {"$in": list(DOWNTIME_KINDS)}}, fields=("day", "kind", "at"), limit=100000)
+    pk = (lambda d: "all") if period == "all" else (lambda d: RS.period_key(d, period))
+    traded = {(r["day"], r.get("sid")) for r in rows if r.get("day")}
+    down_days = {g["day"] for g in gaps if g.get("kind") in RECORDER_DOWN_KINDS}
+    missing_days = {g["day"] for g in gaps if g.get("kind") in MISSING_DATA_KINDS}
+    for item in rep:
+        no_trade: Dict[str, int] = {}
+        downtime: Dict[str, int] = {}
+        missing: Dict[str, int] = {}
+        for x in on:  # a session the strategy was switched on and did not trade: a no-trade session only when it was watched with its data
+            if not (x.get("on") and pk(x["day"]) == item["period"] and (x["day"], x["sid"]) not in traded):
+                continue
+            how = session_class(x, x["day"] in down_days, x["day"] in missing_days)
+            box = {"no_trade": no_trade, "downtime": downtime, "missing_data": missing}[how]
+            box[x["sid"]] = box.get(x["sid"], 0) + 1
+        item["no_trade_sessions"] = no_trade
+        item["downtime_sessions"] = downtime
+        item["missing_data_sessions"] = missing
+        item["data_gaps"] = {k: sum(1 for g in gaps if g.get("kind") == k and pk(g["day"]) == item["period"]) for k in sorted({g.get("kind") for g in gaps})}
+    have = {r["period"] for r in rep}
+    for d in sorted({x["day"] for x in on if x.get("on")}):  # sessions on with no trade at all still show
+        if pk(d) not in have:
+            have.add(pk(d))
+            rep.append({"period": pk(d), "strategies": {}, "total": {"trades": 0, "status": "NO TRADES"},
+                        "no_trade_sessions": {}, "downtime_sessions": {}, "missing_data_sessions": {}, "data_gaps": {}})
+    rep.sort(key=lambda r: r["period"], reverse=True)
+    return {"from": f.isoformat(), "to": t.isoformat(), "period": period, "by": by, "source": source, "periods": rep, "validation": "NOT VALIDATED",
+            "hypothetical": source == "shadow", "session_rule": SESSION_RULE,
+            "note": "net after charges; a session a strategy was switched on without a trade is a no-trade session only when the recorder watched "
+                    "it with its data; otherwise it is downtime or missing data (never counted as a day the strategy chose not to trade)"}
+
+
+RECORDER_DOWN_KINDS = ("gap", "db_outage", "wal_unavailable", "records_lost", "write_failed", "close_day_failed")
+MISSING_DATA_KINDS = ("missing",)
+DOWNTIME_KINDS = RECORDER_DOWN_KINDS + MISSING_DATA_KINDS + ("unresolved_exit",)  # listed in data_gaps
+UNOBSERVED_MAX = 15  # minutes of a session the recorder may miss before the session is downtime
+MISSING_LOOKS_MAX = 0.10  # share of a session's looks with MISSING_DATA or STALE_DATA before it is missing data
+SESSION_RULE = (f"downtime: a recorder gap, database outage or lost records that day, or more than {UNOBSERVED_MAX} unobserved minutes; "
+                f"missing data: otherwise, a 'missing' data-quality row that day or at least {int(MISSING_LOOKS_MAX * 100)}% of its looks with "
+                "MISSING_DATA or STALE_DATA; no-trade: watched with its data and no trade")
+
+
+def session_class(day_doc: dict, recorder_down: bool, missing_row: bool) -> str:
+    """A switched-on session without a trade (Phase 3.1): "downtime", "missing_data" or "no_trade" (SESSION_RULE)."""
+    av = day_doc.get("availability") or {}
+    if recorder_down or (av.get("minutes_unobserved") or 0) > UNOBSERVED_MAX:
+        return "downtime"
+    ev = day_doc.get("evaluations") or {}
+    looks = int(ev.get("looks") or 0)
+    bad = sum(int((ev.get("counts") or {}).get(k) or 0) for k in ("MISSING_DATA", "STALE_DATA"))
+    if missing_row or (looks and bad / looks >= MISSING_LOOKS_MAX):
+        return "missing_data"
+    return "no_trade"
+
+
+@router.get("/rolling")
+async def research_rolling(request: Request, frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None, window: int = Query(20, ge=5, le=200),
+                           by: str = "strategy", source: str = "paper", sid: Optional[str] = None) -> dict:
+    """Each strategy's closed trades in exit order with its cumulative net, drawdown, and the rolling expectancy,
+    profit factor and drawdown of its last `window` trades (net after charges). NOT VALIDATED."""
+    f, t, rows = await _research_rows(request, frm, to, source, sid)
+    return {"from": f.isoformat(), "to": t.isoformat(), "window": window, "by": by, "source": source, "series": RS.rolling(rows, window, _by(by)),
+            "validation": "NOT VALIDATED", "hypothetical": source == "shadow"}
+
+
+@router.get("/model/suitability")
+async def model_suitability(request: Request) -> dict:
+    """The strategy suitability model's answer for each strategy now. No model is trained: every prediction is null,
+    model_status INSUFFICIENT_DATA (or NO_MODEL_TRAINED), execution_allowed false. Nothing here reaches a strategy, a
+    paper book or the trading engine."""
+    st = _store(request)
+    snap = await st.find("market_snapshots", {"kind": {"$in": ["periodic", "close"]}}, sort=[("at", -1)], limit=1)
+    m = snap[0] if snap else None
+    regime = {k: (v or [None, None])[1] for k, v in ((m or {}).get("regime2") or {}).items()} if m else None
+    t = A.today()
+    ds = A.dataset(await A.trades_with_market(st, t - timedelta(days=A.MAX_DAYS - 1), t, None, closed_only=True, limit=100000))
+    vers = {}
+    tr = getattr(request.app.state, "opt_trial", None)
+    if tr is not None:
+        vers = {sid: R.version_id(s) for sid, s in tr.strats.items()}
+    return {"outputs": [RS.suitability_output(sid, vers.get(sid), regime, ds["status"]) for sid in _strategies(request)],
+            "market_snapshot_id": (m or {}).get("_id"), "market_at": (m or {}).get("at"), "dataset_status": ds["status"], "why": ds.get("why"),
+            "model_auto_promote": False, "predictions": "DISABLED",
+            "note": "an interface only: no model is trained, promoted or applied; a future model would stay in research until the owner approves"}
 
 
 @router.get("/suitability")
@@ -518,12 +866,14 @@ async def predictions(request: Request) -> dict:
 
 @router.get("/ranking")
 async def ranking(request: Request, frm: Optional[str] = Query(None, alias="from"), to: Optional[str] = None, period: str = "all",
-                  weights: Optional[str] = None) -> dict:
+                  weights: Optional[str] = None, by: str = "version") -> dict:
     """The strategies compared on their paper trades: net expectancy (with a day-block bootstrap interval), return on
     capital, profit factor, drawdown, regime consistency, risk-adjusted return, win rate and execution, each a
     percentile among the strategies that pass the gates (enough trades, complete market records), then weighted
     (weights=net_expectancy:25,return_on_capital:15,...). period = day | week | month | all (the dates given). PRELIMINARY:
-    never a validated choice, never used by a strategy or the trading engine; one day's result never picks the best."""
+    never a validated choice, never used by a strategy or the trading engine; one day's result never picks the best.
+    by = version (default: each strategy's rules version on its own) | book (version and paper book) | strategy (all
+    versions pooled). Gates, not scores: trades, sessions, the market records' completeness and point in time."""
     if period not in ("day", "week", "month", "all"):
         raise HTTPException(400, "period is day, week, month or all.")
     try:
@@ -535,21 +885,46 @@ async def ranking(request: Request, frm: Optional[str] = Query(None, alias="from
     f, t = _span(frm, to)
     st = _store(request)
     names = _strategies(request)
+    key = _by(by)
     trades = await A.trades_with_market(st, f, t, None, limit=100000)
     sigs = await st.find("strategy_signals", A.day_filter(f, t), sort=[("at", 1)], limit=200000)
     rej = await st.find("rejected_signals", A.day_filter(f, t), sort=[("at", 1)], limit=200000)
+    # the sessions each strategy / version / version and book was switched on (a day on without a trade is a 0 return).
+    # Phase 3.1: a version's (or a book's) own sessions, never the strategy's other versions' or books' days
+    on_sets: Dict[str, set] = {}
+
+    def _on(sid_: str, ver: Optional[str], book: Optional[str], day_: str) -> None:
+        on_sets.setdefault(sid_, set()).add(day_)
+        if ver:
+            on_sets.setdefault(f"{sid_}|{ver}", set()).add(day_)
+            if book:
+                on_sets.setdefault(f"{sid_}|{ver}|{book}", set()).add(day_)
+
+    for x in await st.find("strategy_evaluations", {**A.day_filter(f, t), "kind": "availability"}, limit=200000):
+        if x.get("version_id") and R.avail_totals([x])["minutes_on"] > 0:  # since 3.1: one record a version and book
+            _on(x["sid"], x["version_id"], x.get("book_id") or "?", x["day"])
+    for x in await st.find("daily_strategy_metrics", A.day_filter(f, t), fields=("sid", "day", "on", "version_id"), limit=200000):
+        if x.get("on"):  # before 3.1 (and the strategy's own days): the version at the close, the book not known
+            _on(x["sid"], x.get("version_id"), None, x["day"])
+    days_on = {k: sorted(v) for k, v in on_sets.items()}
     keys = sorted({RS.period_key(r["day"], period) for r in trades + sigs if r.get("day")}) if period != "all" else ["all"]
     out = []
     for k in keys[-60:]:
         def inside(r: dict) -> bool:
             return period == "all" or (r.get("day") and RS.period_key(r["day"], period) == k)
-        tr = RS.trades_by([r for r in trades if inside(r)])
-        sg = RS.trades_by([r for r in sigs if inside(r)])
-        rj = RS.trades_by([r for r in rej if inside(r)])
-        metrics = {sid: RS.strategy_metrics(tr.get(sid, []), sg.get(sid, []), rj.get(sid, []), O.CAPITAL) for sid in names}
-        out.append({"period": k, **RS.rank(metrics, names, w)})
+        tr, sg, rj = {}, {}, {}
+        for src, dst in ((trades, tr), (sigs, sg), (rej, rj)):
+            for r in src:
+                if inside(r):
+                    dst.setdefault(key(r), []).append(r)
+        groups = set(tr) | ({sid for sid in names} if by == "strategy" else set())
+        gnames = {g: names.get(g.split("|")[0], g) + ("" if by == "strategy" else " · " + " · ".join(x[:10] for x in g.split("|")[1:])) for g in groups}
+        metrics = {g: RS.strategy_metrics(tr.get(g, []), sg.get(g, []), rj.get(g, []), O.CAPITAL,
+                                          [d for d in days_on.get(g, []) if period == "all" or RS.period_key(d, period) == k] or None)
+                   for g in groups}
+        out.append({"period": k, **RS.rank(metrics, gnames, w)})
     closed = [r for r in trades if not r.get("open") and r.get("net") is not None]
-    return {"status": "PRELIMINARY", "from": f.isoformat(), "to": t.isoformat(), "period": period, "periods": out[::-1], "weights": w,
+    return {"status": "PRELIMINARY", "from": f.isoformat(), "to": t.isoformat(), "period": period, "by": by, "periods": out[::-1], "weights": w,
             "default_weights": RS.DEFAULT_WEIGHTS, "metrics": RS.METRIC_DEFS, "capital_each": O.CAPITAL,
             "overlap": RS.overlap(RS.trades_by(closed)), "sample": {"trades": len(closed), "days": len({r["day"] for r in closed})},
             "warning": "Abhi kisi bhi strategy ki profitability validated nahi hai: this ranking is research only and never selects a strategy."}
@@ -605,7 +980,8 @@ async def archive(request: Request) -> dict:
     the day files written, each with its rows, size, compression and check."""
     a = _archiver(request)
     rows = await _store(request).find("archive_manifests", {}, sort=[("created_at", -1)], limit=500)
-    return {**a.out(), "files": rows, "summary": _archive_status(rows),
+    return {**a.out(), "files": [x for x in rows if x.get("kind") not in ("version", "lease")], "versions": [x for x in rows if x.get("kind") == "version"],
+            "summary": _archive_status(rows),
             "note": "Each file is read back and checked (rows and SHA-256) when written. Records leave the database only with the owner's "
                     "TI_RETENTION_DAYS set, only the retention collections (never trades, signals, events, versions or analyses), and only after "
                     "the file is read and checked again and matches the database's records."}
@@ -625,6 +1001,31 @@ async def archive_run(body: ArchiveRunIn, request: Request) -> dict:
         raise HTTPException(409, "TI_ARCHIVE is off: set it (dir:/path, s3://bucket/prefix or atlas) to archive.")
     done = await a.run(time.time())
     return {"files": done, "verified": sum(1 for m in done if m.get("verified")), **a.out()}
+
+
+class ArchiveRestoreIn(BaseModel):
+    collection: str
+    day: str
+    apply: bool = False
+    confirm: bool = False
+
+
+@router.post("/archive/restore")
+async def archive_restore(body: ArchiveRestoreIn, request: Request) -> dict:
+    """A day's archived records back into the database from its verified file: apply=false (default) says what it
+    would do; apply=true with confirm=true adds only the records missing from the database (never over one there) and
+    checks the day against its manifest."""
+    if body.apply and not body.confirm:
+        raise HTTPException(400, "A restore needs confirm: true with apply: true.")
+    a = _archiver(request)
+    if a.target is None:
+        raise HTTPException(409, "TI_ARCHIVE is off: no archive to restore from.")
+    try:
+        return await a.restore(body.collection, body.day, time.time(), apply=body.apply)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/archive/read")

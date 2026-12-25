@@ -29,9 +29,12 @@ often, past STOP_PCT they stop (trades, signals and days are always written). Ea
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import logging
+import math
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -49,6 +52,13 @@ QUEUE_MAX = D.QUEUE_MAX
 GAP_S = 150.0  # no periodic snapshot for longer than this (at the normal cadence): a gap row
 SENTIMENT_TIMEOUT_S = 8.0
 EVENT_REUSE_S = 10.0  # an event snapshot serves every event within this many seconds
+EVAL_WRITE_S = 60.0  # the evaluation counters (strategy_evaluations) are written this often (Phase 3.1: was 300), and at the close and a stop
+EVAL_CHANGES_MAX = 400  # status / reason changes kept per book, day and run (counted past it)
+EVAL_REASONS_MAX = 60  # distinct reasons counted per book, day and run
+RECONCILE_FIRST_DAYS = 7  # the first reconcile of a run looks this far back (a trade made before the recorder ran is written too)
+LEGACY_PIT_MARGIN_S = 30.0  # a v1 snapshot has no completion time: it counts as known only this long after its start (its reads took < 30 s)
+REV_OPS = frozenset({"put", "put_many", "trade", "shadow_trade", "signal", "legs_close"})  # writes of a whole record: each carries its revision (_rev)
+PIT_VERSION = 2  # market_snapshots with available_at and sources (point in time); v1 (written before available_at existed) had only `at`
 
 
 def _env(name: str, default: float) -> float:
@@ -89,6 +99,57 @@ def _sid8(text: str) -> str:
     return hashlib.sha1(text.encode()).hexdigest()[:12]
 
 
+def _norm_reason(reason: Any) -> str:
+    """A reason without its numbers (so "45s old" and "52s old" count as one reason)."""
+    return re.sub(r"-?\d+(?:[.,]\d+)*", "#", str(reason or ""))[:90]
+
+
+def _persist_times(new: dict, cur: Optional[dict]) -> None:
+    """persisted_at: when this version of the trade is written; first_persisted_at: its first record. outcome_available_at:
+    when its result was first in the database (the first write of it closed), kept by every later write: a model can use
+    a trade's outcome only from then on (a trade rebuilt from a book after an outage becomes available late, when it is
+    rebuilt; analytics.strategy_history). A record closed before this field existed has none (unknown: left out)."""
+    now = round(time.time(), 3)
+    new["persisted_at"] = now
+    new["first_persisted_at"] = (cur or {}).get("first_persisted_at") or (cur or {}).get("persisted_at") or now
+    if new.get("open") is False and new.get("net") is not None:
+        if cur and cur.get("open") is False and cur.get("net") is not None:
+            new["outcome_available_at"] = cur.get("outcome_available_at")  # known since its first closed write (None: before the field)
+        else:
+            new["outcome_available_at"] = now
+    else:
+        new["outcome_available_at"] = None
+
+
+NOCHANGE = object()  # a merge function's answer: the stored record already holds it (nothing written, not counted as stale)
+
+
+def _older(doc: dict, cur: dict, key: str = "_trev") -> bool:
+    """doc is an older revision of the trade than the stored one: against the revision of the trade record last written
+    (`_trev`; the record's own _rev also moves with every merge, extremes or reference written to it), or the record's
+    _rev for a record written before _trev existed."""
+    a = doc.get("_rev")
+    b = cur.get(key) if key in cur else cur.get("_rev")
+    return a is not None and b is not None and a < b
+
+
+def book_of(trial, sid: str) -> str:
+    """The strategy's current book id (opt_trial.OptionsTrial.book_id), or the strategy id without a trial."""
+    try:
+        b = trial.book_id(sid) if trial is not None and hasattr(trial, "book_id") else None
+    except Exception:  # noqa: BLE001
+        b = None
+    return b or sid
+
+
+def _num_or_none(x: Any) -> Optional[float]:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
 class Recorder:
     def __init__(self, feed, store, cache, trial=None, sentiment=None, yahoo=None, settings: Optional[Settings] = None) -> None:
         self.feed, self.store, self.cache, self.trial = feed, store, cache, trial
@@ -101,14 +162,21 @@ class Recorder:
         self.status: Dict[str, Any] = {"running": False, "loops": 0, "last_at": None, "last_error": None, "errors": 0, "lease": None,
                                        "snapshots": 0, "written": 0, "dropped": 0, "queue": 0, "raw": "on", "storage": None, "note": None,
                                        "pushed": 0, "outage_since": None, "storage_full": False, "spooled": 0, "from_spool": 0, "lost_known": 0,
-                                       "rebuilt": 0, "gaps_today": 0, "last_snapshot_at": None}
-        self.spool = D.Spool(self.cfg.spool_dir, self.owner)
+                                       "rebuilt": 0, "gaps_today": 0, "last_snapshot_at": None, "spilled": 0, "stale_skipped": 0}
+        self.wal = D.WAL(self.cfg.spool_dir, self.owner) if self.cfg.spool_dir else None  # the write-ahead log (durable.py)
+        self._seq = 0  # the last WAL sequence of this run
+        self._rev_last = 0  # the last record revision given (strictly increasing in a run)
+        self._spill_n = 0  # critical records kept in the WAL only (past the memory's room), not read back yet
+        self._spill_from: Optional[int] = None  # the first of them (their sequences follow on)
+        self._wal_down_said = False
+        self._held_claims: List[str] = []  # dead runs' logs claimed and kept until this run's own log has their records on its disk
+        self._wal_claim_at = 0.0
+        self._spool_rows = 0
+        self._from_spool: Dict[str, int] = {}
         self._n_marks = 0  # premium marks waiting in the queue
         self._room: Dict[str, dict] = {}  # collection -> records not kept for room (written as a gap row once the database is back)
         self._outage_since: Optional[float] = None
         self._outage_full = False
-        self._spooled_at = 0.0
-        self._spooled = False
         self._run_at = 0.0
         self._runs_at = 0.0
         self._reconcile_at = 0.0
@@ -137,11 +205,19 @@ class Recorder:
         self._events_wanted: List[dict] = []
         self._event_snap: Optional[Tuple[float, str]] = None
         self._marks: Dict[str, dict] = {}
-        self._signals: Dict[str, dict] = {}  # open signal key -> its doc (a retried signal is the same signal)
+        self._evals: Dict[str, dict] = {}  # mode:book:day -> this run's evaluation counters (note_evaluation)
+        self._avail: Dict[str, dict] = {}  # sid:day -> this run's minutes with the strategy switched on / off
+        self._evals_at = 0.0
+        self._regime_label: Optional[Dict[str, Any]] = None
+        self._signals: Dict[str, dict] = {}  # open opportunity id -> its doc (a retry is the same opportunity)
+        self._episodes = R.Episodes()  # each setup's current opportunity (records.opportunity_base)
+        self._resumed_day: Optional[str] = None
         self._sig_n: Dict[str, int] = {}
         self._versions_day: Optional[str] = None
         self._pre_day: Optional[str] = None
         self._closed_day: Optional[str] = None
+        self._provisional_day: Optional[str] = None  # the day whose close numbers were provisional (records still waiting)
+        self._reconciled_once = False
         self._catchup_day: Optional[str] = None
         self._flush_fails = 0  # the database unreachable: consecutive failed writes (the next flush waits 2 ** n s, at most 60)
         self._flush_wait_until = 0.0
@@ -151,20 +227,52 @@ class Recorder:
         self._chain_at: Optional[float] = None
         self._next_chain: Optional[dict] = None
         self._ind: Dict[str, dict] = {}
+        self._ind_at: Optional[float] = None
+        self._intel_at: Optional[float] = None
         self._news: Optional[dict] = None
         self._news_raw: Optional[dict] = None
         self._glob: Optional[dict] = None
         self._lease_until = 0.0
+        self._t_now: float = 0.0  # the current tick's `now` and its monotonic start (clock)
+        self._t_mono: Optional[float] = None
         self._bad_sectors: Dict[str, str] = {}  # sector -> the day Upstox refused its key (not asked again that day)
 
     # --- what the trial calls (synchronous, never raises) ---------------------------------------------------------------
 
+    def _next_rev(self) -> int:
+        """A record's revision: its creation time in microseconds, strictly increasing in this run (store.put never lets
+        an older revision replace a newer one)."""
+        self._rev_last = max(int(time.time() * 1_000_000), self._rev_last + 1)
+        return self._rev_last
+
     def _push(self, op: str, coll: str, doc: Any) -> None:
-        """Into the queue, in order. Past QUEUE_MAX only the critical records (durable.CRITICAL) are kept, up to
-        CRITICAL_MAX; the premium marks only up to MARKS_MAX. A record not kept is counted, and written as a gap row."""
+        """Into the WAL (a critical record), then the queue, in order. Past QUEUE_MAX only the critical records
+        (durable.CRITICAL) are kept in memory, up to CRITICAL_MAX, and past that in the WAL only (read back in order:
+        _refill); the premium marks only up to MARKS_MAX. A record not kept is counted, and written as a gap row."""
         self.status["pushed"] += 1
         n = len(self._q)
         marks = coll == "option_quote_history"
+        crit = coll in D.CRITICAL
+        if op in REV_OPS:  # its revision, given once (a record read back from a WAL keeps its own)
+            for d in (doc if op == "put_many" else [doc]):
+                if isinstance(d, dict) and "_rev" not in d:
+                    d["_rev"] = self._next_rev()
+        elif op == "merge" and isinstance(doc, (tuple, list)) and len(doc) == 2:
+            doc = (doc[0], doc[1], self._next_rev())  # a merge's fields carry its revision (records.fields_merged)
+        seq: Optional[int] = None
+        if crit and self.wal is not None and self.wal.on:
+            try:
+                s = self._seq + 1
+                self.wal.append(s, f"{self.owner}:{s}", time.time(), (op, coll, doc, 0))
+                self._seq = seq = s
+            except Exception as exc:  # noqa: BLE001 - kept in memory below (counted if it has no room)
+                self._note_error("wal", exc)
+            if seq is not None and (n >= D.CRITICAL_MAX or self._spill_n) and self.wal.ok:
+                if not self._spill_n:  # past the memory's room (or behind records already spilled): in the WAL only, in order
+                    self._spill_from = seq
+                self._spill_n += 1
+                self.status["spilled"] += 1
+                return
         if n >= D.CRITICAL_MAX or (marks and self._n_marks >= D.MARKS_MAX) or (n >= D.QUEUE_MAX and coll not in D.CRITICAL):
             self.status["dropped"] += 1
             at = doc.get("at") if isinstance(doc, dict) else None
@@ -176,16 +284,17 @@ class Recorder:
             return
         if marks:
             self._n_marks += 1
-        self._q.append((op, coll, doc, 0))
+        self._q.append((op, coll, doc, 0, seq))
 
     def _left(self, coll: str) -> None:
         if coll == "option_quote_history":
             self._n_marks = max(0, self._n_marks - 1)
 
     def decision_snapshot(self, now: float) -> Optional[str]:
-        """The last periodic snapshot taken at or before `now` (what was known at the decision), or None."""
-        for at, sid in reversed(self._snaps):
-            if at <= now + 0.5:
+        """The last periodic snapshot that was COMPLETE at or before `now` (its available_at: every part read and
+        written), so nothing read after the decision is in it; None if there is none yet."""
+        for avail, sid in reversed(self._snaps):
+            if avail <= now:
                 return sid
         return None
 
@@ -205,30 +314,77 @@ class Recorder:
                 self._note_error("strategy version", exc)
 
     def note_signal(self, sid: str, s, sig: dict, now: float, st_before: dict, fut_ltp: Optional[float]) -> Optional[str]:
+        """One sighting of a signal. Its opportunity (records.opportunity_base: strategy version, book, day, trades
+        before, direction, legs, reason with its levels, plan) continues while it is seen again within
+        EPISODE_GAP_S and not decided: a retry, the same record (attempts added per run, records.signal_merged). The
+        same setup after a gap or after its decision is a new opportunity with its own id (its first sighting's time):
+        two opportunities with the same words are never merged."""
         try:
             d = S.day_of(now)
-            key = f"{sid}:{d}:{st_before.get('trades', 0)}:{_sid8(str(sig.get('why')) + str(sig.get('plan')))}"
-            doc = self._signals.get(key)
+            book = book_of(self.trial, sid)
+            base = _sid8(R.opportunity_base(s, sid, book, d, st_before, sig))
+            key = self._episodes.current(base, now)
+            doc = self._signals.get(key) if key else None
             if doc is None:
-                n = self._sig_n.get(f"{sid}:{d}", 0) + 1
-                self._sig_n[f"{sid}:{d}"] = n
-                doc = R.signal_doc(f"sig:{sid}:{d}:{n}:{_sid8(key)}", s, sid, sig, now, self.decision_snapshot(now), st_before, fut_ltp)
-                self._signals[key] = doc
+                sig_id = f"sig:{sid}:{d}:{base}:{int(now * 1000)}"
+                prev = self._episodes.start(base, sig_id, now)
+                if prev and not prev["ended"]:
+                    self._lapse(prev, now)
+                doc = R.signal_doc(sig_id, s, sid, sig, now, self.decision_snapshot(now), st_before, fut_ltp)
+                doc.update({"book_id": book if book != sid else None, "occurrence": f"{self.owner}:{int(now * 1000)}",  # this run's sighting
+                            "opportunity_id": sig_id, "opportunity_base": base, "episode_start": now,
+                            "previous_id": prev["key"] if prev else None, "after_gap_s": round(now - prev["last_at"], 1) if prev else None})
+                self._signals[sig_id] = doc
                 self._want_event_snapshot(now, "strategy_signals", doc["_id"], "event_snapshot_id", doc)
+            self._episodes.seen(base, now)
             doc["attempts"] += 1
             doc["last_at"] = now
+            doc["last_why"] = str(sig.get("why") or "")[:300]  # this sighting's own words (the identity leaves their numbers out)
+            doc["opportunity_rule"] = R.OPPORTUNITY_RULE
             if doc["attempts"] == 1:  # its retries are written by note_signal_result (and the day's close)
-                self._push("put", "strategy_signals", dict(doc))
-            return key
+                self._push("signal", "strategy_signals", dict(doc))
+            return doc["_id"]
         except Exception as exc:  # noqa: BLE001
             self._note_error("signal", exc)
             return None
+
+    def _lapse(self, ep: dict, now: float) -> None:
+        """An opportunity not seen again within EPISODE_GAP_S and never decided: written as lapsed (its setup went away)."""
+        doc = self._signals.pop(ep["key"], None)
+        if doc is not None and doc.get("outcome") in ("pending", "retrying"):
+            doc.update({"ended": "lapsed", "ended_at": ep["last_at"]})
+            self._push("signal", "strategy_signals", dict(doc))
+
+    async def _resume_signals(self, d: str, now: float) -> None:
+        """After a restart: today's opportunities an earlier run recorded open and wrote within EPISODE_GAP_S continue
+        under their ids (records.Episodes.resume); older ones stay as they are (a later sighting is a new opportunity,
+        linked by previous_id)."""
+        if self._resumed_day == d:
+            return
+        self._resumed_day = d
+        try:
+            rows = await self.store.find("strategy_signals", {"day": d, "outcome": {"$in": ["pending", "retrying"]}}, sort=[("last_at", 1)], limit=5000)
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("resume signals", exc)
+            return
+        for r in rows:
+            base, at = r.get("opportunity_base"), r.get("last_at") or r.get("at")
+            if not base or at is None or r.get("ended"):
+                continue
+            if now - at <= R.EPISODE_GAP_S and r["_id"] not in self._signals and self._episodes.resume(base, r["_id"], at):
+                doc = {k: v for k, v in r.items() if k not in ("attempts_by_run", "occurrences", "_rev")}
+                doc.update({"occurrence": f"{self.owner}:{int(now * 1000)}", "attempts": 0, "resumed_by": self.owner})
+                self._signals[r["_id"]] = doc
+            elif base not in self._episodes.by:  # known, so a later sighting links to it (previous_id) instead of starting blind
+                self._episodes.by[base] = {"key": r["_id"], "first_at": at, "last_at": at, "ended": True}
 
     def note_signal_result(self, key: Optional[str], trade_id: Optional[str], why: Optional[str], final: bool, now: float) -> None:
         doc = self._signals.get(key or "")
         if doc is None:
             return
         try:
+            if trade_id or final:
+                self._episodes.end(doc.get("opportunity_base"))
             if trade_id:
                 if doc.get("outcome") == "retrying":  # its earlier rejections stay, marked as traded in the end
                     self._push("merge", "rejected_signals", (doc["_id"], {"later": "traded", "trade_id": trade_id, "traded_at": now}))
@@ -243,17 +399,129 @@ class Recorder:
                     self._signals.pop(key, None)
                 if not (final or changed or _due(doc["attempts"])):
                     return  # the same rejection again: written at the 1st, 2nd, 4th, 8th ... and every 60th try, and at the close
-                self._push("put", "rejected_signals", R.rejected_doc(doc, why or "not entered", final, now))
-            self._push("put", "strategy_signals", dict(doc))
+                self._push("signal", "rejected_signals", R.rejected_doc(doc, why or "not entered", final, now))
+            self._push("signal", "strategy_signals", dict(doc))
         except Exception as exc:  # noqa: BLE001
             self._note_error("signal result", exc)
+
+    def note_evaluation(self, sid: str, book_id: Optional[str], status: str, reason: str, now: float, detail: Optional[dict] = None,
+                        mode: str = "paper") -> None:
+        """One look of the trial at a strategy and what came of it (NO_SIGNAL, SIGNAL_GENERATED, TRADE_EXECUTED,
+        STALE_DATA, INSUFFICIENT_MARGIN ...): counted per book and day, and each change of status or reason kept with
+        its time, the decision snapshot and the regime then. Not every look's snapshot: counters and changes only.
+
+        Three counters apart (Phase 3.1): looks (one a look: the statuses a look ends with, SIGNAL_GENERATED included),
+        signals (SIGNAL_GENERATED) and what came of each signal in that same look (outcomes: TRADE_EXECUTED, or the
+        reason it was not entered; executions = TRADE_EXECUTED). Before, the outcome was counted as a second look."""
+        try:
+            d = S.day_of(now)
+            book = book_id or sid
+            key = f"{mode}:{book}:{d}"
+            a = self._evals.get(key)
+            if a is None:
+                a = {"sid": sid, "book_id": book, "day": d, "mode": mode, "first_at": now, "last_at": now, "looks": 0, "counts": {}, "reasons": {},
+                     "changes": [], "changes_dropped": 0, "last": None, "signals": 0, "executions": 0, "outcomes": {}, "format": 2}
+                self._evals[key] = a
+            a["last_at"] = now
+            if status != "SIGNAL_GENERATED" and detail and "signal_key" in detail:  # the outcome of the signal this look generated
+                a["outcomes"][status] = a["outcomes"].get(status, 0) + 1
+                a["executions"] += 1 if status == "TRADE_EXECUTED" else 0
+            else:
+                a["looks"] += 1
+                a["counts"][status] = a["counts"].get(status, 0) + 1
+                a["signals"] += 1 if status == "SIGNAL_GENERATED" else 0
+            norm = _norm_reason(reason)
+            rk = f"{status}: {norm}"
+            if rk in a["reasons"] or len(a["reasons"]) < EVAL_REASONS_MAX:
+                a["reasons"][rk] = a["reasons"].get(rk, 0) + 1
+            if a["last"] != rk:
+                a["last"] = rk
+                if len(a["changes"]) < EVAL_CHANGES_MAX:
+                    ch: Dict[str, Any] = {"at": now, "status": status, "reason": str(reason)[:200], "snapshot_id": self.decision_snapshot(now),
+                                          "regime": self._regime_label}
+                    if detail:
+                        ch["detail"] = {k: v for k, v in detail.items() if k != "signal_key"} or None
+                    a["changes"].append(ch)
+                else:
+                    a["changes_dropped"] += 1
+            a["dirty"] = True
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("evaluation", exc)
+
+    def note_unresolved(self, sid: str, pos: dict, now: float, book_id: Optional[str]) -> None:
+        """A position still open after the close (its exit could not be priced): an event of the trade and a
+        data_quality row; it is closed at the next session's first executable price (never a made-up one)."""
+        try:
+            u = pos.get("unresolved") or {}
+            self._push("put", "trade_events", self._event_doc(sid, pos["id"], pos.get("day"), "unresolved", now,
+                                                              f"UNRESOLVED_EXIT after the close: {', '.join(u.get('legs') or [])} ({u.get('why')})", dict(u)))
+            self._push("put", "data_quality_events", {"_id": f"dq:unresolved:{pos['id']}:{u.get('day')}", "day": S.day_of(now), "at": now,
+                                                      "time": S.ist(now).strftime("%H:%M:%S"), "kind": "unresolved_exit",
+                                                      "text": f"{book_id or sid}: trade {pos['id']} still open after the close ({u.get('why')}); closed at the next "
+                                                              "session's first executable price", "data": {"trade_id": pos["id"], "sid": sid, "book_id": book_id, **u}})
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("unresolved", exc)
+
+    def _sample_availability(self, now: float) -> None:
+        """Once a minute in the session (each periodic snapshot): which strategies are switched on (their enabled time),
+        per strategy version AND paper book (Phase 3.1: a reset book or a new rules version the same day is apart).
+        A minute the recorder did not sample (not running, not holding the lease) is in none of them: unobserved."""
+        t = self.trial
+        if t is None:
+            return
+        d = S.day_of(now)
+        for sid, s in (getattr(t, "strats", {}) or {}).items():
+            try:
+                on = bool(t.is_on(sid))
+            except Exception:  # noqa: BLE001
+                continue
+            book = book_of(t, sid)
+            try:
+                ver = R.version_id(s) if s is not None else None
+            except Exception:  # noqa: BLE001
+                ver = None
+            a = self._avail.setdefault(f"{sid}:{ver}:{book}:{d}", {"sid": sid, "day": d, "minutes_on": 0, "minutes_off": 0, "first_on_at": None,
+                                                                   "last_on_at": None, "switches": [], "last": None, "version_id": ver,
+                                                                   "book_id": book if book != sid else None})
+            a["minutes_on" if on else "minutes_off"] += 1
+            if on:
+                a["first_on_at"] = a["first_on_at"] or now
+                a["last_on_at"] = now
+            if a["last"] is not None and a["last"] != on and len(a["switches"]) < 100:
+                a["switches"].append({"at": now, "on": on})
+            a["last"] = on
+            a["dirty"] = True
+
+    def _write_evals(self, now: float, force: bool = False) -> None:
+        """This run's evaluation counters and availability minutes, each under runs.<this run> of its record (a
+        restart writes its own part: nothing is counted twice or overwritten)."""
+        if not force and now - self._evals_at < EVAL_WRITE_S:
+            return
+        self._evals_at = now
+        for a in self._evals.values():
+            if not a.pop("dirty", False):
+                continue
+            part = {k: a[k] for k in ("first_at", "last_at", "looks", "counts", "reasons", "changes", "changes_dropped", "signals", "executions", "outcomes",
+                                      "format")}
+            part["counted_until"] = a["last_at"]  # this run's counts cover its looks up to then (written each EVAL_WRITE_S)
+            self._push("merge", "strategy_evaluations", (f"ev:{a['mode']}:{a['book_id']}:{a['day']}",
+                                                          {"kind": "evaluations", "sid": a["sid"], "book_id": a["book_id"], "day": a["day"], "mode": a["mode"],
+                                                           f"runs.{self.owner}": copy.deepcopy(part), "updated_at": now}))
+        for a in self._avail.values():
+            if not a.pop("dirty", False):
+                continue
+            part = {k: a[k] for k in ("minutes_on", "minutes_off", "first_on_at", "last_on_at", "switches")}
+            ver, book = a.get("version_id"), a.get("book_id")
+            aid = f"av:{a['sid']}:{a['day']}" + (f":{_sid8(f'{ver}|{book}')}" if (ver or book) else "")  # one record a version and book
+            self._push("merge", "strategy_evaluations", (aid, {"kind": "availability", "sid": a["sid"], "day": a["day"], "version_id": ver, "book_id": book,
+                                                               f"runs.{self.owner}": copy.deepcopy(part), "updated_at": now}))
 
     def note_trade_open(self, sid: str, s, pos: dict, now: float, book_id: Optional[str], engine_version: str) -> None:
         try:
             refs = {"decision_snapshot_id": self.decision_snapshot(now)}
             doc = R.trade_doc(s, sid, pos, True, book_id, engine_version, refs)
             try:
-                doc["entry_contract"] = F.contract_features(self._chain_ring, pos.get("legs") or [], now)
+                doc["entry_contract"] = F.contract_features(self._chain_ring, pos.get("legs") or [], now, expiry=pos.get("expiry"))
             except Exception as exc:  # noqa: BLE001
                 self._note_error("contract features", exc)
             self._push("trade", "strategy_trade_history", doc)
@@ -323,8 +591,9 @@ class Recorder:
                                                    "time": S.ist(at).strftime("%H:%M"), "symbols": buf["symbols"], "keys": buf["keys"], "t_offset_s": buf["t"],
                                                    "pnl": buf["pnl"], "fut": buf["fut"], "legs": buf["legs"], "depth": buf["depth"],
                                                    "source": "the trial's own quotes (Upstox full market quotes), every look"})
+        mkey = f"{buf['minute']}" + (f":{self.owner}" if m.get("resumed") else "")  # the same key as its option_quote_history record
         self._push("extremes", "strategy_trade_history", (trade_id, {"mfe": m["mfe"], "mfe_at": m["mfe_at"], "mae": m["mae"], "mae_at": m["mae_at"]},
-                                                          len(buf["t"])))
+                                                          len(buf["t"]), mkey))
         m["buf"] = None
 
     def note_trade_close(self, sid: str, s, trade: dict, quotes: Dict[str, Any], now: float, book_id: Optional[str], engine_version: str) -> None:
@@ -387,27 +656,48 @@ class Recorder:
             self._task = None
         for tid, m in list(self._marks.items()):
             self._flush_marks(tid, m)  # the minute so far (after the restart the rest of it goes under its own id)
+        self._write_evals(time.time(), force=True)
         self._flush_wait_until = 0.0  # one last try, whatever the wait
         try:
             await asyncio.wait_for(self.flush(time.time(), budget_s=10.0), 12.0)
         except Exception:  # noqa: BLE001
             pass
         spooled = 0
-        if self._outage_since is not None and self._q:  # the outage outlived this run: said in the records it leaves
+        kept = "kept in this server's local log (WAL)" if self.wal is not None and self.wal.on else "not kept (no local log): see the records_lost row"
+        if self._outage_since is not None and (self._q or self._spill_n):  # the outage outlived this run: said in the records it leaves
             since, now = self._outage_since, time.time()
-            self._q.append(("put", "data_quality_events", {
+            waiting = len(self._q) + self._spill_n
+            self._push("put", "data_quality_events", {
                 "_id": f"dq:outage:{self.owner}", "day": S.day_of(since), "at": since, "time": S.ist(since).strftime("%H:%M:%S"), "kind": "db_outage",
                 "text": f"the database {'was over its storage quota' if self._outage_full else 'could not be written'} from "
-                        f"{S.ist(since).strftime('%H:%M:%S')} until run {self.owner} stopped ({now - since:.0f} s later); its {len(self._q)} waiting records "
-                        "were spooled", "data": {"from": since, "to": now, "seconds": round(now - since, 1), "quota": self._outage_full, "queue": len(self._q),
-                                                 "ended_by_stop": True}}, 0))
-        try:
-            if self._q:
-                spooled = self.spool.save(list(self._q))  # what could not be written: for the next start on this disk
-            else:
-                self.spool.clear()
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("spool", exc)
+                        f"{S.ist(since).strftime('%H:%M:%S')} until run {self.owner} stopped ({now - since:.0f} s later); its {waiting} waiting records "
+                        f"were {kept}", "data": {"from": since, "to": now, "seconds": round(now - since, 1), "quota": self._outage_full, "queue": waiting,
+                                                 "ended_by_stop": True}})
+        if self.wal is not None and self.wal.on:
+            try:  # the marks still waiting (kept in memory only so far) go into the log too, for the next start on this disk
+                for i, it in enumerate(list(self._q)):
+                    if len(it) < 5 or it[4] is None:
+                        s_ = self._seq + 1
+                        self.wal.append(s_, f"{self.owner}:{s_}", time.time(), it[:4])
+                        self._seq = s_
+                        self._q[i] = (*it[:4], s_)
+                spooled = len(self._q) + self._spill_n
+                held = self.wal.status().get("held") or 0
+                if not await asyncio.to_thread(self.wal.close, True):  # fsynced and marked closed: the next start takes it at once
+                    # some records were not on the disk (it refused them): said in this run's last row, never counted as kept
+                    self.status["wal_close_failed"] = {"held": held, "at": time.time()}
+                    spooled = max(0, spooled - held)
+                    try:
+                        await asyncio.wait_for(self.store.put("data_quality_events", {
+                            "_id": f"dq:wal_close:{self.owner}", "day": S.day_of(time.time()), "at": time.time(), "time": S.ist(time.time()).strftime("%H:%M:%S"),
+                            "kind": "records_lost", "text": f"run {self.owner} stopped while its local log's disk refused writes: {held} waiting records "
+                                                            "were not on the disk and could not be written to the database before the stop",
+                            "data": {"owner": self.owner, "wal_held": held, "why": "wal_write_failed"}}), 3.0)
+                    except Exception:  # noqa: BLE001 - the database is down too: the next run finds this run's last counts
+                        pass
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("wal close", exc)
+        self.status["spooled"] = spooled
         try:
             await asyncio.wait_for(self._write_run(time.time(), ended=True, spooled=spooled), 3.0)
         except Exception:  # noqa: BLE001
@@ -437,7 +727,14 @@ class Recorder:
                 self._note_error("loop", exc)
             await asyncio.sleep(max(1.0, min(30.0, wait)))
 
+    def clock(self) -> float:
+        """The time on the current tick's clock: its `now` plus the time since it began (a test drives `now`)."""
+        if self._t_mono is None:
+            return time.time()
+        return self._t_now + (time.monotonic() - self._t_mono)
+
     async def tick(self, now: float) -> float:
+        self._t_now, self._t_mono = now, time.monotonic()
         if self.started_at is None:
             self.started_at = now
         await self.flush(now)
@@ -445,9 +742,12 @@ class Recorder:
             await self._write_run(now)
         if now - self._runs_at >= 600:
             await self._check_runs(now)
+        if self.wal is not None and now - self._wal_claim_at >= D.WAL_RECLAIM_S:
+            await self._claim_wal(now)  # dead runs' logs on this disk (and the claims kept until this run's log is synced)
         if now - self._reconcile_at >= 300:
+            first = not self._reconciled_once
             self._reconcile_at = now
-            await self.reconcile(now)
+            await self.reconcile(now, days=RECONCILE_FIRST_DAYS if first else 3)
         if self.feed is None:
             return 30.0
         span = await self._session(now)
@@ -467,6 +767,7 @@ class Recorder:
             return 15.0
         if self.trial is not None:
             self.note_versions(self.trial.strats, self._engine_version(), now)
+            await self._resume_signals(d, now)
         if self._catchup_day != d:
             self._catchup_day = d
             await self.catch_up(now)
@@ -478,6 +779,9 @@ class Recorder:
         if m >= span[1]:
             if self._closed_day != d and m >= span[1] + 1:
                 await self.close_day(now)
+            if self._closed_day == d and self._provisional_day == d and self._outage_since is None and not self._spill_n and not any(it[1] in D.CRITICAL for it in self._q):
+                self._provisional_day = None
+                await self.close_day(now)  # revised: the records that waited at the close are written now
             if self._closed_day == d and self._archived_day != d and m >= span[1] + 10:
                 await self.archive_run(now)
             return 30.0
@@ -488,6 +792,10 @@ class Recorder:
         if now >= self._due.get("snap", 0) and self._raw_level < 3:
             self._due["snap"] = now + self.cfg.snap_s * (5 if self._raw_level == 2 else 1)
             await self.snapshot(now, "periodic")
+        if now >= self._due.get("avail", 0):  # once a minute whatever the storage level (Phase 3.1: it went with the snapshots, which slow
+            self._due["avail"] = now + 60.0  # down 5x and stop as the database fills: a sample then stood for 5 minutes, or none)
+            self._sample_availability(now)
+        self._write_evals(now)
         await self.flush(now)
         if now - self._storage_at >= (900 if (self.status.get("storage") or {}).get("pct", 0) >= 0.9 else 3600):
             self._storage_at = now
@@ -515,14 +823,24 @@ class Recorder:
             self._note_error("archive", exc)
 
     def _new_day(self, d: str) -> None:
+        if self._evals or self._avail:  # the day before's counters written first, then forgotten here
+            self._write_evals(time.time(), force=True)
+            self._evals = {k: v for k, v in self._evals.items() if v["day"] >= d}
+            self._avail = {k: v for k, v in self._avail.items() if v["day"] >= d}
         self._day = d
         self._snaps, self._samples, self._sample_min, self._ranks = [], {}, None, None
         self._member_daily, self._spot_daily, self._fut_daily, self._fut_open_oi = {}, [], [], None
         self._signals, self._sig_n, self._seen_news = {}, {}, set()
+        self._episodes = R.Episodes()
         self._due = {}
         self._last_periodic = None
         self.status["gaps_today"] = 0
         self._hist, self._hist_loaded, self._chain_ring, self._vix_daily = [], None, [], None
+        # the day before's reads are never part of today's snapshots (the pre-open one included): read again today
+        self._ind, self._ind_at, self._intel_at = {}, None, None
+        self._chain, self._chain_at, self._next_chain = None, None, None
+        self._glob, self._news, self._news_raw = None, None, None
+        self._latest = {}
 
     def _engine_version(self) -> str:
         from ..trading import opt_trial
@@ -554,28 +872,75 @@ class Recorder:
     # --- never losing a record silently (durable.py) --------------------------------------------------------------
 
     async def recover(self, now: float) -> None:
-        """At a start: the spool files another run left on this disk go first in the queue (their own order); then the
-        runs that ended without their last write are found (_check_runs)."""
+        """At a start: the records every dead run left un-acked in its WAL on this disk (durable.WAL.claim) go into this
+        run's own WAL and first in the queue, in their order; the claimed logs are removed only once this run's log has
+        them on its disk (WAL.sync True). Then the runs that ended without their last write are found (_check_runs).
+        The same claim runs every WAL_RECLAIM_S while the recorder runs (tick): a run that dies later (a deploy's
+        overlap) is taken without waiting for the next start."""
         if self.started_at is None:
             self.started_at = now
-        try:
-            claimed = await asyncio.to_thread(self.spool.claim)
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("spool claim", exc)
-            claimed = []
-        self._from_spool = {}
-        for owner, items in reversed(claimed):  # the newest file first in, so the oldest ends at the head
-            for it in reversed(items):
-                self._q.appendleft(it)
-            self._from_spool[owner] = len(items)
-        self._n_marks = sum(1 for it in self._q if it[1] == "option_quote_history")
-        n = sum(self._from_spool.values())
-        self.status["from_spool"] = n
-        if n:
-            self._push("put", "data_quality_events", {"_id": f"dq:spool:{self.owner}", "day": S.day_of(now), "at": now, "time": S.ist(now).strftime("%H:%M:%S"),
-                                                      "kind": "spool_recovered", "text": f"{n} records an earlier run could not write were read back from "
-                                                      f"this server's spool and written now", "data": {"runs": self._from_spool}})
+        await self._claim_wal(now)
         await self._check_runs(now)
+
+    async def _claim_wal(self, now: float) -> None:
+        self._wal_claim_at = now
+        if self.wal is None or not self.wal.on:
+            return
+        if self._held_claims:  # claimed earlier and kept (this run's log could not be synced then): released once it can
+            if await asyncio.to_thread(self.wal.sync):
+                for path in list(self._held_claims):
+                    self.wal.release_claim(path)
+                    self._held_claims.remove(path)
+                if self.status.get("wal_recovery"):
+                    self.status["wal_recovery"]["claims_kept"] = 0
+        claimed: list = []
+        try:
+            claimed = await asyncio.to_thread(self.wal.claim)
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("wal claim", exc)
+        if not claimed:
+            return
+        back: List[tuple] = []
+        torn = v1 = 0
+        got: Dict[str, int] = {}
+        for owner, recs, path, info in claimed:
+            self.wal.hold_claim(path)  # its claim-alive is touched with this run's heartbeat until it is released
+            for r in recs:  # into this run's own log first, under their own event ids (the same record wherever it is written)
+                s_ = self._seq + 1
+                self.wal.append(s_, r.ev, r.t, r.item)
+                self._seq = s_
+                back.append((*r.item[:4], s_))
+            got[owner] = got.get(owner, 0) + len(recs)
+            torn += int(info.get("torn") or 0)
+            v1 += 1 if info.get("v1") else 0
+        for owner, n_ in got.items():
+            self._from_spool[owner] = self._from_spool.get(owner, 0) + n_
+        safe = await asyncio.to_thread(self.wal.sync)
+        for it in reversed(back):
+            self._q.appendleft(it)  # the oldest at the head
+        lost_claims = 0
+        if safe:  # only once they are on this disk in this run's own log are the claimed logs removed
+            for _o, _r, path, _i in claimed:
+                if not self.wal.release_claim(path):
+                    lost_claims += 1  # taken over by another run meanwhile (fencing): it writes them too, under the same ids
+        else:  # kept (and heartbeated) until this run's log is synced: written twice at worst, never lost
+            self._held_claims += [path for _o, _r, path, _i in claimed]
+            self._note_error("wal keep", RuntimeError("this run's log could not be synced (its disk refused a write): the claimed logs are kept until it can"))
+        self._n_marks = sum(1 for it in self._q if it[1] == "option_quote_history")
+        n = sum(got.values())
+        self.status["from_spool"] = sum(self._from_spool.values())
+        self.status["wal_recovery"] = {"runs": dict(self._from_spool), "records": n, "torn_lines": torn, "v1_files": v1, "claims_taken_over": lost_claims,
+                                       "claims_kept": len(self._held_claims), "at": now}
+        if n or torn:
+            self._spool_rows += 1  # the first under the run's own id, a later claim (a run that died meanwhile) beside it
+            rid = f"dq:spool:{self.owner}" + ("" if self._spool_rows == 1 else f":{int(now)}")
+            self._push("put", "data_quality_events", {"_id": rid, "day": S.day_of(now), "at": now, "time": S.ist(now).strftime("%H:%M:%S"),
+                                                      "kind": "spool_recovered", "text": f"{n} records earlier runs could not write were read back from "
+                                                      f"this server's local log (WAL) and are written now" + (f"; {torn} lines cut by a crash could not be read"
+                                                                                                             if torn else "")
+                                                      + ("" if safe else "; this run's own log could not be synced, so the claimed logs are kept until it can"),
+                                                      "data": {"runs": got, "torn_lines": torn, "v1_files": v1, "claims_taken_over": lost_claims,
+                                                               "claims_kept": 0 if safe else len(claimed)}})
 
     async def _write_run(self, now: float, ended: bool = False, spooled: int = 0) -> None:
         """This run's counts (dq:recorder_run:<owner>), every minute and at its stop: how a run that never wrote its
@@ -583,14 +948,17 @@ class Recorder:
         self._run_at = now
         if self.started_at is None:
             self.started_at = now
-        crit = sum(1 for it in self._q if it[1] in D.CRITICAL)
+        crit = sum(1 for it in self._q if it[1] in D.CRITICAL) + self._spill_n
         st = self.status
+        wal = self.wal.status() if self.wal is not None else None
         try:
             await self.store.put("data_quality_events", {
                 "_id": f"dq:recorder_run:{self.owner}", "kind": "recorder_run", "day": S.day_of(self.started_at), "at": self.started_at,
                 "time": S.ist(self.started_at).strftime("%H:%M:%S"), "owner": self.owner, "started_at": self.started_at, "last_at": now,
-                "pushed": st["pushed"], "written": st["written"], "dropped": st["dropped"], "pending": len(self._q), "pending_critical": crit,
-                "spooled": spooled, "ended": ended, "end": "clean" if ended else None,
+                "pushed": st["pushed"], "written": st["written"], "dropped": st["dropped"], "pending": len(self._q) + self._spill_n, "pending_critical": crit,
+                "spooled": spooled, "ended": ended, "end": "clean" if ended else None, "wal": bool(wal and wal.get("on")) or bool(ended and spooled),
+                "wal_unacked": None if wal is None else wal.get("unacked"), "wal_held": None if wal is None else wal.get("held"),
+                "wal_lost": None if wal is None else wal.get("lost"),
                 "text": f"recorder run {self.owner}: {st['written']} records written, {len(self._q)} waiting" + (", stopped" if ended else "")})
         except Exception as exc:  # noqa: BLE001
             self._note_error("run row", exc)
@@ -611,14 +979,21 @@ class Recorder:
             try:
                 await self.store.merge("data_quality_events", r["_id"], {"ended": True, "end": "unclean", "closed_by": self.owner, "closed_at": now})
                 pend, crit = r.get("pending") or 0, r.get("pending_critical") or 0
+                held = int(r.get("wal_held") or 0)
                 if r.get("owner") in spool:
-                    continue  # its records came back from the spool
+                    if held:  # its log came back, but these were held in its memory (the disk refused them) when it was last heard of
+                        self.status["lost_known"] += held
+                        await self._dq(now, "records_lost", f"at least {held} records of run {r.get('owner')} were held in its memory because its local "
+                                       "log's disk refused them, when it was last heard of; that server then stopped without a clean stop, so those "
+                                       "not written to the database since are lost (its log's other records came back)",
+                                       {"owner": r.get("owner"), "wal_held": held, "last_at": r.get("last_at"), "why": "wal_write_failed"})
+                    continue  # its records came back from its local log (WAL)
                 if pend:
                     self.status["lost_known"] += pend
                     last = S.ist(r.get("last_at") or now).strftime("%d %b %H:%M:%S")
                     await self._dq(now, "records_lost", f"at least {pend} records ({crit} trades, signals or events) were waiting at {last} in run "
                                    f"{r.get('owner')} and were never written: that server stopped without writing them (a crash or a forced stop) and its "
-                                   "spool was not on this disk. Trades are rebuilt from the trial's own books; that time's signals and premium marks are lost.",
+                                   "local log (WAL) was not on this disk. Trades are rebuilt from the trial's own books; that time's signals and premium marks are lost.",
                                    {"owner": r.get("owner"), "pending": pend, "pending_critical": crit, "last_at": r.get("last_at")})
             except Exception as exc:  # noqa: BLE001
                 self._note_error("earlier runs", exc)
@@ -629,8 +1004,13 @@ class Recorder:
         `rebuilt` with what could not be rebuilt. Only on the instance whose trial holds the books' lease, and only for
         a change older than a minute (its own record may still be on its way). Returns the trades rebuilt."""
         t = self.trial
-        if t is None or not getattr(t, "loaded", False) or not getattr(t, "books", None) or getattr(t, "_lease_until", 0) <= now:
+        # the trial's books' lease (in market hours), or this recorder's own lease (after the close the trial takes none):
+        # a trade is only ever written again from the book this server holds, under its stable id
+        if t is None or not getattr(t, "loaded", False) or not getattr(t, "books", None):
             return []
+        if not (getattr(t, "_lease_until", 0) > now or await self._lease(now)):
+            return []
+        self._reconciled_once = True
         try:
             since = (S.ist(now).date() - timedelta(days=days)).isoformat()
             want: Dict[str, Tuple[str, dict, bool]] = {}
@@ -643,7 +1023,7 @@ class Recorder:
                     want[pos["id"]] = (sid, pos, True)
             if not want:
                 return []
-            queued = {d.get("_id") for op, coll, d, _ in self._q if coll == "strategy_trade_history" and op == "trade" and isinstance(d, dict)}
+            queued = {it[2].get("_id") for it in self._q if it[1] == "strategy_trade_history" and it[0] == "trade" and isinstance(it[2], dict)}
             have = {d["_id"]: d for d in await self.store.find("strategy_trade_history", {"_id": {"$in": list(want)}}, fields=("open",))}
             done: List[str] = []
             for _id, (sid, tr, open_) in want.items():
@@ -654,6 +1034,16 @@ class Recorder:
                 done.append(_id)
             if done:
                 self.status["rebuilt"] += len(done)
+                # a day already closed whose trades were missing: its numbers are done again (catch_up / the next look)
+                for day in sorted({want[x][1].get("day") for x in done if want[x][1].get("day")}):
+                    summ = await self.store.get("data_quality_events", f"dq:day_summary:{day}")
+                    if summ and not (summ.get("data") or {}).get("provisional"):
+                        await self.store.merge("data_quality_events", summ["_id"], {"data": {**(summ.get("data") or {}), "provisional": True,
+                                                                                            "why_provisional": "trades rebuilt after its close"}})
+                        if day == S.day_of(now):
+                            self._provisional_day = day
+                        else:
+                            self._catchup_day = None  # the earlier day is closed again at the next look
                 self._push("put", "data_quality_events", {"_id": f"dq:rebuilt:{int(now * 1000)}", "day": S.day_of(now), "at": now, "time": S.ist(now).strftime("%H:%M:%S"),
                                                           "kind": "rebuilt", "text": f"{len(done)} trade records rebuilt from the trial's books (they were not in the "
                                                           "database, or not as closed): " + ", ".join(done)[:400], "data": {"trades": done}})
@@ -713,6 +1103,17 @@ class Recorder:
         pct = lvl.get("pct")
         add("storage", "fail" if st.get("storage_full") or (pct or 0) >= 0.95 else "warn" if (pct or 0) >= 0.7 else "ok",
             "over the quota: Atlas refuses writes" if st.get("storage_full") else f"{100 * pct:.0f}% of the budget" if pct is not None else "not read yet")
+        if self.wal is None:
+            add("local log (WAL)", "warn", "TI_SPOOL_DIR is off: records waiting for the database are in memory only (a crash would lose them)")
+        else:
+            w = self.wal.status()
+            bad = not w.get("on") or w.get("failed_since") or w.get("held")
+            add("local log (WAL)", "fail" if bad else "ok",
+                f"cannot be written: {w.get('last_error') or 'stopped'}; {w.get('held') or 0} records are held in memory only (not on the disk) "
+                f"until it can, {len(self._held_claims)} claimed logs kept" if bad
+                else f"{w.get('unacked', 0)} records not yet in the database, {self._spill_n} past the memory's room; "
+                     + ("on a persistent disk" if os.environ.get("TI_SPOOL_PERSISTENT", "").lower() in ("1", "on", "yes", "true")
+                        else "Render's own disk is replaced at each deploy: a persistent disk at TI_SPOOL_DIR keeps it across one"))
         add("records kept", "ok" if not st.get("dropped") and not st.get("lost_known") else "warn",
             f"{st.get('dropped') or 0} not kept here, {st.get('lost_known') or 0} known lost by earlier runs, {st.get('rebuilt') or 0} trades rebuilt")
         return out
@@ -720,49 +1121,65 @@ class Recorder:
     # --- writing ------------------------------------------------------------------------------------------------------
 
     async def flush(self, now: float, budget_s: float = 8.0) -> None:
-        """Writes the queued records in order for at most `budget_s` (durable.py). A failed write stays at the head of
-        the queue, so a later version of a record never goes before an earlier one. The database unreachable, slow or
-        over its quota is waited out (2, 4 ... 60 s between tries; the queue is spooled every minute meanwhile); a
-        record it refuses is tried 3 times, then a write_failed row keeps it (a critical one whole, as JSON). A
-        post-trade analysis waits for its moment at the back."""
+        """Writes the queued records in order for at most `budget_s` (durable.py). A record leaves the queue only once
+        its write has succeeded (then it is acked in the WAL): a write that fails, or is cancelled half-way (a stop, a
+        deploy), leaves it at the head, so a later version of a record never goes before an earlier one and nothing is
+        lost from the queue. The database unreachable, slow or over its quota is waited out (2, 4 ... 60 s between
+        tries); a record it refuses is tried 3 times, then a write_failed row keeps it (a critical one whole, as JSON)
+        and only then is it acked. A post-trade analysis waits for its moment at the back."""
+        self._wal_watch(now)
         if time.time() < self._flush_wait_until:
-            await self._spool_if_due()
             self.status["queue"] = len(self._q)
             return
         end = time.time() + budget_s
-        later: List[tuple] = []
-        while self._q and time.time() < end:
-            op, coll, doc, tries = self._q.popleft()
-            try:
-                await self._write(op, coll, doc, now)
+        acks: List[int] = []
+        moved = 0  # records sent to the back this flush (not due yet)
+        try:
+            while self._q and time.time() < end and moved < len(self._q):
+                it = self._q[0]
+                op, coll, doc, tries = it[:4]
+                seq = it[4] if len(it) > 4 else None
+                try:
+                    await self._write(op, coll, doc, now)
+                except _NotYet:
+                    self._q.rotate(-1)  # to the back at once: never held outside the queue (a cancel here loses nothing)
+                    moved += 1
+                    continue
+                except asyncio.CancelledError:
+                    raise  # the record stays at the head (and un-acked in the WAL)
+                except Exception as exc:  # noqa: BLE001
+                    self._note_error(f"write {coll}", exc)
+                    full = D.is_quota_full(exc)
+                    if full or D.is_transient(exc):
+                        self._outage(full)
+                    elif tries < 2:
+                        self._q[0] = (op, coll, doc, tries + 1, seq)
+                        if seq is not None and self.wal is not None:
+                            self.wal.retried(seq, tries + 1)
+                    else:
+                        data = D.dead_letter(op, coll, doc) if coll in D.CRITICAL else {"op": op, "collection": coll}
+                        if not await self._dq(now, "write_failed", f"{coll}: {type(exc).__name__}: {exc}"[:300], data):
+                            break  # its dead letter could not be written either: it stays at the head
+                        self._q.popleft()
+                        self.status["dropped"] += 1
+                        self._left(coll)
+                        if seq is not None:
+                            acks.append(seq)  # kept whole in its write_failed row: done with
+                        continue  # the rest goes on
+                    break
+                self._q.popleft()
+                if seq is not None:
+                    acks.append(seq)
                 self.status["written"] += 1
                 self._left(coll)
                 self._flush_fails = 0
                 if self._outage_since is not None:
                     await self._outage_over(now)
-            except _NotYet:
-                later.append((op, coll, doc, tries))
-            except Exception as exc:  # noqa: BLE001
-                self._note_error(f"write {coll}", exc)
-                full = D.is_quota_full(exc)
-                if full or D.is_transient(exc):
-                    self._outage(full)
-                    self._q.appendleft((op, coll, doc, tries))
-                elif tries < 2:
-                    self._q.appendleft((op, coll, doc, tries + 1))
-                else:
-                    self.status["dropped"] += 1
-                    self._left(coll)
-                    data = D.dead_letter(op, coll, doc) if coll in D.CRITICAL else {"op": op, "collection": coll}
-                    await self._dq(now, "write_failed", f"{coll}: {type(exc).__name__}: {exc}"[:300], data)
-                    continue  # that record kept in its row; the rest goes on
-                break
-        self._q.extend(later)
-        if self._outage_since is not None:
-            await self._spool_if_due()
-        elif self._spooled and not self._q:
-            self.spool.clear()
-            self._spooled = False
+        finally:
+            if acks and self.wal is not None:
+                self.wal.ack(acks)
+        if self._spill_n and len(self._q) < D.REFILL_AT:
+            await self._refill(now)
         if self._room and self._outage_since is None:
             await self._room_rows(now)
         self.status["queue"] = len(self._q)
@@ -789,18 +1206,58 @@ class Recorder:
         secs = time.time() - (since or time.time())
         await self._dq(now, "db_outage", f"the database {'was over its storage quota' if full else 'could not be written'} for {secs:.0f} s "
                        f"(from {S.ist(since).strftime('%H:%M:%S') if since else '?'}); the trial's records waited in the queue"
-                       + (" and its spool" if self._spooled else "") + "; market snapshots of that time were not taken (see the gap rows)",
+                       + (" and this server's local log (WAL)" if self.wal is not None and self.wal.on else "") + "; market snapshots of that time were not taken (see the gap rows)",
                        {"from": since, "to": time.time(), "seconds": round(secs, 1), "quota": full, "queue": len(self._q)})
 
-    async def _spool_if_due(self) -> None:
-        if not self.spool.folder or not self._q or time.time() - self._spooled_at < D.SPOOL_EVERY_S:
+    async def _refill(self, now: float) -> None:
+        """The WAL's next spilled records back into the queue (in order) now that it has room. A spilled record the
+        WAL could not keep (its disk failed) is counted and said in a records_lost row, never silently."""
+        if self.wal is None or self._spill_from is None:
+            self._spill_n, self._spill_from = 0, None
             return
-        self._spooled_at = time.time()
+        want = min(self._spill_n, max(1, D.REFILL_AT // 2))
         try:
-            self.status["spooled"] = await asyncio.to_thread(self.spool.save, list(self._q))
-            self._spooled = True
+            recs = await asyncio.to_thread(self.wal.read_from, self._spill_from, want)
         except Exception as exc:  # noqa: BLE001
-            self._note_error("spool", exc)
+            self._note_error("wal read", exc)
+            return
+        got = {r.seq: r for r in recs}
+        lost = 0
+        for s_ in range(self._spill_from, self._spill_from + want):
+            r = got.get(s_)
+            if r is None:
+                lost += 1
+                continue
+            self._q.append((*r.item[:4], s_))
+        self._spill_from += want
+        self._spill_n -= want
+        if self._spill_n <= 0:
+            self._spill_n, self._spill_from = 0, None
+        if lost:
+            self.status["dropped"] += lost
+            await self._dq(now, "records_lost", f"{lost} trial records kept only in this server's local log (the queue was full) could not be read back "
+                           "from it (its disk failed while they were written)", {"records": lost, "owner": self.owner, "why": "wal_write_failed"})
+
+    def _wal_watch(self, now: float) -> None:
+        """The WAL failing (the disk full or read-only): said once in the status and a wal_unavailable row; the recorder
+        goes on in memory meanwhile."""
+        if self.wal is None:
+            self.status["wal"] = {"on": False, "why": "TI_SPOOL_DIR is off: records waiting are kept in memory only"}
+            return
+        w = self.wal.status()
+        w["spilled"] = self._spill_n
+        self.status["wal"] = w
+        w["claims_kept"] = len(self._held_claims)
+        bad = not w.get("on") or w.get("failed_since") is not None or bool(w.get("held"))
+        if bad and not self._wal_down_said:
+            self._wal_down_said = True
+            self._push("put", "data_quality_events", {"_id": f"dq:wal_unavailable:{self.owner}:{int(now)}", "day": S.day_of(now), "at": now,
+                                                      "time": S.ist(now).strftime("%H:%M:%S"), "kind": "wal_unavailable",
+                                                      "text": f"this server's local log (WAL) cannot be written ({w.get('last_error') or 'stopped'}): the trial's "
+                                                              "records waiting are kept in memory only until it works again; a crash now would lose them",
+                                                      "data": {"dir": w.get("dir"), "error": w.get("last_error"), "since": w.get("failed_since")}})
+        elif not bad:
+            self._wal_down_said = False
 
     async def _room_rows(self, now: float) -> None:
         room, self._room = self._room, {}
@@ -812,40 +1269,75 @@ class Recorder:
     async def _write(self, op: str, coll: str, doc: Any, now: float) -> None:
         st = self.store
         if op == "put":
-            await st.put(coll, doc)
+            if await st.put(coll, doc) is False:
+                self.status["stale_skipped"] += 1  # a newer revision of it is there (a late retry, a log replayed)
         elif op == "put_many":
             await st.put_many(coll, doc)
         elif op == "add_new":
             await st.add_new(coll, doc)
-        elif op == "merge":
-            await st.merge(coll, doc[0], doc[1])
-        elif op == "extremes":  # a minute of marks: the extremes so far and how many marks (added: a restart keeps the count)
-            _id, ex, n = doc
-            cur = await st.get(coll, _id) or {}
-            upd: Dict[str, Any] = {"marks": (cur.get("marks") or 0) + n}
-            if ex["mfe"] is not None and (cur.get("mfe_rs") is None or ex["mfe"] > cur["mfe_rs"]):
-                upd["mfe_rs"], upd["mfe_at"] = ex["mfe"], ex["mfe_at"]
-            if ex["mae"] is not None and (cur.get("mae_rs") is None or ex["mae"] < cur["mae_rs"]):
-                upd["mae_rs"], upd["mae_at"] = ex["mae"], ex["mae_at"]
-            await st.merge(coll, _id, upd)
+        elif op == "merge":  # some fields, each with its revision, by compare-and-swap (an older write never over a newer one)
+            _mid, fields, mrev = doc[0], doc[1], (doc[2] if len(doc) > 2 else None)
+
+            async def merged_fields(cur: Optional[dict]) -> Any:
+                return R.fields_merged(cur, _mid, fields, mrev) or NOCHANGE
+
+            await self._merge_write(coll, {"_id": _mid}, merged_fields)
+        elif op == "extremes":  # a minute of marks: the extremes so far and how many marks (compare-and-swap: never over a newer extreme)
+            _id, ex, n = doc[0], doc[1], doc[2]
+            mkey = doc[3] if len(doc) > 3 else None
+
+            async def merged_extremes(cur: Optional[dict]) -> Any:
+                cur = dict(cur) if cur else {"_id": _id, "_trev": None}
+                if mkey is None:  # queued by the version before marks_by_min (a spool): added as it was
+                    upd: Dict[str, Any] = {"marks": (cur.get("marks") or 0) + n}
+                else:  # each minute's count under its own key: the same minute written twice (a retry, a spool replayed) counts once
+                    by = dict(cur.get("marks_by_min") or {})
+                    if not by and cur.get("marks"):
+                        by["before"] = cur["marks"]
+                    if by.get(mkey) == n and cur.get("marks") == sum(by.values()):
+                        upd = {}
+                    else:
+                        by[mkey] = n
+                        upd = {"marks_by_min": by, "marks": sum(by.values())}
+                if ex["mfe"] is not None and (cur.get("mfe_rs") is None or ex["mfe"] > cur["mfe_rs"]):
+                    upd["mfe_rs"], upd["mfe_at"] = ex["mfe"], ex["mfe_at"]
+                if ex["mae"] is not None and (cur.get("mae_rs") is None or ex["mae"] < cur["mae_rs"]):
+                    upd["mae_rs"], upd["mae_at"] = ex["mae"], ex["mae_at"]
+                if not upd:
+                    return NOCHANGE
+                cur.update(upd)
+                return cur
+
+            await self._merge_write(coll, {"_id": _id}, merged_extremes)
+        elif op == "signal":  # a signal or rejected signal: one record per signal whatever the runs (records.signal_merged)
+            async def merged_signal(cur: Optional[dict]) -> Optional[dict]:
+                return R.signal_merged(dict(doc), cur)
+
+            await self._merge_write(coll, doc, merged_signal)
         elif op == "trade":  # the open position or the closed trade: what is already there is kept
-            cur = await st.get(coll, doc["_id"]) or {}
-            await st.put(coll, await self._trade_merged(doc, cur))
+            async def merged_trade(cur: Optional[dict]) -> Optional[dict]:
+                if cur is not None and (_older(doc, cur) or (doc.get("open") and cur.get("open") is False)):
+                    return None  # an older revision than the stored one (a late retry, a log replayed), or an open record over a closed one
+                new = await self._trade_merged(dict(doc), dict(cur or {}))
+                new["_trev"] = doc.get("_rev")
+                if cur and cur.get("_frev"):
+                    new["_frev"] = cur["_frev"]
+                _persist_times(new, cur)
+                return new
+
+            await self._merge_write(coll, doc, merged_trade)
         elif op == "shadow_trade":  # a hypothetical trade (shadow.py): its references and extremes kept, as for a paper trade
-            cur = await st.get(coll, doc["_id"]) or {}
-            if doc.get("open") and cur.get("open") is False:
-                return
-            for k in TRADE_KEEP:
-                if doc.get(k) is None and cur.get(k) is not None:
-                    doc[k] = cur[k]
-            if doc.get("decision_snapshot_id") is None and doc.get("entry_at"):
-                doc["decision_snapshot_id"] = await self._snapshot_before(doc["entry_at"])
-            for k, at_k, better in (("mfe_rs", "mfe_at", max), ("mae_rs", "mae_at", min)):
-                cands = [(v, at) for v, at in ((doc.get(k), doc.get(at_k)), (cur.get(k), cur.get(at_k))) if v is not None]
-                if doc.get("net") is not None:
-                    cands.append((doc["net"], doc.get("exit_at")))
-                doc[k], doc[at_k] = better(cands, key=lambda c: c[0]) if cands else (None, None)
-            await st.put(coll, doc)
+            async def merged_shadow(cur: Optional[dict]) -> Optional[dict]:
+                if cur is not None and (_older(doc, cur) or (doc.get("open") and cur.get("open") is False)):
+                    return None
+                new = await self._shadow_merged(dict(doc), dict(cur or {}))
+                new["_trev"] = doc.get("_rev")
+                if cur and cur.get("_frev"):
+                    new["_frev"] = cur["_frev"]
+                _persist_times(new, cur)
+                return new
+
+            await self._merge_write(coll, doc, merged_shadow)
         elif op == "legs_close":
             have = {d["_id"]: d for d in await st.find(coll, {"trade_id": doc[0]["trade_id"]})} if doc else {}
             for d in doc:
@@ -858,6 +1350,41 @@ class Recorder:
             await self._learn(doc["trade_id"])
         else:
             raise ValueError(f"unknown op {op}")
+
+    async def _merge_write(self, coll: str, doc: dict, merge) -> None:
+        """Read, merge, write with a compare-and-swap on the stored revision: two writers of the same record (a deploy's
+        two instances, a log replayed while the trial writes) never lose each other's part. merge(cur) returns the
+        record to write, or None to leave the stored one."""
+        from .store import rev_of
+
+        for _ in range(6):
+            cur = await self.store.get(coll, doc["_id"])
+            new = await merge(cur)
+            if new is NOCHANGE:
+                return
+            if new is None:
+                self.status["stale_skipped"] += 1
+                return
+            mine, theirs = new.get("_rev") or doc.get("_rev") or 0, (cur or {}).get("_rev") or 0
+            new["_rev"] = max(int(mine), int(theirs) + 1)  # strictly after the stored revision
+            if await self.store.cas_put(coll, new, rev_of(cur)):
+                return
+        raise RuntimeError(f"{coll} {doc['_id']}: changed by another writer at every try")
+
+    async def _shadow_merged(self, doc: dict, cur: dict) -> dict:
+        if doc.get("open") and cur.get("open") is False:
+            return cur  # a closed hypothetical trade is never made open again
+        for k in TRADE_KEEP:
+            if doc.get(k) is None and cur.get(k) is not None:
+                doc[k] = cur[k]
+        if doc.get("decision_snapshot_id") is None and doc.get("entry_at"):
+            doc["decision_snapshot_id"] = await self._snapshot_before(doc["entry_at"])
+        for k, at_k, better in (("mfe_rs", "mfe_at", max), ("mae_rs", "mae_at", min)):
+            cands = [(v, at) for v, at in ((doc.get(k), doc.get(at_k)), (cur.get(k), cur.get(at_k))) if v is not None]
+            if doc.get("net") is not None:
+                cands.append((doc["net"], doc.get("exit_at")))
+            doc[k], doc[at_k] = better(cands, key=lambda c: c[0]) if cands else (None, None)
+        return doc
 
     async def _trade_merged(self, doc: dict, cur: dict) -> dict:
         """A trade's record over the one written before (the open position, its marks, a merge, or the same record before
@@ -881,6 +1408,8 @@ class Recorder:
             if doc.get("net") is not None:
                 cands.append((doc["net"], doc.get("exit_at")))  # the exit itself is a mark
             doc[k], doc[at_k] = better(cands, key=lambda c: c[0]) if cands else (None, None)
+        if cur.get("marks_by_min"):
+            doc["marks_by_min"] = cur["marks_by_min"]
         marks = [x for x in (doc.get("marks"), cur.get("marks")) if x is not None]
         doc["marks"] = max(marks) if marks else None
         await self._completeness(doc)
@@ -908,18 +1437,25 @@ class Recorder:
         doc["data_gaps"] = gaps
 
     async def _snapshot_before(self, at: float) -> Optional[str]:
-        """The last periodic snapshot at or before `at` (what was known then), from the database: after a restart the
-        recorder's own list of the day's snapshots is empty."""
-        rows = await self.store.find("market_snapshots", {"day": S.day_of(at), "kind": {"$in": ["periodic", "pre_open"]}, "at": {"$lte": at + 0.5}},
-                                     sort=[("at", -1)], limit=1, fields=("_id",))
+        """The last periodic snapshot complete at or before `at` (its available_at: what was known then), from the
+        database (after a restart the recorder's own list of the day's snapshots is empty). A snapshot written before
+        the point-in-time fields (no available_at) is used only if it started at least LEGACY_PIT_MARGIN_S before."""
+        base = {"day": S.day_of(at), "kind": {"$in": ["periodic", "pre_open"]}}
+        new = await self.store.find("market_snapshots", {**base, "available_at": {"$lte": at}}, sort=[("at", -1)], limit=1, fields=("_id", "at"))
+        old = await self.store.find("market_snapshots", {**base, "available_at": {"$exists": False}, "at": {"$lte": at - LEGACY_PIT_MARGIN_S}},
+                                    sort=[("at", -1)], limit=1, fields=("_id", "at"))
+        rows = sorted(new + old, key=lambda r: -(r.get("at") or 0))
         return rows[0]["_id"] if rows else None
 
-    async def _dq(self, now: float, kind: str, text: str, data: Optional[dict] = None) -> None:
+    async def _dq(self, now: float, kind: str, text: str, data: Optional[dict] = None) -> bool:
+        """A data_quality_events row written now; False when the database refused it (the status says so)."""
         try:
             await self.store.put("data_quality_events", {"_id": f"dq:{int(now * 1000)}:{_sid8(kind + text)}", "day": S.day_of(now), "at": now,
                                                          "time": S.ist(now).strftime("%H:%M:%S"), "kind": kind, "text": text, "data": data or {}})
-        except Exception:  # noqa: BLE001 - the database itself failing: the status says so
-            pass
+            return True
+        except Exception as exc:  # noqa: BLE001 - the database itself failing
+            self._note_error(f"dq {kind}", exc)
+            return False
 
     # --- the market ------------------------------------------------------------------------------------------------------
 
@@ -966,7 +1502,7 @@ class Recorder:
             except Exception:  # noqa: BLE001 - its daily EMAs and relative volume stay unknown today
                 self._member_daily[k] = []
 
-    async def _chains(self, now: float, missing: List[str]) -> None:
+    async def _chains(self, now: float, missing: List[str], clock=None) -> None:
         try:
             exps = await self.feed.expiries()
             from ..trading.opt_trial import pick_expiry
@@ -974,7 +1510,8 @@ class Recorder:
             near = pick_expiry(exps, S.ist(now).date(), "nearest")
             if near:
                 c = await self.feed.chain(near["date"])
-                self._chain, self._chain_at = {**c, "expiry": near["date"]}, now  # the feed's cached chain is not changed
+                # chain_at: when it was received (not when the snapshot began); the feed's cached chain is not changed
+                self._chain, self._chain_at = {**c, "expiry": near["date"]}, (clock() if clock else now)
             if now >= self._due.get("next_chain", 0):
                 later = [e for e in exps if e["date"] > (near or {}).get("date", "")]
                 if later:
@@ -999,8 +1536,19 @@ class Recorder:
         return doc["_id"]
 
     def _latest_id(self, coll: str, now: float) -> Optional[str]:
+        """The last document of a part written at or before `now` and not older than its own cadence allows (a part
+        that stopped being written is referenced as missing, never as an old read)."""
         hit = self._latest.get(coll)
-        return hit[1] if hit and hit[0] <= now + 0.5 else None
+        if not hit or hit[0] > now:
+            return None
+        return hit[1] if now - hit[0] <= self._max_ref_age(coll) else None
+
+    def _max_ref_age(self, coll: str) -> float:
+        c = self.cfg
+        every = {"indicator_snapshots": c.indicators_s, "intelligence_snapshots": c.indicators_s, "global_market_history": c.global_s,
+                 "news_sentiment_history": c.news_s, "market_breadth_snapshots": c.detail_s, "sector_snapshots": c.detail_s,
+                 "constituent_snapshots": c.constituents_s, "option_chain_history": c.near_chain_s}.get(coll, c.snap_s)
+        return 3 * every * (3 if self._raw_level else 1) + 60
 
     async def _quotes(self, fut: Optional[dict], d: str, missing: List[str]) -> Dict[str, Any]:
         """One quotes read for NIFTY futures, spot, India VIX, the sector indices Upstox is known to answer and the
@@ -1033,6 +1581,19 @@ class Recorder:
         sid = f"ms:{stamp}:{kind[0]}"
         periodic = kind in ("periodic", "close", "pre_open")
         slow = 3 if self._raw_level else 1
+        # the clock of this look: from the start of the tick that called it (the flush, the run row and the reconcile
+        # before it take time too), else from this call; so available_at is never earlier than the real completion
+        if self._t_mono is not None and self._t_now == now:
+            base_now, base_mono = self._t_now, self._t_mono
+        else:
+            base_now, base_mono = now, time.monotonic()
+
+        def clock() -> float:
+            return base_now + (time.monotonic() - base_mono)
+
+        started = clock()
+
+        src: Dict[str, Any] = {}  # each part's point in time: when it was asked for, received or computed, and how old it was
         fut = None
         try:
             fut = await self._future(now)
@@ -1040,16 +1601,24 @@ class Recorder:
             missing.append(f"futures contract: {exc}"[:160])
         if periodic:
             await self._daily_inputs(fut, now, missing)
+        q_asked = clock()
         q = await self._quotes(fut, d, missing)
+        src["quotes"] = {"requested_at": round(q_asked, 3), "received_at": round(clock(), 3), "provider": "Upstox full market quotes"}
         rows: List[list] = []
         if fut:
             try:
                 rows = await self._bars(fut, now)
             except Exception as exc:  # noqa: BLE001
                 missing.append(f"futures bars: {exc}"[:160])
+        if rows:
+            src["bars"] = {"received_at": round(clock(), 3), "last_bar_start": rows[-1][0], "rule": "finished 1-minute bars only"}
         if periodic and kind != "pre_open":
-            await self._chains(now, missing)
+            await self._chains(now, missing, clock)
         futp = S.quote_part(q.get(fut["key"])) if fut else None
+        for name, k in (("future", fut["key"] if fut else None), ("spot", "NSE_INDEX|Nifty 50"), ("vix", "NSE_INDEX|India VIX")):
+            ts = _num_or_none(getattr(q.get(k), "time", None)) if k else None
+            src["quotes"][f"{name}_exchange_ts"] = ts  # the exchange's last trade time (Upstox), not when it was read
+            src["quotes"][f"{name}_age_s"] = round(src["quotes"]["received_at"] - ts, 1) if ts else None
         if futp is not None:
             futp["contract"] = fut.get("contract")
             if self._fut_open_oi is None and futp.get("oi") and kind != "pre_open":
@@ -1081,6 +1650,7 @@ class Recorder:
             self._due["ind"] = now + self.cfg.indicators_s * slow
             try:
                 self._ind, _ = await asyncio.to_thread(S.indicators, rows, self._spot_daily, now)
+                self._ind_at = clock()
                 if self._raw_level < 2:
                     await self._raw("indicator_snapshots", {"_id": f"ind:{stamp}", "day": d, "at": now, "snapshot_id": sid,
                                                             "source": "NIFTY futures' finished 1-minute bars (1m-1h); NIFTY spot's daily bars before today (1d)",
@@ -1089,12 +1659,22 @@ class Recorder:
                 missing.append(f"indicators: {type(exc).__name__}: {exc}"[:160])
             try:
                 intel = await asyncio.to_thread(S.intelligence, rows, now)
+                if intel is not None:
+                    self._intel_at = clock()
                 if intel is not None and self._raw_level < 2:
                     await self._raw("intelligence_snapshots", {"_id": f"intel:{stamp}", "day": d, "at": now, "snapshot_id": sid, **intel})
             except Exception as exc:  # noqa: BLE001
                 missing.append(f"intelligence engines: {type(exc).__name__}: {exc}"[:160])
         if not self._ind:
             missing.append("indicators (not computed yet today)")
+        else:
+            src["indicators"] = {"computed_at": round(self._ind_at, 3) if self._ind_at else None,
+                                 "age_s": round(now - self._ind_at, 1) if self._ind_at else None, "from": "finished bars before the computation"}
+        if self._intel_at:
+            src["intelligence"] = {"computed_at": round(self._intel_at, 3), "age_s": round(now - self._intel_at, 1)}
+        if self._chain is not None:
+            src["chain"] = {"received_at": round(self._chain_at, 3) if self._chain_at else None, "age_s": round(now - self._chain_at, 1) if self._chain_at else None,
+                            "expiry": self._chain.get("expiry"), "provider": "Upstox option chain (Greeks and IV as Upstox gives them)"}
         opts = S.options_part(self._chain, self._chain_at, self._next_chain, list(getattr(self.trial, "iv_hist", []) or []), now, futp, self._fut_open_oi)
         if self._chain is None and kind != "pre_open":
             missing.append("option chain")
@@ -1105,11 +1685,13 @@ class Recorder:
             try:
                 self._news_raw = await asyncio.wait_for(self.sentiment.sentiment(None), SENTIMENT_TIMEOUT_S)
                 self._news = S.news_part(self._news_raw)
-                self._news["read_at"] = now
+                self._news["read_at"] = clock()
             except Exception as exc:  # noqa: BLE001
                 self._news_raw = None
                 missing.append(f"news sentiment: {type(exc).__name__}")
         news = self._news if self._news and now - self._news.get("read_at", 0) < 900 else None
+        if news:
+            src["news"] = {"received_at": round(news["read_at"], 3), "age_s": round(now - news["read_at"], 1)}
         if periodic and now >= self._due.get("global", 0) and self.yahoo is not None:
             self._due["global"] = now + self.cfg.global_s
             try:
@@ -1118,13 +1700,16 @@ class Recorder:
                 if gmiss:
                     missing.append("global markets not answered: " + ", ".join(gmiss))
                 if glob:
-                    self._glob = {"at": now, "markets": glob}
+                    self._glob = {"at": clock(), "markets": glob}
                     if self._raw_level < 2:
                         await self._raw("global_market_history", {"_id": f"gl:{stamp}", "day": d, "at": now, "markets": glob,
                                                                   "unavailable": S.UNAVAILABLE_SOURCES, "source": "Yahoo Finance (each market's latest trade, with its time)"})
             except Exception as exc:  # noqa: BLE001
                 missing.append(f"global markets: {type(exc).__name__}")
         glob = (self._glob or {}).get("markets") if self._glob and now - self._glob["at"] < 3 * self.cfg.global_s else None
+        if glob:
+            src["global"] = {"received_at": round(self._glob["at"], 3), "age_s": round(now - self._glob["at"], 1),
+                             "note": "each market's own last trade time is in global_market_history"}
         regime = S.regime_labels(self._ind, futp, vix, opts, getattr(self.trial, "event_today", None), (news or {}).get("shock"))
         sent = S.sentiment_part(news, self._ind, opts, br, glob, sec)
         sent.pop("news_detail", None)
@@ -1145,6 +1730,7 @@ class Recorder:
                                                  "change_pct": {r["sector"]: r["change_pct"] for r in sec["rows"]}},
             "global": None if not glob else {n: v.get("change_pct") for n, v in glob.items()},
             "event": getattr(self.trial, "event_today", None), "missing": missing, "refs": {},
+            "requested_at": now, "sources": src,
         }  # the sources never reachable (S.UNAVAILABLE_SOURCES) and the point-in-time rule are in /v1/tradeintel/status
         try:
             if kind == "periodic":
@@ -1153,6 +1739,8 @@ class Recorder:
             reg = F.regime(core, feats, rows, self._ind, now, core["event"])
             core["features"] = feats
             core["regime2"] = {k: [v.get("value"), v.get("class")] for k, v in reg.items()}
+            if kind == "periodic":  # the regime as known now (its classes only), for the evaluations noted until the next snapshot
+                self._regime_label = {k: v.get("class") for k, v in reg.items() if isinstance(v, dict) and v.get("class") is not None}
             h = F.history_entry(core, self._chain)
             core["h"] = {k: v for k, v in h.items() if k != "at"}
             if kind == "periodic":
@@ -1160,9 +1748,9 @@ class Recorder:
         except Exception as exc:  # noqa: BLE001 - the snapshot goes on without them
             missing.append(f"features: {type(exc).__name__}: {exc}"[:160])
         if periodic and self._chain is not None and kind != "pre_open" and self._chain_at and (not self._chain_ring or self._chain_ring[-1]["at"] < self._chain_at):
-            near = S.chain_doc(self._chain, S.NEAR_STRIKES)
-            if near:
-                self._chain_ring = (self._chain_ring + [{"at": self._chain_at, **near}])[-20:]
+            near = S.chain_doc(self._chain, S.NEAR_STRIKES, keys=True)
+            if near:  # its expiry and the contracts' keys: a trade's legs are matched to their own contracts (features.contract_features)
+                self._chain_ring = (self._chain_ring + [{"at": self._chain_at, "expiry": self._chain.get("expiry"), **near}])[-20:]
         base = {"day": d, "at": now, "snapshot_id": sid}
         if self._raw_level < 2 and (periodic or kind == "event"):
             detail = kind != "periodic" or now >= self._due.get("detail", 0)
@@ -1204,6 +1792,9 @@ class Recorder:
         core["refs"]["chain_latest"] = core["refs"].get("chain_near") or self._latest_id("option_chain_history", now)
         if kind == "periodic":
             await self._gap_check(now, d)
+        avail = math.ceil(clock() * 1000) / 1000  # rounded up: never said to be known earlier than it was
+        core["available_at"] = avail  # every part read and computed: a decision at or after this time could have known it
+        core["pit"] = {"v": PIT_VERSION, "tick_at": now, "started_at": round(started, 3), "lag_s": round(started - now, 3), "build_s": round(avail - started, 3)}
         await self.store.put("market_snapshots", core)
         self._latest["market_snapshots"] = (now, sid)
         self.status["snapshots"] += 1
@@ -1211,7 +1802,7 @@ class Recorder:
         if kind == "periodic":
             self._last_periodic = now
         if periodic:
-            self._snaps.append((now, sid))
+            self._snaps.append((avail, sid))
             self._snaps = self._snaps[-600:]
         if missing and kind == "periodic" and S.minute_of(now) % 15 == 0:
             await self._dq(now, "missing", "; ".join(missing)[:600], {"snapshot_id": sid})
@@ -1302,14 +1893,15 @@ class Recorder:
 
     async def _close_day(self, now: float, d: str, catch_up: bool) -> None:
         summary_id = f"dq:day_summary:{d}"
-        if await self.store.get("data_quality_events", summary_id):
-            return
+        before = await self.store.get("data_quality_events", summary_id)
+        if before and not (before.get("data") or {}).get("provisional"):
+            return  # done, and final (a provisional one is done again once the records that waited are written)
         await self.reconcile(now)  # a trade the database lacks, from the trial's books, before the day's numbers
         for doc in list(self._signals.values()):  # the signals still being retried: their last attempt (in order, before the reads)
             if doc.get("day") == d:
-                self._push("put", "strategy_signals", dict(doc))
+                self._push("signal", "strategy_signals", dict(doc))
                 if doc.get("outcome") == "retrying":
-                    self._push("put", "rejected_signals", R.rejected_doc(doc, doc.get("rejection") or "not entered", False, doc.get("rejected_at") or now))
+                    self._push("signal", "rejected_signals", R.rejected_doc(doc, doc.get("rejection") or "not entered", False, doc.get("rejected_at") or now))
         close_id = None
         if not catch_up:
             have = await self.store.find("market_snapshots", {"day": d, "kind": "close"}, sort=[("at", -1)], limit=1, fields=("_id",))
@@ -1320,10 +1912,15 @@ class Recorder:
                     close_id = await self.snapshot(now, "close")
                 except Exception as exc:  # noqa: BLE001
                     self._note_error("close snapshot", exc)
+        self._write_evals(now, force=True)
         await self.flush(now, budget_s=20.0)
+        # records still waiting (the database down or slow): the day's numbers are PROVISIONAL, done again once they are in
+        waiting = sum(1 for it in self._q if it[1] in D.CRITICAL) + self._spill_n
+        provisional = bool(waiting) or self._outage_since is not None
         trades = await self.store.find("strategy_trade_history", {"day": d})
         sigs = await self.store.find("strategy_signals", {"day": d})
         rej = await self.store.find("rejected_signals", {"day": d})
+        evs = await self.store.find("strategy_evaluations", {"day": d})
         t = self.trial
         strats = t.strats if t else {}
         if catch_up:  # who was on that day: the books that ran it (their last few days' state is kept)
@@ -1337,11 +1934,23 @@ class Recorder:
             doc = R.day_metrics(d, sid, s, [x for x in trades if x["sid"] == sid], sum(1 for x in sigs if x["sid"] == sid),
                                 sum(1 for x in rej if x["sid"] == sid and x.get("final")), st, close_id)
             doc["on"] = sid in on
+            doc["provisional"] = provisional
+            mine = [x for x in trades if x["sid"] == sid]
+            doc["evaluations"] = R.eval_totals([e for e in evs if e.get("sid") == sid and e.get("kind") == "evaluations" and e.get("mode", "paper") == "paper"])
+            doc["availability"] = R.avail_totals([e for e in evs if e.get("sid") == sid and e.get("kind") == "availability"], R.SESSION_MINUTES)
+            doc["by_book"] = R.by_book(mine)
+            b = (t.books.get(sid) if t else None) or {}
+            if b:
+                rec_ = R.reconcile_book([x for x in b.get("trades") or [] if x.get("day") == d], mine, t.book_id(sid) if hasattr(t, "book_id") else None)
+                doc["reconciliation"] = rec_
+                if not rec_["ok"]:
+                    await self._dq(now, "reconcile_mismatch", f"{sid} {d}: the book has {rec_['book_trades']} closed trades (net {rec_['book_net']}), the records "
+                                   f"{rec_['recorded_trades']} (missing {len(rec_['missing_in_records'])})", {"sid": sid, "day": d, **rec_})
             await self.store.put("daily_strategy_metrics", doc)
         for x in sigs:
             if x.get("outcome") in ("pending", "retrying"):
                 x["outcome"] = "not entered (retried until the strategy's own rules stopped it)" if x["outcome"] == "retrying" else "not resolved"
-                await self.store.merge("strategy_signals", x["_id"], {"outcome": x["outcome"]})
+                await self._write("merge", "strategy_signals", (x["_id"], {"outcome": x["outcome"]}, self._next_rev()), now)  # a final state (records.signal_state), by compare-and-swap
         moves = 0
         retro = None
         if not catch_up:
@@ -1356,7 +1965,7 @@ class Recorder:
                     mv = R.subsequent_move(rows, x["at"], x.get("fut_ltp"))
                     if mv is not None:
                         moves += 1
-                        await self.store.merge(coll, x["_id"], {"subsequent": mv})
+                        await self._write("merge", coll, (x["_id"], {"subsequent": mv}, self._next_rev()), now)
             try:
                 last = await self.store.find("market_snapshots", {"day": d, "kind": {"$in": ["periodic", "close"]}}, sort=[("at", -1)], limit=1, fields=("breadth",))
                 retro = F.retro_day(rows, d, ((last[0].get("breadth") or {}).get("pct_up")) if last else None)
@@ -1370,7 +1979,7 @@ class Recorder:
                 learned += 1
         if retro is not None:  # the day as it turned out: kept apart from the entry-time regime (never a feature)
             for x in await self.store.find("trade_learning_records", {"day": d}, fields=("_id",)):
-                await self.store.merge("trade_learning_records", x["_id"], {"retro_day": retro})
+                await self._write("merge", "trade_learning_records", (x["_id"], {"retro_day": retro}, self._next_rev()), now)
         ats = [x["at"] for x in await self.store.find("market_snapshots", {"day": d, "kind": "periodic"}, fields=("at",))]
         n = len(ats)
         span = self._span if not catch_up else None
@@ -1382,12 +1991,20 @@ class Recorder:
         if catch_up:
             text += ("; closed on " + today_text(now) + " (the server was not running at this day's close): no close snapshot, "
                      "and the signals' subsequent moves not computed")
+        if provisional:
+            text = (f"PROVISIONAL ({waiting} trial records were still waiting to be written"
+                    + (", the database could not be written" if self._outage_since is not None else "") + "; done again once they are in): " + text)
+            self._provisional_day = d
+        elif before:
+            text = f"REVISED at {S.ist(now).strftime('%d %b %H:%M')} (the provisional numbers had records missing): " + text
         await self.store.put("data_quality_events", {"_id": summary_id, "day": d, "at": now, "time": S.ist(now).strftime("%H:%M:%S"), "kind": "day_summary",
                                                      "text": text, "data": {"snapshots": n, "trades": len(trades), "signals": len(sigs), "rejected": len(rej),
                                                                             "subsequent_moves": moves, "analyses_added": learned, "caught_up": catch_up,
                                                                             "close_snapshot_id": close_id, "coverage_pct": cover, "retro_day": retro,
                                                                             "gaps": [[S.ist(a).strftime("%H:%M"), S.ist(b).strftime("%H:%M")] for a, b in holes],
-                                                                            "incomplete_trades": sum(1 for x in trades if x.get("market_complete") is False)}})
+                                                                            "incomplete_trades": sum(1 for x in trades if x.get("market_complete") is False),
+                                                                            "provisional": provisional, "waiting_records": waiting,
+                                                                            "revision": ((before or {}).get("data") or {}).get("revision", 0) + 1 if before else 1}})
         if not catch_up:
             try:
                 st = await self.store.stats()
@@ -1407,10 +2024,11 @@ class Recorder:
         for i in range(days, 0, -1):
             d = (today - timedelta(days=i)).isoformat()
             try:
-                if await self.store.get("data_quality_events", f"dq:day_summary:{d}"):
+                got = await self.store.get("data_quality_events", f"dq:day_summary:{d}")
+                if got and not (got.get("data") or {}).get("provisional"):
                     continue
-                if not await self.store.find("market_snapshots", {"day": d, "kind": "periodic"}, limit=1, fields=("_id",)):
-                    continue
+                if not got and not await self.store.find("market_snapshots", {"day": d, "kind": "periodic"}, limit=1, fields=("_id",)):
+                    continue  # not recorded at all that day (a provisional day is always done again)
             except Exception as exc:  # noqa: BLE001
                 self._note_error("catch up", exc)
                 return out

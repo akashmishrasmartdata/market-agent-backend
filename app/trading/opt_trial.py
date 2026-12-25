@@ -64,6 +64,7 @@ VIX_KEY = "NSE_INDEX|India VIX"
 CAPITAL = 500_000.0  # each book's paper capital (a short straddle's margin fits)
 LOTS = 1  # lots a leg
 POLL_S = 5.0  # how often the market is looked at in market hours
+MONITOR_S = POLL_S  # while entries are made, the open positions are looked at again (exits) this often, beside them
 STALE_S = 30.0  # an entry is never made on a contract whose last trade is older than this
 MANUAL_EXIT = "manual exit (the owner)"  # the owner's Exit button: not a rules exit, and marked so on the trade
 GAP_S = 20.0  # a look this long after the last full one: the bars in between are checked for a stop the looks missed
@@ -88,6 +89,8 @@ SWITCH_KEY = "optrial:switch"  # -> {sid: {"on": bool, "at": epoch}}
 ARCHIVE_KEY = "optrial:archive:"  # + sid:ms -> an archived book
 LEASE_KEY = "optrial:lease"  # -> {owner, until}: one server instance runs the books (a deploy overlaps two for a while)
 LEASE_S = 30.0
+LEASE_BUSY = "another server instance runs the books (a deploy in progress?)"
+LEASE_LOST = "this server instance no longer runs the books (another instance holds the lease now)"
 IV_KEY = "intel:iv:" + UNDERLYING  # the options recorder's daily at-the-money IV ({date: IV}), for the ORB's IV rank
 EVENT_KINDS = ["rbi_policy", "budget"]  # the events calendar's kinds that make an ORB event day
 
@@ -460,10 +463,56 @@ def symbol_of(leg: dict, expiry: str) -> str:
 # --- books ---------------------------------------------------------------------------------------------------------
 
 
+SKIP_STATUS = (  # an entry not made, by the reason enter() gives (the research's evaluation status; data only)
+    ("insufficient capital", "INSUFFICIENT_MARGIN"), ("hold less than", "LOW_LIQUIDITY"), ("(stale)", "STALE_DATA"),
+    ("no quote", "MISSING_DATA"), ("could not be read", "MISSING_DATA"), ("lot size is unknown", "MISSING_DATA"),
+    ("not a NIFTY expiry day", "CONTRACT_UNAVAILABLE"), ("no expiry matches", "CONTRACT_UNAVAILABLE"), ("no contract", "CONTRACT_UNAVAILABLE"),
+    ("would not take in a credit", "RULE_NOT_MET"), ("no entry at or after", "OUTSIDE_ENTRY_WINDOW"),
+)
+
+
+def skip_status(why: str) -> str:
+    w = why or ""
+    for text, status in SKIP_STATUS:
+        if text in w:
+            return status
+    return "ENTRY_REFUSED"
+
+
+def no_signal_status(before: dict, st: dict) -> Tuple[str, str]:
+    """No signal at this look, and what the strategy's own state says (a day skipped by its filter, done for the day);
+    the strategies give no per-condition result, so none is made up."""
+    if st.get("skipped") and st.get("skipped") != before.get("skipped"):
+        return "DAY_FILTERED", str(st["skipped"])[:200]
+    if st.get("done"):
+        return "DONE_FOR_DAY", str(st.get("skipped") or "the strategy is done for the day")[:200]
+    return "NO_SIGNAL", "no entry condition met at this look (the strategy reports no per-condition result)"
+
+
+def state_digest(st: dict) -> dict:
+    """The strategy's own state (its levels and flags), small and JSON-safe, for the record."""
+    out: Dict[str, Any] = {}
+    for k, v in st.items():
+        if k.startswith("_") or k in ("last_skip",):
+            continue
+        if isinstance(v, (int, float, str, bool)) or v is None:
+            out[k] = v if not isinstance(v, str) else v[:120]
+        elif isinstance(v, dict):
+            out[k] = {kk: vv for kk, vv in list(v.items())[:8] if isinstance(vv, (int, float, str, bool)) or vv is None}
+    return out
+
+
 def new_book(sid: str, name: str, now: float, rules_version: int) -> dict:
+    # uid: this book's own short id (a label only), so a book reset on the same day never reuses an earlier book's trade ids
     return {"sid": sid, "name": name, "version": VERSION, "rules_version": rules_version, "started_at": now, "started_day": day_of(now),
             "capital": CAPITAL, "realized": 0.0, "charges": 0.0, "slippage": 0.0, "position": None, "trades": [], "state": {},
-            "events": [], "marks": {}}
+            "events": [], "marks": {}, "uid": uuid.uuid4().hex[:6]}
+
+
+def trade_id(sid: str, b: dict, day: str, n: int) -> str:
+    """A trade's id: the strategy, the day, its number that day in this book, and the book's uid. A book made before
+    the uid existed keeps its old ids (sid:day:n) unchanged."""
+    return f"{sid}:{day}:{n}" + (f":{b['uid']}" if b.get("uid") else "")
 
 
 def event(book: dict, now: float, kind: str, text: str) -> None:
@@ -566,7 +615,10 @@ def position_out(pos: Optional[dict], quotes: Optional[Dict[str, Quote]] = None)
 
 class OptionsTrial:
     """Runs every switched-on book in market hours: its strategy's entries (POLL_S seconds apart), its exits, its marks.
-    One server instance at a time (LEASE_KEY): while a deploy overlaps two, the newer waits for the older to stop."""
+    The open positions' exits are checked first at each look and again every MONITOR_S beside the entries, however
+    long an entry waits (_entries, _monitor). One server instance at a time (LEASE_KEY): while a deploy overlaps two,
+    the newer waits for the older to stop; the lease is renewed while a look runs, and the books are written only
+    while this instance still holds it (save, fenced)."""
 
     # where its books, switches, archived books and lease are kept (ShadowTrial keeps its own)
     BOOK_KEY, SWITCH_KEY, ARCHIVE_KEY, LEASE_KEY = BOOK_KEY, SWITCH_KEY, ARCHIVE_KEY, LEASE_KEY
@@ -583,6 +635,9 @@ class OptionsTrial:
         self.me = uuid.uuid4().hex
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
+        self._t_now: float = 0.0  # the current tick's `now` and its monotonic start (clock)
+        self._t_mono: Optional[float] = None
+        self._decided_at: Optional[float] = None
         self._fut: Optional[dict] = None
         self._last_fq: Optional[Quote] = None
         self._rows: List[list] = []
@@ -602,6 +657,17 @@ class OptionsTrial:
         self._last_skip: Optional[Tuple[str, bool]] = None
         self._dirty: set = set()
         self._saved_at = 0.0
+        # the lease's epoch while this instance holds it (None: it does not), the epoch its books in memory were read
+        # under, and whether they come from a lease it held (then nothing is written once it lost it, until they are read again)
+        self._epoch: Optional[int] = None
+        self._books_epoch: Optional[int] = None
+        self._ran_books = False
+        self._epoch_seq = 0  # the epochs of a cache without them (not MongoDB): this instance's own count
+        self._scan_epoch: Optional[int] = None  # the epoch of the look under way (enter() checks it after its waits)
+        self._ctx: Optional[Ctx] = None  # the latest look of the look under way (the entries use it)
+        self._exits_mono: Optional[float] = None  # when the open positions' exits were last checked (monotonic), this look
+        self._book_locks: Dict[str, asyncio.Lock] = {}  # one a book: the exits monitor and the entries never step a book at once
+        self._locks_loop: Any = None
 
     # persistence
     async def load(self) -> None:
@@ -614,18 +680,51 @@ class OptionsTrial:
             if b:
                 self.books[sid] = b
         self.loaded = True
+        self._ran_books = False  # read as they are stored now
 
-    async def save(self, force: bool = False) -> None:
+    async def save(self, force: bool = False, epoch: Optional[int] = None, only: Optional[set] = None) -> bool:
+        """Writes the books changed (only: of these books), and every minute (or forced) the open positions' marks.
+        Fenced: while this instance holds the lease, a book is written only as long as it still does (a conditional
+        write against the lease's owner and epoch; store.Cache.put_fenced on MongoDB). A look passes its own lease's
+        epoch: once the lease passed to another instance, nothing more of it is written. An instance that never held
+        the lease (one that only reads and switches the books, or before its first look) writes as before. False: not
+        written (the lease is not this instance's any more)."""
+        if epoch is None:
+            epoch = self._epoch
+            if epoch is None and self._ran_books:
+                return False  # its books are of a lease it lost: they are read again before anything is written
+        elif epoch != self._epoch:
+            return False
         now = time.time()
-        for sid in list(self._dirty):
-            if sid in self.books:
-                await self.cache.put(self.BOOK_KEY + sid, self.books[sid])
-        self._dirty.clear()
-        if force or now - self._saved_at > 60:
-            for sid, b in self.books.items():
-                if b.get("position") is not None:
-                    await self.cache.put(self.BOOK_KEY + sid, b)  # its marks
+        sids = [sid for sid in list(self._dirty) if only is None or sid in only]
+        for sid in sids:
+            if sid in self.books and not await self._put_book(sid, epoch):
+                return False
+        self._dirty.difference_update(sids)
+        if only is None and (force or now - self._saved_at > 60):
+            for sid, b in list(self.books.items()):
+                if b.get("position") is not None and not await self._put_book(sid, epoch):  # its marks
+                    return False
             self._saved_at = now
+        return True
+
+    def _fenced_cache(self) -> bool:
+        return all(hasattr(self.cache, m) for m in ("take_lease_fenced", "put_fenced", "raise_fence"))
+
+    async def _put_book(self, sid: str, epoch: Optional[int]) -> bool:
+        key, b = self.BOOK_KEY + sid, self.books[sid]
+        if epoch is None:
+            await self.cache.put(key, b)
+            return True
+        if self._fenced_cache():
+            ok = await self.cache.put_fenced(key, b, self.LEASE_KEY, self.me, epoch)
+        else:  # a cache without conditional writes (not MongoDB): the lease is read just before
+            ok = ((await self.cache.get(self.LEASE_KEY)) or {}).get("owner") == self.me
+            if ok:
+                await self.cache.put(key, b)
+        if not ok:
+            self._lose(LEASE_LOST)
+        return ok
 
     def is_on(self, sid: str) -> bool:
         return bool((self.switch.get(sid) or {}).get("on"))
@@ -634,7 +733,7 @@ class OptionsTrial:
         """The owner's switch: on starts its book (a book of other rules or another engine is archived first, kept); off
         stops new entries (an open position still leaves on its own rules)."""
         now = now or time.time()
-        await self.load()
+        await self._owner_books()
         async with self._lock:
             s = self.strats[sid]
             self.switch = await self.cache.get(self.SWITCH_KEY) or self.switch
@@ -669,6 +768,7 @@ class OptionsTrial:
         order book's executable price, like any exit: a leg with no bid / offer waits (no price is made up). The trade
         is marked manual, so it is never read as the strategy's own exit. The strategy stays switched on."""
         now = now or time.time()
+        await self._owner_books()
         async with self._lock:
             b = self.books.get(sid)
             pos = (b or {}).get("position")
@@ -684,7 +784,7 @@ class OptionsTrial:
 
     async def reset(self, sid: str) -> Optional[str]:
         """A new book from CAPITAL; the old one is archived (kept). Refused while it holds a position."""
-        await self.load()
+        await self._owner_books()
         async with self._lock:
             b = self.books.get(sid)
             if b is not None and b.get("position") is not None:
@@ -712,7 +812,7 @@ class OptionsTrial:
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
         self.status["running"] = False
-        if self.loaded:
+        if self.loaded and self._epoch is not None:  # fenced: nothing is written if the lease passed to another instance
             await self.save(force=True)
         try:
             if hasattr(self.cache, "release_lease"):
@@ -724,6 +824,7 @@ class OptionsTrial:
             self._lease_until = 0.0
         except Exception:  # noqa: BLE001 - shutting down
             pass
+        self._epoch = None
 
     async def _loop(self) -> None:
         await self.load()
@@ -737,7 +838,14 @@ class OptionsTrial:
                 self.status["errors"] += 1
                 self.status["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
                 logger.warning("options trial: %s", exc)
-            await asyncio.sleep(wait)
+            await asyncio.sleep(self.next_wait(wait))
+
+    def next_wait(self, wait: float) -> float:
+        """While a position is open, the next look comes at most MONITOR_S after its exits were last checked: a look
+        whose entries took long never stretches the time between two checks of the exits."""
+        if self._exits_mono is None or not any(b.get("position") for b in self.books.values()):
+            return wait
+        return min(wait, max(0.0, MONITOR_S - (time.monotonic() - self._exits_mono)))
 
     async def session(self, now: float) -> Tuple[Optional[Tuple[int, int]], bool]:
         """Today's NSE session in minutes (None: closed) and whether the exchange's calendar (Upstox) confirmed it. Read
@@ -759,31 +867,128 @@ class OptionsTrial:
 
     async def lease(self, now: float) -> bool:
         """This instance runs the books (True), or another one does (its lease is still running). The lease is taken in
-        one atomic step on MongoDB (store.Cache.take_lease), so two instances can never both hold it. A lease newly
-        taken reads the books again: the other instance may have traded since this one loaded them."""
-        if now < self._lease_until - LEASE_S / 2:
+        one atomic step on MongoDB (store.Cache.take_lease_fenced), so two instances can never both hold it, and its
+        epoch goes up each time it passes to another instance. A lease newly taken reads the books again: the other
+        instance may have traded since this one loaded them. On MongoDB every book is fenced at the new epoch first, so
+        a write of the earlier holder either lands before and is read, or is refused (store.Cache.put_fenced). While a
+        look runs, the lease is renewed in the background (_heartbeat)."""
+        if self._epoch is not None and now < self._lease_until - LEASE_S / 2:
             return True
         until = now + LEASE_S
-        if hasattr(self.cache, "take_lease"):
+        if self._fenced_cache():
+            ep = await self.cache.take_lease_fenced(self.LEASE_KEY, self.me, now, until)
+            if ep is None:
+                self._lose(LEASE_BUSY)
+                return False
+            fresh = ep != self._books_epoch  # another instance held it meanwhile (or none had it): its books are read again
+            if fresh:
+                await self.cache.raise_fence([self.BOOK_KEY + sid for sid in self.strats], ep)
+        elif hasattr(self.cache, "take_lease"):
             prev = await self.cache.get(self.LEASE_KEY) or {}
             if not await self.cache.take_lease(self.LEASE_KEY, self.me, now, until):
-                self.status["lease"] = "another server instance runs the books (a deploy in progress?)"
-                self._lease_until = 0.0
+                self._lose(LEASE_BUSY)
                 return False
-            fresh = prev.get("owner") != self.me  # another instance held it meanwhile (or none had it): its books are read again
+            fresh = prev.get("owner") != self.me or self._epoch is None
+            ep = self._next_epoch() if fresh else self._epoch
         else:  # a cache without atomic updates (not MongoDB): read, then write
             l = await self.cache.get(self.LEASE_KEY) or {}
             if l.get("owner") not in (None, self.me) and (l.get("until") or 0) > now:
-                self.status["lease"] = "another server instance runs the books (a deploy in progress?)"
+                self._lose(LEASE_BUSY)
                 return False
-            fresh = l.get("owner") != self.me
+            fresh = l.get("owner") != self.me or self._epoch is None
+            ep = self._next_epoch() if fresh else self._epoch
             await self.cache.put(self.LEASE_KEY, {"owner": self.me, "until": until, "at": now})
         if fresh:
             self.loaded = False
             await self.load()
-        self._lease_until = until
+            self._books_epoch = ep
+        self._epoch, self._lease_until, self._ran_books = ep, until, True
         self.status["lease"] = "this instance"
         return True
+
+    def _next_epoch(self) -> int:
+        self._epoch_seq += 1
+        return self._epoch_seq
+
+    def _lose(self, why: str) -> None:
+        """This instance does not hold the lease (any more): no entry, exit or write of it from now on; books it ran
+        are read again before they are shown, used or written."""
+        if self._epoch is not None:
+            self.loaded = False
+            self.status["lease_lost_at"] = time.time()
+            logger.warning("options trial: this instance lost the lease (%s): no more entries or writes", why)
+        self._epoch = None
+        self._lease_until = 0.0
+        self.status["lease"] = why
+
+    def _holds(self, epoch: Optional[int]) -> bool:
+        """This instance still holds the lease of this epoch, as far as it knows (its renewals; _confirm_lease asks)."""
+        return epoch is not None and epoch == self._epoch and self.clock() < self._lease_until
+
+    async def _renew(self, epoch: int) -> None:
+        """Renews this instance's lease of this epoch; a lease that passed to another instance is lost (_lose)."""
+        now = self.clock()
+        until = now + LEASE_S
+        if self._fenced_cache():
+            ok = await self.cache.take_lease_fenced(self.LEASE_KEY, self.me, now, until) == epoch
+        else:
+            ok = ((await self.cache.get(self.LEASE_KEY)) or {}).get("owner") == self.me
+            if ok and hasattr(self.cache, "take_lease"):
+                ok = await self.cache.take_lease(self.LEASE_KEY, self.me, now, until)
+            elif ok:
+                await self.cache.put(self.LEASE_KEY, {"owner": self.me, "until": until, "at": now})
+        if self._epoch != epoch:
+            return
+        if ok:
+            self._lease_until = until
+        else:
+            self._lose(LEASE_LOST)
+
+    async def _heartbeat(self, epoch: int) -> None:
+        """The lease renewed every POLL_S while a look runs: a long look (16 entries, each waiting for Upstox's margin)
+        never outlives it, and a lease another instance took is seen within POLL_S."""
+        while self._epoch == epoch:
+            await asyncio.sleep(POLL_S)
+            if self._epoch != epoch:
+                return
+            try:
+                await self._renew(epoch)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - tried again; once the lease runs out, no entry or write is made
+                self.status["last_error"] = f"lease heartbeat: {exc}"[:300]
+
+    async def _confirm_lease(self) -> bool:
+        """Before an entry's fills: the look's lease is still this instance's, on the cache itself (a look outside
+        tick(), a test's direct call, has none to check)."""
+        epoch = self._scan_epoch
+        if epoch is None:
+            return True
+        if not self._holds(epoch):
+            return False
+        try:
+            l = await self.cache.get(self.LEASE_KEY) or {}
+        except Exception as exc:  # noqa: BLE001 - not confirmed: no entry at this look (tried again at the next)
+            self.status["last_error"] = f"lease: {exc}"[:300]
+            return False
+        if l.get("owner") != self.me:
+            self._lose(LEASE_LOST)
+            return False
+        return True
+
+    async def _owner_books(self) -> None:
+        """Before an owner's action (switch, reset, manual exit): an instance whose lease passed to another one reads
+        the books again first, and the action is written as on any instance that does not run the books."""
+        if self._epoch is not None:
+            try:
+                l = await self.cache.get(self.LEASE_KEY) or {}
+            except Exception:  # noqa: BLE001 - its write is fenced anyway
+                l = {"owner": self.me}
+            if l.get("owner") != self.me:
+                self._lose(LEASE_LOST)
+        if self._epoch is None and self._ran_books:
+            self.loaded = False  # books of a lease this instance no longer holds (lost, or let go at stop()): read again
+        await self.load()
 
     def inputs(self) -> dict:
         """What a strategy's own data needs are checked against (Strategy.blocked)."""
@@ -811,6 +1016,7 @@ class OptionsTrial:
 
     async def tick(self, now: float) -> float:
         """One look at the market (market hours only); returns how long to wait before the next."""
+        self._exits_mono = None
         await self.load()
         self.switch = await self.cache.get(self.SWITCH_KEY) or self.switch  # a switch made on another instance
         live = [sid for sid in self.strats if self.is_on(sid) or (self.books.get(sid) or {}).get("position")]
@@ -823,37 +1029,68 @@ class OptionsTrial:
             self.status["note"] = f"NSE is closed on {day_of(now)} (the exchange's calendar)"
             return 300.0
         if not (span[0] <= m < span[1]):
+            if m >= span[1]:
+                await self.unresolved_after_close(now, span)
             self.status["note"] = f"outside market hours ({hhmm(span[0])}-{hhmm(span[1])} IST)"
             return 30.0
         if not await self.lease(now):
             self.status["note"] = self.status["lease"]
             return 10.0
+        epoch = self._epoch
+        heartbeat = asyncio.create_task(self._heartbeat(epoch))  # the lease renewed while this look runs
+        try:
+            return await self._scan(now, live, confirmed, epoch)
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+
+    async def _scan(self, now: float, live: List[str], confirmed: bool, epoch: Optional[int]) -> float:
+        """The look of every book, while this instance holds the lease of `epoch`."""
         for sid in live:
             if sid not in self.books:  # switched on on another instance
                 b = await self.cache.get(self.BOOK_KEY + sid)
                 if b:
                     self.books[sid] = b
         await self.daily_inputs(now)
+        t_look = time.monotonic()
+        self._t_now, self._t_mono = now, t_look
         async with self._lock:
-            ctx = await self.look(now, live)
-            if ctx is None:
-                return POLL_S
-            ctx.calendar_ok = confirmed
-            for sid in live:
-                b = self.books.get(sid)
-                if b is None:
-                    continue
-                try:
-                    await self.step(sid, b, ctx)
-                except Exception as exc:  # noqa: BLE001 - one book's failure leaves the others
-                    event(b, now, "error", f"{type(exc).__name__}: {exc}"[:200])
-                    self._dirty.add(sid)
-                    logger.warning("options trial %s: %s", sid, exc)
-            for sid in live:
-                pos = (self.books.get(sid) or {}).get("position")
-                if pos is not None:
-                    self._note("note_mark", sid, pos, open_pnl(pos, self.quotes)[0], self.quotes, ctx.ltp, now)
-            await self.save()
+            self._scan_epoch = epoch
+            try:
+                ctx = await self.look(now, live)
+                if ctx is None:
+                    for sid in live:
+                        if not (self.books.get(sid) or {}).get("position"):
+                            self._eval(sid, None, now, "MISSING_DATA", self.status.get("note") or "no market data for this look")
+                    return POLL_S
+                ctx.calendar_ok = confirmed
+                self._ctx = ctx
+                # 1. exits first: every open position (its stops, target, trail, time exit, square-off) before any entry
+                holding = [sid for sid in live if (self.books.get(sid) or {}).get("position")]
+                for sid in holding:
+                    await self._step_book(sid, ctx)
+                self._exits_mono = t_look
+                # 2. then the entries, while the open positions are looked at again beside them every MONITOR_S (_monitor):
+                #    an entry's chain, quote and margin reads (Upstox's margin answer alone can take MARGIN_TIMEOUT_S)
+                #    never delay an exit
+                await self._entries(live, holding, confirmed, epoch)
+                ctx = self._ctx
+                if self._epoch != epoch:  # the lease passed to another instance during the look: nothing more of it
+                    self.status["note"] = self.status.get("lease")
+                    return POLL_S
+                for sid in live:
+                    pos = (self.books.get(sid) or {}).get("position")
+                    if pos is not None:
+                        self._note("note_mark", sid, pos, open_pnl(pos, self.quotes)[0], self.quotes, ctx.ltp, now)
+                if not await self.save(epoch=epoch):  # refused: the lease passed to another instance meanwhile
+                    self.status["note"] = self.status.get("lease")
+                    return POLL_S
+            finally:
+                self._scan_epoch = None
+        took = round(time.monotonic() - t_look, 2)  # measured only (status): how long a look of every book took
+        self.status["look_s"] = took
+        self.status["look_s_max_today"] = max(took, self.status.get("look_s_max_today") or 0.0) if self.status.get("look_day") == ctx.day else took
+        self.status["look_day"] = ctx.day
         self.status.update({"loops": self.status["loops"] + 1, "last_at": now, "note": None})
         return POLL_S
 
@@ -870,9 +1107,144 @@ class OptionsTrial:
             self.status["intel"] = f"{name}: {type(exc).__name__}: {exc}"[:240]
             return None
 
+    def clock(self) -> float:
+        """The time on this look's clock: the tick's `now` plus the time since it began (a test drives `now`)."""
+        if self._t_mono is None:
+            return time.time()
+        return self._t_now + (time.monotonic() - self._t_mono)
+
+    async def _step_one(self, sid: str, ctx: Ctx) -> None:
+        b = self.books.get(sid)
+        if b is None:
+            return
+        try:
+            await self.step(sid, b, ctx)
+        except Exception as exc:  # noqa: BLE001 - one book's failure leaves the others
+            event(b, ctx.now, "error", f"{type(exc).__name__}: {exc}"[:200])
+            self._dirty.add(sid)
+            logger.warning("options trial %s: %s", sid, exc)
+            self._eval(sid, ctx, ctx.now, "SYSTEM_ERROR", f"{type(exc).__name__}: {exc}"[:200])
+
+    def _book_lock(self, sid: str) -> asyncio.Lock:
+        """The book's own lock (one set per event loop: an asyncio lock belongs to the loop it first waited on)."""
+        loop = asyncio.get_running_loop()
+        if self._locks_loop is not loop:
+            self._book_locks, self._locks_loop = {}, loop
+        return self._book_locks.setdefault(sid, asyncio.Lock())
+
+    async def _step_book(self, sid: str, ctx: Ctx) -> None:
+        async with self._book_lock(sid):
+            await self._step_one(sid, ctx)
+
+    async def _entries(self, live: List[str], holding: List[str], confirmed: bool, epoch: Optional[int]) -> None:
+        """The entries of the books without a position, one by one, each on the latest look; beside them the open
+        positions' exits are checked every MONITOR_S (_monitor_loop), however long an entry waits."""
+        todo = [sid for sid in live if sid not in holding]  # a book is looked at once a look: one that held a position does not enter in it
+        if not todo:
+            return
+        stop = asyncio.Event()
+        monitor = asyncio.create_task(self._monitor_loop(live, confirmed, epoch, stop))
+        try:
+            for sid in todo:
+                if not self._holds(epoch):
+                    break  # the lease is not this instance's any more: no further entry
+                await self._step_book(sid, self._ctx)
+        except asyncio.CancelledError:
+            monitor.cancel()
+            raise
+        finally:
+            stop.set()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+    async def _monitor_loop(self, live: List[str], confirmed: bool, epoch: Optional[int], stop: asyncio.Event) -> None:
+        """Beside the entries: every MONITOR_S a fresh look and the open positions' exits (_monitor), until the
+        entries are done (stop) or the lease is not this instance's any more."""
+        last = self._exits_mono if self._exits_mono is not None else time.monotonic()
+        while True:
+            wait = MONITOR_S - (time.monotonic() - last)
+            if wait > 0:
+                try:
+                    await asyncio.wait_for(stop.wait(), wait)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+            if stop.is_set() or not self._holds(epoch):
+                return
+            last = time.monotonic()
+            if any((self.books.get(x) or {}).get("position") for x in live):
+                try:
+                    await self._monitor(live, confirmed, epoch)
+                except Exception as exc:  # noqa: BLE001 - never stops the monitor: the next round looks again
+                    self.status["last_error"] = f"monitor: {type(exc).__name__}: {exc}"[:300]
+
+    async def _monitor(self, live: List[str], confirmed: bool, epoch: Optional[int] = None) -> Optional[Ctx]:
+        """A fresh look at the market for the open positions only (their exits), beside the entries. It steps only a
+        book holding a position, under the book's lock: a book whose entry is under way belongs to the entries (its
+        position is picked up at the next round). It never enters. The exits it makes are written at once (fenced)."""
+        started = time.monotonic()
+        now = self.clock()
+        try:
+            ctx = await self.look(now, live)
+        except Exception as exc:  # noqa: BLE001 - the next look tries again
+            self.status["last_error"] = f"monitor look: {exc}"[:300]
+            return None
+        if ctx is None:
+            return None
+        ctx.calendar_ok = confirmed
+        self._ctx = ctx  # the entries after it use this fresher look
+        stepped = set()
+        for sid in live:
+            if epoch is not None and not self._holds(epoch):
+                break
+            if not (self.books.get(sid) or {}).get("position"):
+                continue
+            lock = self._book_lock(sid)
+            if lock.locked():
+                continue  # an entry (or another step) of this book is under way
+            async with lock:
+                if (self.books.get(sid) or {}).get("position"):
+                    await self._step_one(sid, ctx)
+                    stepped.add(sid)
+        self._exits_mono = started
+        self.status["monitors"] = int(self.status.get("monitors") or 0) + 1
+        if epoch is not None and stepped & self._dirty:
+            try:
+                await self.save(epoch=epoch, only=stepped)
+            except Exception as exc:  # noqa: BLE001 - written again at the end of the look
+                self.status["last_error"] = f"monitor save: {exc}"[:300]
+        return ctx
+
+    async def unresolved_after_close(self, now: float, span: Tuple[int, int]) -> None:
+        """A position still open after the close (its legs could not be priced to close: no bid / offer, no quote): said
+        once a day as UNRESOLVED_EXIT, never closed at a made-up price; it closes at the first executable price of the
+        next session (or settles at its expiry), and its trade record says so."""
+        d = day_of(now)
+        open_ = [sid for sid, b in self.books.items() if b.get("position") and (b["position"].get("unresolved") or {}).get("day") != d]
+        if not open_ or not await self.lease(now):
+            return
+        async with self._lock:
+            for sid in open_:
+                b = self.books.get(sid) or {}
+                pos = b.get("position")
+                if not pos:
+                    continue
+                legs = [l for l in pos.get("legs") or [] if l.get("exit") is None]
+                why = "; ".join(sorted({str(l.get("closing")) for l in legs if l.get("closing")})) or "no exit rule had fired"
+                pos["unresolved"] = {"status": "UNRESOLVED_EXIT", "day": d, "since": now, "legs": [l.get("symbol") for l in legs], "why": why}
+                event(b, now, "unresolved", f"UNRESOLVED_EXIT: still open after the close ({hhmm(span[1])}): {', '.join(l.get('symbol') or '?' for l in legs)} "
+                      f"({why}); no exit price is made up: it closes at the next session's first executable price (or settles at expiry)")
+                self._dirty.add(sid)
+                self._note("note_unresolved", sid, pos, now, self.book_id(sid))
+            await self.save()
+
+    def _eval(self, sid: str, ctx: Optional[Ctx], now: float, status: str, reason: str, detail: Optional[dict] = None) -> None:
+        """One evaluation of a strategy at a look, for the research (Trade Intelligence): what it decided and why. Data
+        only: nothing here changes what the strategy does."""
+        self._note("note_evaluation", sid, self.book_id(sid), status, reason, now, detail)
+
     def book_id(self, sid: str) -> Optional[str]:
         b = self.books.get(sid)
-        return f"{sid}:{b.get('started_day')}" if b else None
+        return (f"{sid}:{b.get('started_day')}" + (f":{b['uid']}" if b.get("uid") else "")) if b else None
 
     async def look(self, now: float, live: List[str]) -> Optional[Ctx]:
         if self._fut is None or self._fut.get("expires_ms", 0) <= now * 1000:
@@ -885,30 +1257,32 @@ class OptionsTrial:
                 self._rows, self._rows_at, self._daily = [], 0.0, []
         fut = self._fut
         legs = [l["key"] for sid in live for l in ((self.books.get(sid) or {}).get("position") or {}).get("legs", []) if l.get("exit") is None]
-        q = await self.feed.quotes([fut["key"], SPOT_KEY, VIX_KEY] + legs)
+        keys = [fut["key"], SPOT_KEY, VIX_KEY] + legs
+        # 1-minute bars: read again at the first look of each new minute (a bar has just finished) and every 15 s
+        new_minute = int(now // 60) != int(self._rows_at // 60) and now % 60 >= 2
+        bars_due = not self._rows or new_minute or now - self._rows_at >= 15
+        rows = self._rows  # the bars before this look's read (a futures quote missing: its last close stands in)
+        if rows:
+            # the quotes (the open legs' among them), the bars and the daily bars read together: the exits wait for the
+            # slowest of them, not for all of them one after another
+            q, _, _ = await asyncio.gather(self._read_quotes(keys, now), self._read_bars(fut, now) if bars_due else asyncio.sleep(0),
+                                           self._read_daily(fut, now))
+        else:
+            q = await self._read_quotes(keys, now)
         self.quotes = q
         fq = q.get(fut["key"])
         if fq is not None:
             self._last_fq = fq
         else:  # no entry (the futures are not fresh); open positions are still checked on their own quotes
             fq = self._last_fq if self._last_fq is not None and self._last_fq.key == fut["key"] else None
-            if fq is None and not self._rows:
+            if fq is None and not rows:
                 self.status["note"] = "no quote for NIFTY's futures"
                 return None
             if fq is None:
-                fq = Quote(fut["key"], float(self._rows[-1][4]), 0.0, 0.0, 0.0, 0.0, 0.0, None, 0.0, 0.0, [], [], 0.0)
-        # 1-minute bars: read again at the first look of each new minute (a bar has just finished) and every 15 s
-        new_minute = int(now // 60) != int(self._rows_at // 60) and now % 60 >= 2
-        if not self._rows or new_minute or now - self._rows_at >= 15:
-            try:
-                self._rows = await self.feed.bars(fut["key"], fut.get("contract", ""))
-                self._rows_at = now
-            except Exception as exc:  # noqa: BLE001 - the tick rules can still run; bar rules wait (bars_fresh)
-                self.status["last_error"] = f"bars: {exc}"[:300]
-        try:
-            self._daily = await self.feed.daily(fut["key"], ist(now).date())
-        except Exception as exc:  # noqa: BLE001
-            self.status["last_error"] = f"daily bars: {exc}"[:300]
+                fq = Quote(fut["key"], float(rows[-1][4]), 0.0, 0.0, 0.0, 0.0, 0.0, None, 0.0, 0.0, [], [], 0.0)
+        if not rows:  # the first bars of the contract: read after its quote (as always)
+            await self._read_bars(fut, now)
+            await self._read_daily(fut, now)
         vix = q.get(VIX_KEY)
         spot = q.get(SPOT_KEY)
         ctx = Ctx(now, fut, fq.ltp, fq.time, self._rows, self._daily, spot=spot.ltp if spot else None, vix=vix.ltp if vix else None,
@@ -918,6 +1292,27 @@ class OptionsTrial:
                             "bars_age_s": None if ctx.bars_age is None else round(ctx.bars_age, 1)})
         return ctx
 
+    async def _read_quotes(self, keys: List[str], now: float) -> Dict[str, Quote]:
+        try:
+            return await self.feed.quotes(keys)
+        except Exception as exc:  # noqa: BLE001 - the open positions are still looked at (time exits, stops on the bars); no entry
+            self.status["last_error"] = f"quotes: {exc}"[:300]
+            self.status["quotes_failed_at"] = now
+            return {}
+
+    async def _read_bars(self, fut: dict, now: float) -> None:
+        try:
+            self._rows = await self.feed.bars(fut["key"], fut.get("contract", ""))
+            self._rows_at = now
+        except Exception as exc:  # noqa: BLE001 - the tick rules can still run; bar rules wait (bars_fresh)
+            self.status["last_error"] = f"bars: {exc}"[:300]
+
+    async def _read_daily(self, fut: dict, now: float) -> None:
+        try:
+            self._daily = await self.feed.daily(fut["key"], ist(now).date())
+        except Exception as exc:  # noqa: BLE001
+            self.status["last_error"] = f"daily bars: {exc}"[:300]
+
     async def step(self, sid: str, b: dict, ctx: Ctx) -> None:
         s = self.strats[sid]
         st = b["state"].setdefault(ctx.day, {"trades": 0})
@@ -926,8 +1321,14 @@ class OptionsTrial:
         pos = b.get("position")
         if pos is not None:
             await self.manage(sid, b, s, pos, ctx)
+            self._eval(sid, ctx, ctx.now, "POSITION_ALREADY_OPEN", "a position is open (its exits were checked)")
             return
-        if not self.is_on(sid) or self.stale(b, s):
+        if not self.is_on(sid):
+            self._eval(sid, ctx, ctx.now, "STRATEGY_OFF", "switched off")
+            return
+        outdated = self.stale(b, s)
+        if outdated:
+            self._eval(sid, ctx, ctx.now, "BOOK_OUTDATED", outdated)
             return
         blocked = s.blocked(self.inputs())
         if blocked:  # the strategy's own rule needs data that is not there yet: it never trades without it
@@ -935,28 +1336,43 @@ class OptionsTrial:
                 st["blocked"] = blocked
                 event(b, ctx.now, "blocked", f"no entry: {blocked}")
                 self._dirty.add(sid)
+            self._eval(sid, ctx, ctx.now, "MISSING_DATA", blocked)
             return
-        if st["trades"] >= s.max_trades or ctx.minute >= min(s.exit_min, FLAT_MIN):
+        if st["trades"] >= s.max_trades:
+            self._eval(sid, ctx, ctx.now, "MAX_TRADES_REACHED", f"{st['trades']} of {s.max_trades} trades today")
+            return
+        if ctx.minute >= min(s.exit_min, FLAT_MIN):
+            self._eval(sid, ctx, ctx.now, "OUTSIDE_ENTRY_WINDOW", f"no entry at or after {hhmm(min(s.exit_min, FLAT_MIN))}")
             return
         if not getattr(ctx, "calendar_ok", True):
+            self._eval(sid, ctx, ctx.now, "MISSING_DATA", "the exchange's calendar for today is not confirmed")
             return
         if not ctx.fresh:
             if not st.get("stale_said"):
                 event(b, ctx.now, "wait", f"no entry: NIFTY futures' last trade is {ctx.now - ctx.ltp_time:.0f}s old")
                 st["stale_said"] = True
                 self._dirty.add(sid)
+            self._eval(sid, ctx, ctx.now, "STALE_DATA", f"NIFTY futures' last trade is {ctx.now - ctx.ltp_time:.0f}s old" if ctx.ltp_time else "no futures trade time")
             return
         st.pop("stale_said", None)
         before = copy.deepcopy(st)
         sig = s.decide(ctx, st)
+        decided_at = self.clock()
         if st.pop("_dirty", None):
             self._dirty.add(sid)
         if not sig:
+            self._eval(sid, ctx, ctx.now, *no_signal_status(before, st), {"state": state_digest(st)})
             return
         key = self._note("note_signal", sid, s, sig, ctx.now, before, ctx.ltp)
+        self._eval(sid, ctx, ctx.now, "SIGNAL_GENERATED", str(sig.get("why") or "")[:200], {"signal_key": key})
         self._last_skip = None
+        self._decided_at = round(decided_at, 3)  # measured, for the records only (the rules use the look's time)
         pos = await self.enter(sid, b, s, sig, ctx, st)
         why, final = self._last_skip or ("not entered", True)
+        if pos is not None:
+            self._eval(sid, ctx, ctx.now, "TRADE_EXECUTED", pos["id"], {"signal_key": key})
+        else:
+            self._eval(sid, ctx, ctx.now, skip_status(why), why, {"signal_key": key, "final": final})
         self._note("note_signal_result", key, None if pos is None else pos["id"], None if pos is not None else why, final, ctx.now)
         if pos is None and st.pop("_retry", None):
             # not made for a passing reason (a stale quote, a thin book, a read that failed): the strategy's state goes
@@ -992,9 +1408,11 @@ class OptionsTrial:
         ask = getattr(self.feed, "margin", None)
         if ask is None or not any(l["side"] == "sell" for l in legs):
             return None, None
+        t_ask: Optional[float] = None
         if now < self._margin_off_until:
             why = self._margin_off_why
         else:
+            t_ask = time.monotonic()
             try:
                 data = await asyncio.wait_for(ask([{"key": l["key"], "qty": l["qty"], "side": l["side"], "price": l["entry"]} for l in legs]), MARGIN_TIMEOUT_S)
             except asyncio.TimeoutError:
@@ -1007,10 +1425,11 @@ class OptionsTrial:
             else:
                 up = parse_upstox_margin(data, len(legs))
                 if up:
-                    self.status["margin"] = {"source": "upstox", "at": now, "why": None}
+                    self.status["margin"] = {"source": "upstox", "at": now, "why": None, "wait_s": round(time.monotonic() - t_ask, 2)}
                     return up, None
                 why = "Upstox's margin answer had no final margin"
-        self.status["margin"] = {"source": "estimated", "at": now, "why": why}
+        self.status["margin"] = {"source": "estimated", "at": now, "why": why,
+                                 "wait_s": round(time.monotonic() - t_ask, 2) if t_ask is not None else 0.0}
         return None, why
 
     async def margin_check(self, now: Optional[float] = None) -> dict:
@@ -1078,11 +1497,18 @@ class OptionsTrial:
         except Exception as exc:  # noqa: BLE001
             return self._skip(b, st, now, f"the contracts' quotes could not be read ({exc})", final=False)
         for l in legs:
-            px, why = self._check_leg(l, q.get(l["key"]), qty, now, exp["date"])
+            px, why = self._check_leg(l, q.get(l["key"]), qty, self.clock(), exp["date"])  # its age on the clock now (after the chain's read)
             if px is None:
                 return self._skip(b, st, now, why, final=False)
             l.update({"symbol": symbol_of(l, exp["date"]), "qty": qty, "entry": round(px, 2)})
         up, up_why = await self._upstox_margin(legs, now)
+        # after the waits (the expiries and the chain, the quotes, Upstox's margin): step()'s own entry checks again on
+        # the clock now, and this instance still runs the books; every leg is read again below and filled on that read
+        late = self._late(s, ctx)
+        if late is None and not await self._confirm_lease():
+            late = (LEASE_LOST, False)
+        if late is not None:
+            return self._skip(b, st, now, late[0], final=late[1])
         margin, how, basis = self._margin(legs, ctx.ltp, up, up_why)
         entry_charges = sum(order_charges(l["side"], l["entry"] * qty)["total"] for l in legs)
         free = CAPITAL + sum(t["net"] for t in b.get("trades") or [])
@@ -1101,7 +1527,7 @@ class OptionsTrial:
             except Exception as exc:  # noqa: BLE001
                 lq, failed = None, f"{l['symbol']}: its quote could not be read ({exc})"
             if failed is None:
-                px, why = self._check_leg(l, lq, qty, now, exp["date"])
+                px, why = self._check_leg(l, lq, qty, self.clock(), exp["date"])  # its age on the clock now
                 if px is None:
                     failed = why
             if failed is not None:
@@ -1109,7 +1535,7 @@ class OptionsTrial:
             ch = order_charges(l["side"], px * qty)
             mid = (lq.bid + lq.ask) / 2 if lq.bid and lq.ask else lq.ltp
             l.update({"entry": round(px, 2), "entry_mid": round(mid, 2), "ltp": lq.ltp, "charges": ch["total"], "brokerage": ch["brokerage"],
-                      "entry_bid": lq.bid, "entry_ask": lq.ask, "entry_at": now})
+                      "entry_bid": lq.bid, "entry_ask": lq.ask, "entry_at": now, "filled_at": round(self.clock(), 3), "quote_at": lq.time})
             self.quotes[l["key"]] = lq
             filled.append(l)
         if failed is not None and not filled:
@@ -1128,7 +1554,7 @@ class OptionsTrial:
                 stop_rs = None if base is None else sp["pct"] * base
         st["trades"] += 1
         n = st["trades"]
-        pos = {"id": f"{sid}:{ctx.day}:{n}", "opened_at": now, "day": ctx.day, "why": sig.get("why", ""), "expiry": exp["date"], "lot_size": lot, "lots": LOTS,
+        pos = {"id": trade_id(sid, b, ctx.day, n), "opened_at": now, "decided_at": self._decided_at, "day": ctx.day, "why": sig.get("why", ""), "expiry": exp["date"], "lot_size": lot, "lots": LOTS,
                "legs": filled, "under_entry": ctx.ltp, "under_stop": sig.get("under_stop"), "under_target": sig.get("under_target"), "dir": sig.get("dir", 1),
                "leg_stop_pct": sig.get("leg_stop_pct"), "prem_stop_pct": sig.get("prem_stop_pct"), "trail_pct": sig.get("trail_pct"),
                "target_rs": None if target_rs is None else round(target_rs, 2), "stop_rs": None if stop_rs is None else round(stop_rs, 2),
@@ -1152,8 +1578,21 @@ class OptionsTrial:
                 self.quotes.update(await self.feed.quotes([l["key"] for l in filled]))
             except Exception as exc:  # noqa: BLE001 - closed at the next look's quotes
                 event(b, now, "wait", f"the filled legs' quotes could not be read ({exc}): closed at the next look")
-            await self.close_legs(sid, b, pos, filled, f"{pos['incomplete']}; the filled legs closed at their next executable price", now)
+            await self.close_legs(sid, b, pos, filled, f"{pos['incomplete']}; the filled legs closed at their next executable price", now,
+                                  decided_at=self.clock())
         return pos
+
+    def _late(self, s, ctx: Ctx) -> Optional[Tuple[str, bool]]:
+        """step()'s entry checks again on the clock now, after an entry's waits: (why not, final) or None. The entry
+        window (the same rule: no entry at or after min(its exit time, FLAT_MIN), on the look's day) and the futures'
+        last trade at most STALE_S old. The calendar is the day's (ctx.calendar_ok, checked by step on the same day)."""
+        t = self.clock()
+        end = min(s.exit_min, FLAT_MIN)
+        if day_of(t) != ctx.day or minute_of(t) >= end:
+            return f"no entry at or after {hhmm(end)} (the clock passed it while the entry waited)", True
+        if not ctx.ltp_time or t - ctx.ltp_time > STALE_S:
+            return f"NIFTY futures' last trade is {t - (ctx.ltp_time or 0):.0f}s old (stale)", False
+        return None
 
     def _reject(self, b: dict, now: float, why: str) -> None:
         day = day_of(now)
@@ -1196,11 +1635,13 @@ class OptionsTrial:
                 self._dirty.add(sid)
             return True
         s_px = float(ctx.spot_prev)
+        decided = round(self.clock(), 3)  # the settlement decided (data only: the records' exit_decided_at)
+        pos["exit_decided_at"] = decided
         for l in legs:
             intrinsic = max(0.0, s_px - l["strike"]) if l["type"] == "CE" else max(0.0, l["strike"] - s_px)
             stt = 0.00125 * intrinsic * l["qty"] if l["side"] == "buy" and intrinsic > 0 else 0.0  # STT on an exercised option
             l.update({"exit": round(intrinsic, 2), "exit_at": ctx.now, "exit_reason": f"expired: settled at its intrinsic value on NIFTY's close {s_px:.2f}",
-                      "exit_note": "settlement", "charges": round(l["charges"] + stt, 2)})
+                      "exit_note": "settlement", "charges": round(l["charges"] + stt, 2), "exit_decided_at": decided})
             b["charges"] = round(b.get("charges", 0.0) + stt, 2)
             event(b, ctx.now, "exit", f"{l['exit_reason']}: {l['symbol']} at {intrinsic:.2f}")
         self._finish(sid, b, pos, legs[-1]["exit_reason"], ctx.now)
@@ -1290,7 +1731,7 @@ class OptionsTrial:
                     elif l["key"] in leg_hits:
                         hit = leg_hits[l["key"]]
                     if hit:
-                        await self.close_legs(sid, b, pos, [l], hit, now)
+                        await self.close_legs(sid, b, pos, [l], hit, now, decided_at=self.clock())
                 if pos.get("closed"):
                     return
                 open_legs = [l for l in pos["legs"] if l.get("exit") is None]
@@ -1332,15 +1773,24 @@ class OptionsTrial:
                 pos["wait_said"] = True
                 self._dirty.add(sid)
         if reason:
-            await self.close_legs(sid, b, pos, [l for l in pos["legs"] if l.get("exit") is None and not l.get("closing")], reason, now)
+            await self.close_legs(sid, b, pos, [l for l in pos["legs"] if l.get("exit") is None and not l.get("closing")], reason, now,
+                                  decided_at=self.clock())
         elif now - (pos.get("marked_at") or 0) > 60:
             pos["marked_at"] = now
 
-    async def close_legs(self, sid: str, b: dict, pos: dict, legs: List[dict], reason: str, now: float) -> None:
+    async def close_legs(self, sid: str, b: dict, pos: dict, legs: List[dict], reason: str, now: float,
+                         decided_at: Optional[float] = None) -> None:
         """Closes these legs at their order book's executable price now. A leg its book cannot take (no quote, no bid /
-        offer) keeps `closing` and is tried again at every look: no exit price is ever made up."""
+        offer) keeps `closing` and is tried again at every look: no exit price is ever made up. decided_at: the clock
+        when this exit rule fired (data only): each leg's exit_decided_at, kept while it waits; the position's (and
+        its trade's) is that of the legs whose exit closed it."""
         q = self.quotes
+        if decided_at is not None:
+            decided_at = round(decided_at, 3)
+            pos["exit_decided_at"] = decided_at
         for l in legs:
+            if decided_at is not None and l.get("exit_decided_at") is None:
+                l["exit_decided_at"] = decided_at
             px, why = exit_price(q.get(l["key"]), l["side"], l["qty"])
             side = "sell" if l["side"] == "buy" else "buy"
             if px is None:
@@ -1349,9 +1799,14 @@ class OptionsTrial:
                 l["closing"] = reason
                 continue
             ch = order_charges(side, px * l["qty"])
-            l.update({"exit": round(px, 2), "exit_at": now, "exit_reason": reason, "exit_note": "", "charges": round(l["charges"] + ch["total"], 2),
+            note = (f"UNRESOLVED_EXIT on {pos['unresolved']['day']}: closed at the next executable price after the close"
+                    if pos.get("unresolved") and pos["unresolved"].get("day") != day_of(now) else "")
+            l.update({"exit": round(px, 2), "exit_at": now, "exit_reason": reason, "exit_note": note, "exit_filled_at": round(self.clock(), 3),
+                      "exit_quote_at": getattr(q.get(l["key"]), "time", None), "charges": round(l["charges"] + ch["total"], 2),
                       "brokerage": round(l.get("brokerage", 0.0) + ch["brokerage"], 2)})
             l.pop("closing", None)
+            if l.get("exit_decided_at") is not None:
+                pos["exit_decided_at"] = l["exit_decided_at"]
             b["charges"] = round(b.get("charges", 0.0) + ch["total"], 2)
             event(b, now, "exit", f"{reason}: {side.upper()} {l['symbol']} x{l['qty']} @ {px:.2f}")
         self._dirty.add(sid)
@@ -1368,6 +1823,7 @@ class OptionsTrial:
                  "net": round(gross - ch, 2), "exit_reason": reason, "margin": pos["margin"], "margin_basis": pos.get("margin_basis", "estimated"),
                  "margin_how": pos.get("margin_how"), "upstox_margin": pos.get("upstox_margin"),
                  "lot_size": pos["lot_size"], "lots": pos.get("lots", LOTS), "incomplete": pos.get("incomplete"), "manual": bool(pos.get("manual_exit")),
+                 "unresolved_exit": pos.get("unresolved"), "decided_at": pos.get("decided_at"), "exit_decided_at": pos.get("exit_decided_at"),
                  **{k: pos.get(k) for k in ("leg_stop_pct", "prem_stop_pct", "trail_pct", "max_hold_min", "exit_min", "credit", "max_loss", "max_gain")}}
         b["trades"] = (b.get("trades") or []) + [trade]
         self._note("note_trade_close", sid, self.strats.get(sid), trade, self.quotes, now, self.book_id(sid), VERSION)

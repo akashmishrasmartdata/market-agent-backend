@@ -38,6 +38,7 @@ import dataclasses
 import logging
 import math
 import time
+import uuid
 import weakref
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -47,7 +48,7 @@ from typing import Any, Deque, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .. import config, db
@@ -69,7 +70,7 @@ from .governance import Governance
 from .indicators import Frame, snapshot
 from .meta import MetaModel
 from .pipelines import TRACK_DAYS, TRACK_PREFIX, future_times, score_calls, series_body
-from .risk import Book, Candidate, RiskConfig, check as risk_check, suspension
+from .risk import Book, Candidate, RiskConfig, check as risk_check, minute_of, suspension
 from .swing import SwingDesk, SwingSettings
 from .views import IST, TF_OF, VIX_KEY, days_for, history_bars, ist_date, ist_minute, resample
 
@@ -102,10 +103,6 @@ SECTOR_INDEX = "Index"
 MODEL_CTX = {"model_prob_up", "model_expected_return_pct", "models_agree"}
 MARKET_ML_SECONDS = 300  # the hidden Markov model, Isolation Forest and GARCH on the Nifty, in the background
 CORR_BARS = 120  # 5-minute returns compared for the correlation check
-
-
-def _hm(s: str) -> int:
-    return int(s[:2]) * 60 + int(s[3:5])
 
 
 def _r(x: Optional[float], d: int = 2) -> Optional[float]:
@@ -484,6 +481,9 @@ class Trader:
         self._market_ml_at = 0.0
         self._ext: Dict[tuple, Tuple[float, Any]] = {}  # events, fundamentals, news shocks, option chains: cached a few minutes
         self._blocked_note: Optional[str] = None
+        # Settings read at trade time that could not be used as saved (a bad HH:MM): name -> why (the default is used instead).
+        self.settings_problems: Dict[str, str] = {}
+        self._portfolio_error: Optional[str] = None  # the last failure to read the portfolio limits (new entries refused meanwhile)
         self.swing = SwingDesk(self)  # the swing / positional strategies: daily bars, held for days (swing.py)
 
     # --- setup ---------------------------------------------------------------------------------------------------------
@@ -670,6 +670,50 @@ class Trader:
                 if self.state.get(k) is not None:
                     self.state[k] = float(self.state[k]) + delta
             self._save(force=True)
+
+    def _hours(self, name: str) -> int:
+        """A trading-hours setting (start_trading, no_new_after, square_off) as the IST minute of the day. A stored value
+        that is not a valid HH:MM in the session (the API refuses one now; older saves may hold one) is not used: the
+        code's default is, and that is reported once (the log, the activity log, the status, the audit trail). Never
+        raises, so a bad setting can never stop the monitor's exits."""
+        m, why = minute_of(self.cfg.risk, name)
+        if why is None:
+            self.settings_problems.pop(name, None)
+        elif self.settings_problems.get(name) != why:
+            self.settings_problems[name] = why
+            self.last_error = why[:300]
+            logger.warning("trader %s: %s", self.agent_id[:8], why)
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:  # no running event loop (a synchronous caller): the log and the status still say it
+                return m
+            self._spawn(self.event("error", f"Settings: {why}. Save a valid time (HH:MM, 09:15–15:30) in the trader's risk settings."))
+            self._spawn(self.gov.audit("settings_invalid", self.agent_id, why, {"setting": name, "value": str(getattr(self.cfg.risk, name, None))[:50]},
+                                       actor="engine"))
+        return m
+
+    def _portfolio_failed(self, exc: Exception) -> str:
+        """The portfolio limits across traders could not be read or checked: no new entry until they can be (fail closed),
+        recorded once per distinct failure. Exits never depend on this."""
+        msg = f"{type(exc).__name__}: {exc}"[:200]
+        if self._portfolio_error != msg:
+            self._portfolio_error = msg
+            logger.error("trader %s: the portfolio limits could not be checked (%s): new entries refused", self.agent_id[:8], msg)
+        self.last_error = f"portfolio limits: {msg}"
+        self.counts["portfolio check failed"] += 1
+        return f"the portfolio limits could not be checked ({msg}): no new entries until they can be"
+
+    def _stale_entry_quote(self, q, now: float) -> Optional[str]:
+        """Why this instrument's own quote is too old to enter on (None: fresh enough), by the entry check's own limit
+        (risk.stale_quote_seconds): older than that, or with no trade time at all. For new entries only (a stop entry
+        when it fires, a resting limit when it would fill); exits never wait for it."""
+        t = getattr(q, "time", None)
+        if not t:
+            return "the quote has no trade time"
+        age = now - float(t)
+        if age > self.cfg.risk.stale_quote_seconds:
+            return f"the quote is {age:.0f} s old (most {self.cfg.risk.stale_quote_seconds} s)"
+        return None
 
     # --- the clock -----------------------------------------------------------------------------------------------------
 
@@ -989,11 +1033,12 @@ class Trader:
         await self._load_strategies()
         await self._exit_rules(now, (nifty_change, res["breadth"], by_sym, member_by_sym))
         await self._monitor_due(close_ts)
-        if self._waiting and (self.paused or self.killed or self.state.get("suspended") or not (_hm(self.cfg.risk.start_trading) <= minute < _hm(self.cfg.risk.no_new_after))):
+        hours_ok = self._hours("start_trading") <= minute < self._hours("no_new_after")
+        if self._waiting and (self.paused or self.killed or self.state.get("suspended") or not hours_ok):
             await self._drop_waiting("new trades stopped (paused, suspended, kill switch or the trading hours)")
         if self.paused or self.killed:
             return
-        if not (_hm(self.cfg.risk.start_trading) <= minute < _hm(self.cfg.risk.no_new_after)):
+        if not hours_ok:
             return
         if self.state.get("suspended"):
             return
@@ -1003,8 +1048,9 @@ class Trader:
                 books = self.portfolio()
                 await self.gov.check_portfolio(books, now)
                 blocked = self.gov.block(self.agent_id, now) or self.gov.portfolio_room(books)
-            except Exception:  # noqa: BLE001 - the portfolio view failing must not stop the checks above
-                blocked = None
+                self._portfolio_error = None
+            except Exception as exc:  # noqa: BLE001 - fail closed for new entries only: the exits above already ran
+                blocked = self._portfolio_failed(exc)
         self.scan_info["blocked"] = blocked
         if blocked and self._waiting:
             await self._drop_waiting(f"new trades are blocked: {blocked}")
@@ -1329,7 +1375,7 @@ class Trader:
         }
 
     def _square_minute(self) -> int:
-        return _hm(self.cfg.risk.square_off)
+        return self._hours("square_off")
 
     async def _manage(self, p: Pos, now: float, quotes: Optional[dict] = None) -> None:
         """The trade checked against its plan: an early exit, a tighter stop or a shorter time, each recorded with why."""
@@ -1953,7 +1999,7 @@ class Trader:
             px = {"side": side, "tf": sd.minutes, "risk": risk_w, "atr": f.last("atr", {"period": 14}), "base_k": rr, "target_kind": sd.target.type,
                   "min_k": max(sd.min_rr, self.cfg.risk.min_rr), "floor_k": self.cfg.risk.rr_floor, "base_hold": hold,
                   "hold_cap": self.cfg.index_hold_max if tg["kind"] == "index" else self.cfg.stock_hold_max,
-                  "minutes_left": _hm(self.cfg.risk.square_off) - minute, "adx": f.last("adx", {"period": 14}, "adx"),
+                  "minutes_left": self._hours("square_off") - minute, "adx": f.last("adx", {"period": 14}, "adx"),
                   "rvol": f.last("rvol", {"period": 20}) if f.has_volume else None, "counter_trend": sd.counter_trend, "market": reg, "tags": d["tags"],
                   "with_market": with_market, "rs": rs, "p_dir": None if pu is None else (pu if side == "long" else 1 - pu),
                   "record": self.record.edge(row.id, side), "cost_r": cpu / rpu if rpu else 0, "min_edge": self.cfg.risk.min_edge_r}
@@ -2042,6 +2088,7 @@ class Trader:
             margin_per_unit=margin_pu, risk_per_unit=rpu, reward_per_unit=reward_pu, lot=lot, charges_per_unit=cpu,
             spread_bps=tq.spread_bps, quote_age_s=max(0.0, now - tq.time) if tq.time else None, size_factor=factor, size_notes=size_notes,
             notional_per_unit=entry_u, correlations=self._correlations(key), restriction=restriction, direction=side,
+            need_spread=not getattr(self.view, "replay", self.replay),  # live quotes carry a book; a replay's bars have none
             win_prob=(tplan or {}).get("p_win") if (tplan or {}).get("p_win") is not None else (d.get("meta") or {}).get("p_win"),
             win_source=(tplan or {}).get("p_source") if (tplan or {}).get("p_win") is not None else ("the trade-outcome model" if d.get("meta") else None),
         )
@@ -2116,7 +2163,8 @@ class Trader:
             rc.restriction = await self._restriction(plan["sym"], plan["tg"]["kind"], now, reads_news=bool(self._ctx_of(sd) & {"news_sentiment", "news_shock"}))
             if rc.restriction:
                 d["restriction"] = rc.restriction
-            rc.quote_age_s = max(0.0, now - q.time) if getattr(q, "time", None) else rc.quote_age_s
+            # A quote with no trade time is stale (no price to trust), not as fresh as the one checked earlier.
+            rc.quote_age_s = max(0.0, now - q.time) if getattr(q, "time", None) else None
             rc.spread_bps = getattr(q, "spread_bps", rc.spread_bps)
             res = risk_check(self.cfg.risk, self.book(), rc, ist_minute(now), now)
             d["checks"] = res["checks"]
@@ -2142,8 +2190,8 @@ class Trader:
         if self.portfolio is not None:
             try:
                 full = self.gov.block(self.agent_id, now) or self.gov.portfolio_room(self.portfolio(), extra=plan["notional"])
-            except Exception:  # noqa: BLE001 - the portfolio view failing must not stop the trader's own checks
-                full = None
+            except Exception as exc:  # noqa: BLE001 - fail closed: no new entry while the portfolio limits cannot be checked
+                full = self._portfolio_failed(exc)
             if full:
                 await self._reject(d, f"no new trades now: {full}", "risk")
                 return None
@@ -2455,8 +2503,11 @@ class Trader:
             tq = (await self.view.quotes([plan["trade_key"]])).get(plan["trade_key"])
         except Exception:  # noqa: BLE001 - a real order goes without it; a paper one cannot fill
             tq = None
+        stale = self._stale_entry_quote(tq, now) if tq is not None else None
         if tq is None and not brk.live:
             ores = OrderResult("rejected", note="no live quote when the price was crossed")
+        elif stale:  # the same freshness the entry check asks for (risk: stale_quote_seconds), now at the fill
+            ores = OrderResult("rejected", note=f"no fresh quote when the price was crossed ({plan['label']}: {stale})")
         else:
             try:
                 ores = await brk.settle(await brk.place(req, tq))
@@ -2554,8 +2605,8 @@ class Trader:
     async def _persist(self, p: Pos, **fields) -> None:
         async with db.sessions()() as s:
             t = await s.get(db.TradingTrade, p.id)
-            if t is None:
-                return
+            if t is None or t.status != "open":
+                return  # closed meanwhile (by another process): its record is never rewritten from here
             for k, v in fields.items():
                 setattr(t, k, v)
             t.track = store.clean(p.track)
@@ -2564,7 +2615,11 @@ class Trader:
     async def monitor(self, now: float, close_ts: float, force: Optional[str] = None) -> None:
         self._monitored_at = time.monotonic()
         if self.pending:
-            await self._work_pending(now, force)
+            try:
+                await self._work_pending(now, force)
+            except Exception as exc:  # noqa: BLE001 - the resting entries must never stop the open positions' exits below
+                logger.exception("working the resting entries failed")
+                self.last_error = f"resting entries: {type(exc).__name__}: {exc}"[:300]
         if not self.positions:
             return
         if not self.replay and time.time() - self._last_reconcile > 60:
@@ -2580,84 +2635,124 @@ class Trader:
             self.last_error = f"position quotes: {exc}"
             if not self.replay:
                 self.data_error = str(exc)[:200]
-        ranges = self.view.ranges(keys)
+        try:
+            ranges = self.view.ranges(keys)
+        except Exception as exc:  # noqa: BLE001 - each look then sees the last price only
+            ranges = {}
+            self.last_error = f"position ranges: {exc}"[:300]
         minute = ist_minute(now)
-        square = min(_hm(self.cfg.risk.square_off), ist_minute(close_ts) - 10)
+        square = min(self._hours("square_off"), ist_minute(close_ts) - 10)  # never raises: a bad setting falls back to the default
         for p in list(self.positions.values()):
-            wq, tq = quotes.get(p.watch_key), quotes.get(p.trade_key)
-            if wq is None:
-                age = now - (p.track.get("seen") or p.entry_ts)
-                if age > self.cfg.risk.stale_quote_seconds * 4 and not p.track.get("stale_warned"):
-                    p.track["stale_warned"] = True
-                    await self.event("risk", f"{p.symbol}: no price for {int(age)} s; the position is held until one comes, and what happens "
-                                     "meanwhile is checked in Upstox's 1-minute bars when they can be read", p.underlying)
-                if force or self.killed or minute >= square:
-                    await self.close(p, force or ("kill switch" if self.killed else "square-off 15:20"), now, quotes)
-                continue
-            seen = p.track.get("seen") or p.entry_ts
-            if not self.replay and now - seen >= gaps.GAP_SECONDS:
-                # Prices are back after a gap: did the stop, the target, the time or the square-off come meanwhile?
-                span = gaps.note_gap(p.track, seen, now)
-                p.track.pop("stale_warned", None)
-                hit = await self._blind_exit(p, seen, now)
-                if hit is not None:
-                    p.track["seen"] = now
-                    await self.close(p, hit["reason"], hit["at"], quotes, fill=hit["price"], gap_note=hit["note"])
+            if p.id not in self.positions:
+                continue  # closed meanwhile (an earlier position's reconcile or a hand-made exit)
+            try:
+                if p.track.get("closing"):
+                    # Its exit was decided (a real one filled at the broker) but its record could not be saved: saved now,
+                    # with the same figures; nothing is sent again.
+                    await self.close(p, str(p.track["closing"].get("reason") or "exit"), now, quotes)
                     continue
-                await self.event("risk", f"{p.symbol}: its price is back after {span['minutes']:g} minutes without it; the 1-minute bars of that time "
-                                 "show no exit (or could not be read yet)", p.underlying)
-            p.track["seen"] = now
-            px = wq.ltp
-            hi, lo, op = ranges.get(p.watch_key, (px, px, None))
-            hi, lo = max(hi, px), min(lo, px)
-            p.track["watch_price"] = px
-            if tq is not None:
-                p.track["trade_price"] = tq.ltp
-            best = p.track.get("best", p.watch_entry)
-            p.track["best"] = max(best, hi) if p.side == "long" else min(best, lo)
-            hi_r, lo_r = (p.r_of(hi), p.r_of(lo)) if p.side == "long" else (p.r_of(lo), p.r_of(hi))
-            p.track["mfe_r"] = round(max(p.track.get("mfe_r", 0.0), hi_r), 3)
-            p.track["mae_r"] = round(min(p.track.get("mae_r", 0.0), lo_r), 3)
-            m = p.track.get("m")
-            if m is None or m[0] != minute:
-                if m is not None and len(p.track.setdefault("path", [])) < 400:
-                    p.track["path"].append([round(m[1], 3), round(m[2], 3), round(m[3], 3)])
-                p.track["m"] = [minute, hi_r, lo_r, p.r_of(px)]
-            else:
-                m[1], m[2], m[3] = max(m[1], hi_r), min(m[2], lo_r), p.r_of(px)
-            so = p.sd.scale_out if p.sd else None
-            if so is not None and so.enabled and not p.track.get("scaled") and not force and not self.killed and hi_r >= so.at_r:
-                lvl = p.watch_entry + p.sgn * so.at_r * p.risk_w
-                await self.partial_exit(p, so.fraction, f"scale-out at {so.at_r:g}R", now, quotes, level=lvl, move_stop=so.move_stop == "entry")
-            reason, level = None, None
-            if force:
-                reason = force
-            elif self.killed:
-                reason = "kill switch"
-            elif op is not None and p.sgn * (op - p.cur_stop) <= 0:
-                reason, level = "stop (gap)", op
-            elif op is not None and p.sgn * (op - p.target) >= 0:
-                reason, level = "target (gap)", op
-            elif (lo <= p.cur_stop) if p.side == "long" else (hi >= p.cur_stop):
-                reason, level = ("trailing stop" if abs(p.cur_stop - p.stop) > 1e-9 else "stop"), p.cur_stop
-            elif (hi >= p.target) if p.side == "long" else (lo <= p.target):
-                reason, level = "target", p.target
-            elif minute >= square:
-                reason = "square-off 15:20"
-            elif now - p.entry_ts >= self._hold_of(p) * 60:
-                reason = "time"
-            if reason in ("target", "time") and self.cfg.plan.manage and p.track.get("bar_view"):
-                # At the target or the end of the planned time: a trade that is still working may run further.
-                st = self._plan_state(p, now)
-                ext = (planner.extend_at_target if reason == "target" else planner.extend_at_time)(st, self.cfg.plan)
-                if ext and await self._apply_plan(p, ext, now):
-                    continue
-            if reason:
-                await self.close(p, reason, now, quotes, level)
+                await self._watch_position(p, quotes, ranges, minute, square, now, force)
+            except Exception as exc:  # noqa: BLE001 - one position's failure must never stop the others' exits
+                await self._position_failed(p, exc, now, quotes, minute, square, force)
         if self.positions and time.time() - self._last_persist > 30:
             self._last_persist = time.time()
-            for p in self.positions.values():
-                await self._persist(p)
+            for p in list(self.positions.values()):
+                try:
+                    await self._persist(p)
+                except Exception as exc:  # noqa: BLE001 - the track is saved again at the next one
+                    self.last_error = f"saving {p.symbol}'s track: {type(exc).__name__}: {exc}"[:300]
+
+    async def _watch_position(self, p: Pos, quotes: dict, ranges: dict, minute: int, square: int, now: float, force: Optional[str]) -> None:
+        """One open position at one look (monitor): its price, the scale-out, the stop, target, time and square-off."""
+        wq, tq = quotes.get(p.watch_key), quotes.get(p.trade_key)
+        if wq is None:
+            age = now - (p.track.get("seen") or p.entry_ts)
+            if age > self.cfg.risk.stale_quote_seconds * 4 and not p.track.get("stale_warned"):
+                p.track["stale_warned"] = True
+                await self.event("risk", f"{p.symbol}: no price for {int(age)} s; the position is held until one comes, and what happens "
+                                 "meanwhile is checked in Upstox's 1-minute bars when they can be read", p.underlying)
+            if force or self.killed or minute >= square:
+                await self.close(p, force or ("kill switch" if self.killed else "square-off 15:20"), now, quotes)
+            return
+        seen = p.track.get("seen") or p.entry_ts
+        if not self.replay and now - seen >= gaps.GAP_SECONDS:
+            # Prices are back after a gap: did the stop, the target, the time or the square-off come meanwhile?
+            span = gaps.note_gap(p.track, seen, now)
+            p.track.pop("stale_warned", None)
+            hit = await self._blind_exit(p, seen, now)
+            if hit is not None:
+                p.track["seen"] = now
+                await self.close(p, hit["reason"], hit["at"], quotes, fill=hit["price"], gap_note=hit["note"])
+                return
+            await self.event("risk", f"{p.symbol}: its price is back after {span['minutes']:g} minutes without it; the 1-minute bars of that time "
+                             "show no exit (or could not be read yet)", p.underlying)
+        p.track["seen"] = now
+        px = wq.ltp
+        hi, lo, op = ranges.get(p.watch_key, (px, px, None))
+        hi, lo = max(hi, px), min(lo, px)
+        p.track["watch_price"] = px
+        if tq is not None:
+            p.track["trade_price"] = tq.ltp
+        best = p.track.get("best", p.watch_entry)
+        p.track["best"] = max(best, hi) if p.side == "long" else min(best, lo)
+        hi_r, lo_r = (p.r_of(hi), p.r_of(lo)) if p.side == "long" else (p.r_of(lo), p.r_of(hi))
+        p.track["mfe_r"] = round(max(p.track.get("mfe_r", 0.0), hi_r), 3)
+        p.track["mae_r"] = round(min(p.track.get("mae_r", 0.0), lo_r), 3)
+        m = p.track.get("m")
+        if m is None or m[0] != minute:
+            if m is not None and len(p.track.setdefault("path", [])) < 400:
+                p.track["path"].append([round(m[1], 3), round(m[2], 3), round(m[3], 3)])
+            p.track["m"] = [minute, hi_r, lo_r, p.r_of(px)]
+        else:
+            m[1], m[2], m[3] = max(m[1], hi_r), min(m[2], lo_r), p.r_of(px)
+        so = p.sd.scale_out if p.sd else None
+        if so is not None and so.enabled and not p.track.get("scaled") and not force and not self.killed and hi_r >= so.at_r:
+            lvl = p.watch_entry + p.sgn * so.at_r * p.risk_w
+            await self.partial_exit(p, so.fraction, f"scale-out at {so.at_r:g}R", now, quotes, level=lvl, move_stop=so.move_stop == "entry")
+        reason, level = None, None
+        if force:
+            reason = force
+        elif self.killed:
+            reason = "kill switch"
+        elif op is not None and p.sgn * (op - p.cur_stop) <= 0:
+            reason, level = "stop (gap)", op
+        elif op is not None and p.sgn * (op - p.target) >= 0:
+            reason, level = "target (gap)", op
+        elif (lo <= p.cur_stop) if p.side == "long" else (hi >= p.cur_stop):
+            reason, level = ("trailing stop" if abs(p.cur_stop - p.stop) > 1e-9 else "stop"), p.cur_stop
+        elif (hi >= p.target) if p.side == "long" else (lo <= p.target):
+            reason, level = "target", p.target
+        elif minute >= square:
+            reason = "square-off 15:20"
+        elif now - p.entry_ts >= self._hold_of(p) * 60:
+            reason = "time"
+        if reason in ("target", "time") and self.cfg.plan.manage and p.track.get("bar_view"):
+            # At the target or the end of the planned time: a trade that is still working may run further.
+            st = self._plan_state(p, now)
+            ext = (planner.extend_at_target if reason == "target" else planner.extend_at_time)(st, self.cfg.plan)
+            if ext and await self._apply_plan(p, ext, now):
+                return
+        if reason:
+            await self.close(p, reason, now, quotes, level)
+
+    async def _position_failed(self, p: Pos, exc: Exception, now: float, quotes: dict, minute: int, square: int, force: Optional[str]) -> None:
+        """A position's look raised: logged and recorded (once per distinct failure), the other positions go on, and this
+        one is looked at again next time. An exit that is due whatever its price says (the session's end, the kill switch,
+        the square-off) is still tried at once, on its own, with the last prices read."""
+        msg = f"{type(exc).__name__}: {exc}"[:300]
+        logger.error("trader %s: checking position %s (%s) failed: %s", self.agent_id[:8], p.id, p.symbol, msg, exc_info=exc)
+        self.last_error = f"position {p.symbol}: {msg}"[:300]
+        self.counts["position check failed"] += 1
+        if p.track.get("monitor_error") != msg:
+            p.track["monitor_error"] = msg
+            await self.event("error", f"{p.symbol}: checking this position failed ({msg}); the other positions were checked, and this one is "
+                             "checked again at the next look", p.underlying, {"trade_id": p.id})
+        due = force or ("kill switch" if self.killed else None) or ("square-off 15:20" if minute >= square else None)
+        if due and p.id in self.positions and not p.track.get("closing"):
+            try:
+                await self.close(p, due, now, quotes)
+            except Exception:  # noqa: BLE001 - tried again at the next look
+                logger.exception("closing position %s after a failed check failed too", p.id)
 
     @staticmethod
     def _hold_of(p: Pos) -> float:
@@ -2687,7 +2782,7 @@ class Trader:
         base = datetime(day.year, day.month, day.day, tzinfo=IST).timestamp()
         sess = self._session.get(day)
         close_min = ist_minute(sess[1]) if sess else 15 * 60 + 30
-        return base + min(_hm(self.cfg.risk.square_off), close_min - 10) * 60, base + close_min * 60
+        return base + min(self._hours("square_off"), close_min - 10) * 60, base + close_min * 60
 
     async def _blind_exit(self, p: Pos, since: float, until: float, due: Optional[str] = None) -> Optional[dict]:
         """What happened to an open position while the trader could not see its price (gaps.py), from Upstox's 1-minute
@@ -2819,9 +2914,15 @@ class Trader:
         once Upstox has filled the exit. done_at: already out at the broker at this price (its stop filled there, or
         closed in Upstox by hand); no_order: already out at the broker at a price not known here (Upstox's own
         square-off of an earlier day), priced as a paper exit would be. urgent: a hand-made exit or the kill switch, not
-        held back by the wait after a failed try. True when the position is closed."""
+        held back by the wait after a failed try. True when the position is closed.
+        Idempotent: the closed trade is written before the position leaves the book, and an exit already decided whose
+        record could not be written (track['closing']) is only written again, with the same figures (_book_close)."""
         if p.id not in self.positions:
             return False
+        if p.track.get("closing"):
+            # Its exit was already decided (a real one filled at the broker): no second order and no second price; only its
+            # record is written now, and it is counted once.
+            return await self._book_close(p)
         quotes = quotes or {}
         tq = quotes.get(p.trade_key)
         wq = quotes.get(p.watch_key)
@@ -2904,22 +3005,101 @@ class Trader:
             rv.setdefault("notes", []).append(note)
         if parts:
             rv.setdefault("notes", []).append(f"{sum(x['qty'] for x in parts)} of {qty0} booked early ({', '.join(x['why'] for x in parts)})")
-        if not brk.live:  # a real exit's orders are filed as they were sent (_live_exit); none is sent when it is out already
-            await self._record_order(req, OrderResult("filled", p.qty, round(price, 4), note=note or reason), trade_id=p.id, now=now, broker=brk.name)
-        del self.positions[p.id]
+        # A paper exit's order is filed when the close is booked (only by the booking that wins: _book_close); a real exit's
+        # orders are filed as they were sent (_live_exit); none is sent when it is out already.
+        order = None if brk.live else {"idem": req.idem, "purpose": req.purpose, "symbol": req.symbol, "instrument_key": req.instrument_key, "side": req.side,
+                                       "qty": req.qty, "lot": req.lot, "product": req.product, "note": note or reason, "broker": brk.name}
+        if pending:
+            p.track["sample"] = store.clean(sample)  # learnt from once the price is known (reprice)
+        # The exit is decided: kept on the position until its record is written, so a retry (the next look, reconcile, a
+        # restart) books these same figures once and never sends or prices it again. id: this exit's own mark on the
+        # record, so a lost answer (written by this exit) is told apart from a close by another process.
+        p.track["closing"] = store.clean({"id": uuid.uuid4().hex, "reason": reason, "at": now, "price": price, "gross": gross, "fees": fees, "net": net,
+                                          "r": r, "pending": bool(pending), "sample": sample, "review": rv, "order": order})
+        return await self._book_close(p)
+
+    async def _write_closed(self, p: Pos, **fields) -> Tuple[str, dict]:
+        """Writes the closed trade's record, only while the record is still open (one conditional update: a
+        compare-and-swap, so of two processes closing the same trade exactly one writes it). Returns (how, record):
+        "written"; "ours" when the record is already closed by this same exit (an earlier write whose answer was lost:
+        its close id is on the record); "theirs" when another process closed it first (its figures stand); "none" when
+        there is no record. Raises when the database fails (the caller keeps the position on the book)."""
+        cid = (p.track.get("closing") or {}).get("id")
+        track = {k: v for k, v in p.track.items() if k not in ("closing", "close_error")}
+        track["close_id"] = cid
+        async with db.sessions()() as s:
+            res = await s.execute(update(db.TradingTrade).where(db.TradingTrade.id == p.id, db.TradingTrade.status == "open")
+                                  .values(**fields, track=store.clean(track)))
+            if res.rowcount == 1:
+                return "written", {}
+            t = await s.get(db.TradingTrade, p.id)
+            if t is None:
+                return "none", {}
+            rec = {"status": t.status, "exit_reason": t.exit_reason, "exit_price": t.exit_price, "net": t.net}
+            return ("ours" if cid and (t.track or {}).get("close_id") == cid else "theirs"), rec
+
+    async def _book_close(self, p: Pos) -> bool:
+        """A decided exit (track['closing']) booked: the closed trade written FIRST, then the position taken off the book
+        and counted (equity, losses in a row, the day's limits, learning, the log) exactly once. When the write fails the
+        position stays on the book, marked closing, and the write is tried again at the next look; nothing is counted
+        until it is written. True when booked."""
+        if p.id not in self.positions:
+            return False  # booked already: never counted twice
+        c = p.track.get("closing") or {}
+        reason, now, price = str(c.get("reason") or "exit"), float(c.get("at") or self.view.now()), float(c.get("price") or 0.0)
+        gross, fees, net, r = (float(c.get(k) or 0.0) for k in ("gross", "fees", "net", "r"))
+        sample, rv, pending = dict(c.get("sample") or {}), dict(c.get("review") or {}), bool(c.get("pending"))
+        if not c.get("id"):  # a decision kept before close ids existed: given one now
+            c = p.track["closing"] = {**c, "id": uuid.uuid4().hex}
+        try:
+            how, rec = await self._write_closed(p, status="closed", exit_price=round(price, 4), exit_time=datetime.fromtimestamp(now, timezone.utc),
+                                                exit_reason=reason, gross=round(gross, 2), charges=round(fees + 0.0, 2), net=round(net, 2), r=round(r, 4),
+                                                review=store.clean(rv))
+        except Exception as exc:  # noqa: BLE001 - kept on the book as closing; written at the next look (monitor), never counted twice
+            msg = f"{type(exc).__name__}: {exc}"[:300]
+            logger.error("trader %s: the closed trade %s (%s) could not be saved: %s", self.agent_id[:8], p.id, p.symbol, msg, exc_info=exc)
+            self.last_error = f"saving the exit of {p.symbol}: {msg}"[:300]
+            self.counts["close not saved"] += 1
+            if p.track.get("close_error") != msg:
+                p.track["close_error"] = msg
+                await self.event("error", f"{p.symbol}: out at ₹{price:,.2f} ({reason}) but the closed trade could not be saved ({msg}); it stays on the "
+                                 "book as closing and is saved at the next look, counted once", p.underlying, {"trade_id": p.id})
+            return False
+        if how == "theirs":
+            # Another process of this trader (an overlapping deploy or restart) closed this trade first: its record and its
+            # accounting stand. Nothing is counted, filed or learnt here; the position only leaves this book.
+            if self.positions.pop(p.id, None) is not None:
+                self.counts["closed by another process"] += 1
+                real = p.track.get("broker") == "upstox"
+                logger.warning("trader %s: %s (%s) was already closed by another process (%s); not counted here", self.agent_id[:8], p.id, p.symbol,
+                               rec.get("exit_reason"))
+                await self.event("system", f"{p.symbol}: already closed by another process of this trader ({rec.get('exit_reason') or 'closed'}"
+                                 + (f" at ₹{float(rec['exit_price']):,.2f}" if rec.get("exit_price") else "") + "); not counted again here"
+                                 + ("; an exit was sent to Upstox from here too: check the position there" if real else ""), p.underlying, {"trade_id": p.id})
+                self._save(force=True)
+            return False
+        p.track.pop("closing", None)
+        p.track.pop("close_error", None)
+        if self.positions.pop(p.id, None) is None:
+            return False  # booked by another path while the record was written: counted there, once
+        o = c.get("order")
+        if o:  # the paper exit's order, filed once, by the booking that won
+            await self._record_order(OrderRequest(idem=o["idem"], purpose=o.get("purpose") or "exit", symbol=o["symbol"], instrument_key=o["instrument_key"],
+                                                  side=o["side"], qty=int(o["qty"]), lot=int(o.get("lot") or 1), product=o.get("product") or "I"),
+                                     OrderResult("filled", int(o["qty"]), round(price, 4), note=o.get("note") or reason), trade_id=p.id, now=now,
+                                     broker=o.get("broker") or "paper")
         self.realized += net
         self.state["consecutive_losses"] = int(self.state.get("consecutive_losses") or 0) + 1 if net < 0 else 0
         if net < 0:
             self.state.setdefault("last_loss_at", {})[p.underlying] = now
             await self._check_suspension(now)  # the 3rd loss in a row (or the day's loss limit) stops new trades at once
         if pending:
-            p.track["sample"] = store.clean(sample)  # learnt from once the price is known (reprice)
-        await self._persist(p, status="closed", exit_price=round(price, 4), exit_time=datetime.fromtimestamp(now, timezone.utc), exit_reason=reason,
-                            gross=round(gross, 2), charges=round(fees + 0.0, 2), net=round(net, 2), r=round(r, 4), review=store.clean(rv))
-        if pending:
             self._unpriced.add(p.id)
         else:
-            await self._learn_from(sample)
+            try:
+                await self._learn_from(sample)
+            except Exception:  # noqa: BLE001 - the trade is booked; only its learning sample is missing
+                logger.exception("could not file the closed trade %s for learning", p.id)
         self.counts["closed"] += 1
         verb = "Sold" if p.exec_side == "long" else "Bought back"
         await self.event("exit", f"{verb} {p.qty} {p.symbol} at ₹{price:,.2f} ({reason}): {'+' if net >= 0 else '−'}₹{abs(net):,.0f} after ₹{fees:,.0f} charges ({r:+.2f}R)"
@@ -3337,57 +3517,73 @@ class Trader:
         blocked = force or ("kill switch" if self.killed else None) or ("paused" if self.paused else None) or self.gov.block(self.agent_id, now) \
             or ((self.state.get("suspended") or {}).get("reason"))
         for oid, plan in list(self.pending.items()):
-            # A replay looks at the minute that just ended: at `expires` that is the order's last minute, still checked
-            # (as the backtest checks all its bars); live, the price now is already past it.
-            why = blocked or ("not filled in time" if now >= plan["expires"] + (60 if self.replay else 0) else None)
-            if why:
-                if now >= float(plan.get("cancel_retry_at") or 0):
-                    await self.cancel_order(oid, why, now)
-                continue
-            if plan.get("trigger") is not None:  # a stop entry: in once its price is crossed
-                hit = self._crossed(plan, quotes, ranges)
-                if hit is not None:
-                    self.pending.pop(oid, None)
-                    await self._fire_stop(oid, plan, hit, now)
-                continue
-            q = quotes.get(plan["trade_key"])
-            res: Optional[OrderResult] = None
-            pb = self.broker_of(plan.get("broker"))
-            if pb.live and plan.get("broker_order_id"):
-                try:
-                    res = await pb.status(plan["broker_order_id"])
-                except BrokerError:
-                    res = None
-                if res is not None and res.status in ("rejected", "cancelled"):
-                    self.pending.pop(oid, None)
-                    if res.filled_qty and res.avg_price:  # part of it filled before Upstox ended it: that part is a position
-                        await self._update_order(oid, status="cancelled", filled_qty=res.filled_qty, avg_price=res.avg_price, reason=res.note)
-                        await self._part_filled(plan, res, f"the rest was {res.status} at the broker ({res.note})", now, pb)
-                        continue
-                    await self._update_order(oid, status=res.status, reason=res.note)
-                    await self.event("order", f"{plan['label']}: the limit order was {res.status} at the broker ({res.note})", plan["sym"])
-                    continue
-                if res is not None and res.status == "partial":
-                    plan["filled"] = res.filled_qty  # part filled: it waits for the rest; what filled is kept when it ends
-                if res is not None and res.status != "filled":
-                    res = None
-            elif self.replay and hasattr(self.view, "last_bar"):
-                b = self.view.last_bar(plan["trade_key"])
-                if b is not None and b[0] >= plan["placed"]:  # a minute that began after the order was placed
-                    res = PaperBroker.try_limit_in_bar(plan["req"], b[1], b[2], b[3])
-            elif q is not None:
-                res = PaperBroker(self.cfg.risk.slippage_bps).try_limit(plan["req"], q)
-                rg = ranges.get(plan["trade_key"])
-                if res is None and rg is not None:  # reached between two looks: a resting order fills at its limit
-                    res = PaperBroker.try_limit_in_bar(plan["req"], float(plan["limit"]), rg[0], rg[1])
-            if res is None or not res.filled_qty:
-                continue
-            self.pending.pop(oid, None)
-            fill = execution.Fill(res.filled_qty, float(res.avg_price), 0, res.note)
-            d = plan["d"]
-            d["_t0"] = time.perf_counter()
-            d["notes"].append(f"limit {plan['limit']:,.2f} filled after {int((now - plan['placed']) // 60)} min")
-            await self._open(plan, fill, now, brk=self.broker_of(plan.get("broker")))
+            try:
+                await self._work_order(oid, plan, quotes, ranges, blocked, now)
+            except Exception as exc:  # noqa: BLE001 - one order's failure must not stop the others (or the exits after them)
+                logger.exception("working resting order %s failed", oid)
+                self.last_error = f"resting order {plan.get('label')}: {type(exc).__name__}: {exc}"[:300]
+                self.counts["resting order failed"] += 1
+
+    async def _work_order(self, oid: str, plan: dict, quotes: dict, ranges: dict, blocked: Optional[str], now: float) -> None:
+        """One resting entry at one look (_work_pending): cancelled, fired, filled or left waiting."""
+        # A replay looks at the minute that just ended: at `expires` that is the order's last minute, still checked
+        # (as the backtest checks all its bars); live, the price now is already past it.
+        why = blocked or ("not filled in time" if now >= plan["expires"] + (60 if self.replay else 0) else None)
+        if why:
+            if now >= float(plan.get("cancel_retry_at") or 0):
+                await self.cancel_order(oid, why, now)
+            return
+        if plan.get("trigger") is not None:  # a stop entry: in once its price is crossed
+            hit = self._crossed(plan, quotes, ranges)
+            if hit is not None:
+                self.pending.pop(oid, None)
+                await self._fire_stop(oid, plan, hit, now)
+            return
+        q = quotes.get(plan["trade_key"])
+        res: Optional[OrderResult] = None
+        pb = self.broker_of(plan.get("broker"))
+        if pb.live and plan.get("broker_order_id"):
+            try:
+                res = await pb.status(plan["broker_order_id"])
+            except BrokerError:
+                res = None
+            if res is not None and res.status in ("rejected", "cancelled"):
+                self.pending.pop(oid, None)
+                if res.filled_qty and res.avg_price:  # part of it filled before Upstox ended it: that part is a position
+                    await self._update_order(oid, status="cancelled", filled_qty=res.filled_qty, avg_price=res.avg_price, reason=res.note)
+                    await self._part_filled(plan, res, f"the rest was {res.status} at the broker ({res.note})", now, pb)
+                    return
+                await self._update_order(oid, status=res.status, reason=res.note)
+                await self.event("order", f"{plan['label']}: the limit order was {res.status} at the broker ({res.note})", plan["sym"])
+                return
+            if res is not None and res.status == "partial":
+                plan["filled"] = res.filled_qty  # part filled: it waits for the rest; what filled is kept when it ends
+            if res is not None and res.status != "filled":
+                res = None
+        elif self.replay and hasattr(self.view, "last_bar"):
+            b = self.view.last_bar(plan["trade_key"])
+            if b is not None and b[0] >= plan["placed"]:  # a minute that began after the order was placed
+                res = PaperBroker.try_limit_in_bar(plan["req"], b[1], b[2], b[3])
+        elif q is not None:
+            stale = None if self.replay else self._stale_entry_quote(q, now)  # a replay's quotes are its bars (unchanged)
+            if stale:  # not filled on an old price: it keeps resting (until it expires) and fills on a fresh one
+                self.counts["limit fill held: stale quote"] += 1
+                if not plan.get("stale_noted"):
+                    plan["stale_noted"] = True
+                    plan["d"]["notes"].append(f"limit not filled on a stale quote ({stale}); it waits for a fresh one")
+                return
+            res = PaperBroker(self.cfg.risk.slippage_bps).try_limit(plan["req"], q)
+            rg = ranges.get(plan["trade_key"])
+            if res is None and rg is not None:  # reached between two looks: a resting order fills at its limit
+                res = PaperBroker.try_limit_in_bar(plan["req"], float(plan["limit"]), rg[0], rg[1])
+        if res is None or not res.filled_qty:
+            return
+        self.pending.pop(oid, None)
+        fill = execution.Fill(res.filled_qty, float(res.avg_price), 0, res.note)
+        d = plan["d"]
+        d["_t0"] = time.perf_counter()
+        d["notes"].append(f"limit {plan['limit']:,.2f} filled after {int((now - plan['placed']) // 60)} min")
+        await self._open(plan, fill, now, brk=self.broker_of(plan.get("broker")))
 
     async def cancel_order(self, order_id: str, why: str, now: Optional[float] = None) -> bool:
         """Cancels a resting limit entry. A real one is cancelled at Upstox first: when that fails it stays on the book
@@ -3542,6 +3738,11 @@ class Trader:
         if fraction >= 0.999:
             qty = p.qty
             if not await self.close(p, "closed by hand", now, quotes, urgent=True):
+                if p.id not in self.positions:  # closed by another process of this trader meanwhile: its record stands
+                    return {"closed": True, "qty": qty, "note": "it was already closed by another process of this trader"}
+                if p.track.get("closing"):
+                    raise NotDone(f"{p.symbol} is out ({p.track['closing'].get('reason')}) but the closed trade could not be saved yet "
+                                  f"({p.track.get('close_error') or 'database error'}); it is saved at the next look", 503)
                 raise NotDone(f"{p.symbol} is still open: {p.track.get('exit_error') or 'the exit did not go through'}")
             return {"closed": True, "qty": qty}
         rec = await self.partial_exit(p, fraction, "part closed by hand", now, quotes, by_hand=True)
@@ -3630,7 +3831,14 @@ class Trader:
                 self.positions[r.id] = pos_from_row(r, defs.get(r.strategy_id))
                 fixed.append(f"{r.symbol}: open in the record, taken back")
         for pid in [k for k in self.positions if k not in ids]:
-            fixed.append(f"{self.positions[pid].symbol}: closed in the record, dropped")
+            p = self.positions[pid]
+            if p.track.get("closing"):
+                # Its exit was decided here and its record says closed (the write went through, its answer did not):
+                # booked now, once, with its own figures, instead of being dropped uncounted.
+                if await self._book_close(p):
+                    fixed.append(f"{p.symbol}: closed in the record, booked")
+                continue
+            fixed.append(f"{p.symbol}: closed in the record, dropped")
             del self.positions[pid]
         out = {"checked": len(rows), "fixed": fixed}
         real = [p for p in self.positions.values() if p.track.get("broker") == "upstox"]
@@ -3928,8 +4136,12 @@ class Trader:
             except Exception:  # noqa: BLE001 - closed at the last prices seen
                 quotes = {}
             for p in list(self.positions.values()):
-                if await self.close(p, "kill switch", self.view.now(), quotes, urgent=True):
-                    n += 1
+                try:
+                    if await self.close(p, "kill switch", self.view.now(), quotes, urgent=True):
+                        n += 1
+                except Exception as exc:  # noqa: BLE001 - one position's failure must not keep the others open
+                    logger.exception("kill switch: closing %s failed", p.id)
+                    self.last_error = f"kill switch, {p.symbol}: {type(exc).__name__}: {exc}"[:300]
         left = self.stuck()
         if left:
             await self.event("risk", f"Kill switch: {len(left)} position(s) or order(s) still open at Upstox ("
@@ -3939,7 +4151,8 @@ class Trader:
 
     def stuck(self) -> List[dict]:
         """What is still open after a kill or stop: positions not closed and real limit orders not cancelled yet."""
-        out = [{"symbol": p.symbol, "trade_id": p.id, "why": p.track.get("exit_error") or "not closed yet"} for p in self.positions.values()]
+        out = [{"symbol": p.symbol, "trade_id": p.id, "why": p.track.get("exit_error") or p.track.get("close_error") or "not closed yet"}
+               for p in self.positions.values()]
         out += [{"symbol": x["label"], "order_id": oid, "why": x.get("cancel_error") or "not cancelled yet"} for oid, x in self.pending.items()]
         return out
 
@@ -4040,8 +4253,8 @@ class Trader:
                 return
             if st.filled_qty and st.avg_price:
                 await self._book_part(p, int(st.filled_qty), float(st.avg_price), "its stop order filled in part at Upstox while the backend was down", now)
-            if self.cfg.execution.protective_stop and p.instrument != "option":
-                await self._protective_stop(p)
+            if self.cfg.execution.protective_stop and p.instrument != "option" and not p.track.get("closing"):
+                await self._protective_stop(p)  # never for a position already out whose record is still to be saved (closing)
             return
         try:
             st = await brk.settle(OrderResult("open", broker_order_id=o["broker_order_id"]))
@@ -4317,6 +4530,8 @@ class Trader:
                 "partials": p.track.get("partials") or [], "scale_out": p.sd.scale_out.model_dump() if p.sd and p.sd.scale_out.enabled else None,
                 "stop_order": bool(p.track.get("stop_order")),
                 "broker": p.track.get("broker") or "paper", "exit_error": p.track.get("exit_error"),  # a real exit Upstox did not fill (yet)
+                "closing": ({"reason": p.track["closing"].get("reason"), "price": p.track["closing"].get("price"), "error": p.track.get("close_error")}
+                            if p.track.get("closing") else None),  # out, its record not saved yet (saved at the next look)
             })
         pending = [{"order_id": oid, "symbol": x["label"], "underlying": x["sym"], "strategy": x["row"].name, "side": x["side"], "qty": x["qty"],
                     "limit": x["limit"], "stop": x["stop"], "target": x["target"], "placed": x["placed"], "expires": x["expires"], "trigger": x.get("trigger"),
@@ -4346,4 +4561,5 @@ class Trader:
             "price_feed": self.view.feed_state() if hasattr(self.view, "feed_state") else None, "speed": self.speed(),
             "trading_blocked": self.gov.block(self.agent_id, self.view.now()), "caution": self.gov.caution(self.agent_id)[1],
             "reconciled": self.state.get("reconciled"), "swing": self.swing.snapshot(),
+            "settings_problems": dict(self.settings_problems),  # saved settings not usable as saved (the default is used)
         }

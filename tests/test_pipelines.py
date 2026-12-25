@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from app import config
 from app.ml_server import MlServerError
 from app.trading import engine as engine_mod
 from app.trading import pipelines as pl
@@ -133,6 +134,13 @@ def _two_symbols(monkeypatch):
     monkeypatch.setattr(pl, "DATA_SYMBOLS", ["AAA.NS", "BBBB.NS"])
 
 
+@pytest.fixture
+def auto_promote(monkeypatch):
+    """These tests are about a model taking over by itself: MODEL_AUTO_PROMOTE on. The default (off: a passing model
+    waits for the owner's approval) is tested in test_p0_engine_safety.py."""
+    monkeypatch.setattr(config, "MODEL_AUTO_PROMOTE", True)
+
+
 # --- helpers ---------------------------------------------------------------------------------------------------------------
 
 
@@ -184,7 +192,7 @@ def test_the_pooled_model_is_promoted_only_when_it_beats_the_base_rate_the_per_i
     assert not champ_bad["promote"] and champ_bad["champion_fails"]
 
 
-def test_direction_pipeline_promotes_then_retires_its_champion():
+def test_direction_pipeline_promotes_then_retires_its_champion(auto_promote):
     changed = []
 
     async def go():
@@ -227,7 +235,7 @@ def test_a_pipeline_waits_for_the_ml_server_update_and_heavy_runs_stay_out_of_ma
     assert e.value.status == 404
 
 
-def test_only_the_traders_own_models_can_be_switched_off():
+def test_only_the_traders_own_models_can_be_switched_off(auto_promote):
     async def go():
         p = _pipes()
         await p.run("direction")
@@ -263,7 +271,7 @@ def test_pipelines_are_due_after_the_close_at_their_own_interval():
 # --- market models: HMM, GARCH, Isolation Forest ---------------------------------------------------------------------------
 
 
-def test_market_models_are_promoted_kept_or_retired_on_the_held_out_sessions():
+def test_market_models_are_promoted_kept_or_retired_on_the_held_out_sessions(auto_promote):
     async def go():
         ml = PipeML()
         p = _pipes(ml)
@@ -322,7 +330,7 @@ def test_strategy_selection_needs_live_or_replay_days_to_judge_the_bandit():
 # --- live drift -----------------------------------------------------------------------------------------------------------------
 
 
-def test_the_pooled_champion_drifting_live_is_retrained_at_the_next_tick():
+def test_the_pooled_champion_drifting_live_is_retrained_at_the_next_tick(auto_promote):
     async def go():
         p = _pipes()
         await p.run("direction")
@@ -515,7 +523,7 @@ def _samples(n: int, at: float) -> list:
     return out
 
 
-def test_the_trade_outcome_challenger_is_judged_on_the_newest_trades_it_did_not_learn_from():
+def test_the_trade_outcome_challenger_is_judged_on_the_newest_trades_it_did_not_learn_from(auto_promote):
     async def go():
         ml = OutcomeML()
         m = MetaModel(ml, store.Cache())
@@ -539,7 +547,7 @@ def test_the_trade_outcome_challenger_is_judged_on_the_newest_trades_it_did_not_
     assert math.isclose(took["holdout"]["challenger_brier_same_rows"], 0.04, abs_tol=1e-4) and took["model_id"] != "outcome-2"
 
 
-def test_the_trade_outcome_holdout_never_exceeds_what_the_ml_server_scores_in_one_call():
+def test_the_trade_outcome_holdout_never_exceeds_what_the_ml_server_scores_in_one_call(auto_promote):
     # 2,500+ trades on record made the newest 20% more than the 500 the ML server takes: every check failed (422).
     async def go():
         ml = OutcomeML()

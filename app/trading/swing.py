@@ -353,8 +353,9 @@ class SwingDesk:
         if getattr(tr, "portfolio", None) is not None:
             try:
                 full = tr.gov.portfolio_room(tr.portfolio(), extra=price * qty)
-            except Exception:  # noqa: BLE001 - the portfolio view failing must not stop the swing desk's own checks
-                full = None
+            except Exception as exc:  # noqa: BLE001 - fail closed: no new swing buy while the portfolio limits cannot be checked
+                failed = getattr(tr, "_portfolio_failed", None)
+                full = failed(exc) if failed is not None else f"the portfolio limits could not be checked ({type(exc).__name__}: {exc})"
             if full:
                 await tr.event("info", f"Swing buy of {o['symbol']} skipped: no room in the portfolio limits ({full}).", o["symbol"])
                 return

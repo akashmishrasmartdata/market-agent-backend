@@ -13,9 +13,11 @@ one strategy at a time and each at most every `every_days`, so the optimiser kee
    choose: the change with the best day-by-day gain whose trades also average better (Phase 9: better days from fewer
    trades are not better trades), its 90% range clear of zero. The newest third, which chose nothing, checks that one
    change only, by the same test.
-3. A change that passes becomes the strategy's next version when auto-apply is on, the server is paper-only and no
-   paper run of a trader using the strategy is going on; otherwise it is proposed and applied by hand. One change a
-   run: the next run starts from the new rules, so changes add up one tested step at a time.
+3. A change that passes becomes the strategy's next version by itself only when the server allows it
+   (OPTIMIZER_AUTO_APPLY, config.py; off by default), the optimizer's auto-apply setting is on, the server is
+   paper-only, it is not the single strategy (SINGLE_STRATEGY) and no paper run of a trader using the strategy is going
+   on; otherwise it is proposed (kept on the run) and applied by hand (apply). One change a run: the next run starts
+   from the new rules, so changes add up one tested step at a time.
 4. After it is applied, its live and replayed trades are followed. Once it has MIN_LIVE of them, if they do reliably
    worse than the version before did (that version's own live and replayed trades, or with too few of them its
    backtest in the checking third), the previous rules are restored as the next version.
@@ -313,16 +315,27 @@ class Optimizer:
     def running(self) -> bool:
         return self.task is not None and not self.task.done()
 
-    async def settings(self) -> dict:
+    async def _own_settings(self) -> dict:
+        """The optimizer's own settings as saved (the owner's choices), before the server's switches."""
         s = await self.cache.get(SETTINGS_KEY) or {}
-        # The single strategy (ATPS): "automatic unvalidated updates: false". A change that passed the backtest and the
-        # unseen sessions is proposed; the owner applies it after paper-testing it.
-        return {"auto_apply": bool(s.get("auto_apply", True)) and not config.SINGLE_STRATEGY, "every_days": int(s.get("every_days") or DEFAULT_EVERY),
-                "days": int(s.get("days") or DEFAULT_DAYS), "paper_only": not config.LIVE_TRADING_ENABLED, "single_strategy": config.SINGLE_STRATEGY}
+        return {"auto_apply": bool(s.get("auto_apply", True)), "every_days": int(s.get("every_days") or DEFAULT_EVERY), "days": int(s.get("days") or DEFAULT_DAYS)}
+
+    async def settings(self) -> dict:
+        own = await self._own_settings()
+        # auto_apply: whether a passing change is applied by itself now. Only when the server allows it
+        # (OPTIMIZER_AUTO_APPLY, off by default) and never for the single strategy (ATPS: "automatic unvalidated updates:
+        # false"); otherwise it is proposed and the owner applies it after paper-testing it. The saved setting is kept
+        # (auto_apply_setting) and takes effect only once the server allows it (auto_apply_allowed).
+        allowed = bool(config.OPTIMIZER_AUTO_APPLY)
+        return {"auto_apply": own["auto_apply"] and allowed and not config.SINGLE_STRATEGY, "auto_apply_setting": own["auto_apply"],
+                "auto_apply_allowed": allowed, "every_days": own["every_days"], "days": own["days"], "paper_only": not config.LIVE_TRADING_ENABLED,
+                "single_strategy": config.SINGLE_STRATEGY}
 
     async def set_settings(self, **kw) -> dict:
-        cur = {k: v for k, v in (await self.settings()).items() if k not in ("paper_only", "single_strategy")}
-        cur.update({k: v for k, v in kw.items() if v is not None})
+        # From the saved settings, not the effective ones: a switch that is off on this server never overwrites the
+        # owner's saved choice.
+        cur = await self._own_settings()
+        cur.update({k: v for k, v in kw.items() if v is not None and k in cur})
         await self.cache.put(SETTINGS_KEY, cur)
         return await self.settings()
 
@@ -367,6 +380,8 @@ class Optimizer:
                 why_not = None
                 if config.SINGLE_STRATEGY:
                     why_not = "the single strategy is changed only by hand, after a paper test (no automatic updates)"
+                elif not config.OPTIMIZER_AUTO_APPLY:
+                    why_not = "automatic changes are off on this server (OPTIMIZER_AUTO_APPLY): apply it by hand after a paper test"
                 elif not st["auto_apply"]:
                     why_not = "auto-apply is off"
                 elif not st["paper_only"]:

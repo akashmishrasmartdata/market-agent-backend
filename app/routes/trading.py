@@ -25,6 +25,7 @@ from ..llm.pricing import cost_usd
 from ..security import require_api_key
 from ..trading import allocation, atps, compare, engines as engines_mod, history, lab, learning, portfolio as portfolio_mod, store
 from ..trading import markets as markets_mod
+from ..trading import risk as risk_mod
 from ..trading import strategy as strategies
 from ..trading.engine import TraderConfig
 from ..trading.governance import Breakers, Governance, Limits
@@ -119,6 +120,14 @@ def _paper_only(cfg: Optional[TraderConfig]) -> None:
         raise HTTPException(400, "Choose Paper as the broker. " + config.PAPER_ONLY_TEXT)
 
 
+def _valid_hours(cfg: Optional[TraderConfig]) -> None:
+    """The trading hours (risk.start_trading, no_new_after, square_off) are saved only as real HH:MM times inside the
+    session, in order: a bad one would otherwise be read by every look at the open positions."""
+    problems = risk_mod.hours_problems(cfg.risk) if cfg is not None else []
+    if problems:
+        raise HTTPException(400, "The trading hours were not saved: " + "; ".join(problems) + ".")
+
+
 @router.get("/agents")
 async def agents(request: Request) -> dict:
     async with db.sessions()() as s:
@@ -139,6 +148,7 @@ async def agents(request: Request) -> dict:
 @router.post("/agents", status_code=201)
 async def create_agent(body: AgentIn) -> dict:
     _paper_only(body.settings)
+    _valid_hours(body.settings)
     await store.ensure_builtins()
     async with db.sessions()() as s:
         a = db.TradingAgent(name=body.name.strip(), settings=body.settings.model_dump(mode="json"), state={})
@@ -166,6 +176,7 @@ async def agent(agent_id: str, request: Request) -> dict:
 @router.put("/agents/{agent_id}")
 async def update_agent(agent_id: str, body: AgentUpdate, request: Request) -> dict:
     _paper_only(body.settings)
+    _valid_hours(body.settings)
     async with db.sessions()() as s:
         a = await s.get(db.TradingAgent, agent_id)
         if a is None:
@@ -437,7 +448,8 @@ async def versus_start(body: VersusIn, request: Request) -> dict:
 
 
 class OptimizerSettingsIn(BaseModel):
-    auto_apply: Optional[bool] = Field(default=None, description="Apply a change that passes as the strategy's next version (paper-only server, no paper run using it)")
+    auto_apply: Optional[bool] = Field(default=None, description="Apply a change that passes as the strategy's next version (paper-only server, no paper run "
+                                       "using it). Saved, but in effect only when the server allows it (OPTIMIZER_AUTO_APPLY, off by default)")
     every_days: Optional[int] = Field(default=None, ge=1, le=60, description="Days between two runs of one strategy")
     days: Optional[int] = Field(default=None, ge=45, le=400, description="Calendar days of bars a run uses")
 
@@ -1004,6 +1016,39 @@ async def pipeline_run(key: str, request: Request) -> dict:
         _fail(exc)
     await m.gov.audit("pipeline_run", key, "run by hand")
     return {"started": key}
+
+
+@router.get("/pipelines/candidates")
+async def pipeline_candidates(request: Request) -> dict:
+    """Every model that passed its checks and waits for the owner's approval (MODEL_AUTO_PROMOTE off): per pipeline
+    and slot, the candidate, its metrics, when and why, and the champion it would replace. Nothing here is in use."""
+    m = _mgr(request)
+    return {"auto_promote": config.MODEL_AUTO_PROMOTE, "candidates": await m.pipelines.candidates()}
+
+
+async def _decide_candidate(request: Request, key: str, slot: str, body: DecisionIn, approve: bool) -> dict:
+    m = _mgr(request)
+    try:
+        out = await m.pipelines.decide(key, slot, approve, by=body.by, note=body.note)
+    except PipelineError as exc:
+        _fail(exc)
+    what = "approved: it is the champion in use from now" if approve else "rejected: the champion in use stays"
+    await m.gov.audit("model_approved" if approve else "model_rejected", key, f"the {key} candidate for {slot} {what}",
+                      {"slot": slot, "candidate": out.get("candidate"), "replaced": out.get("replaced"), "note": body.note}, actor=body.by or "owner")
+    return out
+
+
+@router.post("/pipelines/{key}/candidates/{slot}/approve")
+async def pipeline_candidate_approve(key: str, slot: str, body: DecisionIn, request: Request) -> dict:
+    """The owner approves a pending model: it becomes the slot's champion and the traders use it at once. The only way
+    a new model is put to use while MODEL_AUTO_PROMOTE is off (trade_outcome uses the slot "all")."""
+    return await _decide_candidate(request, key, slot, body, True)
+
+
+@router.post("/pipelines/{key}/candidates/{slot}/reject")
+async def pipeline_candidate_reject(key: str, slot: str, body: DecisionIn, request: Request) -> dict:
+    """The owner rejects a pending model: it is dropped and the champion in use (if any) stays."""
+    return await _decide_candidate(request, key, slot, body, False)
 
 
 class SentimentLabelIn(BaseModel):

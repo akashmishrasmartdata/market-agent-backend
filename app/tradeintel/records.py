@@ -6,12 +6,14 @@ documents, and their factors are observations from the recorded data, never prov
 
 from __future__ import annotations
 
+import copy
+
 import hashlib
 import json
 import re
 import time
 from datetime import date
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .snapshot import _num, day_of, ist
 
@@ -104,6 +106,10 @@ def leg_docs(trade_id: str, sid: str, t: dict, exit_mids: Optional[Dict[str, flo
             "expiry": t.get("expiry"), "lot_size": t.get("lot_size"), "quantity": qty, "moneyness": moneyness(l.get("type"), _num(l.get("strike")), under),
             "delta_at_entry": l.get("delta"), "iv_at_entry": l.get("iv"),
             "entry_premium": entry, "entry_mid": emid, "entry_bid": l.get("entry_bid"), "entry_ask": l.get("entry_ask"), "entry_at": l.get("entry_at"),
+            # observed times (Phase 3.1): the paper fill as seen by the trial's clock and the exchange's time of the quote it filled on;
+            # entry_at / exit_at stay the look's (logical) time the strategy's rules use
+            "entry_filled_at": l.get("filled_at"), "entry_quote_at": l.get("quote_at"),
+            "exit_decided_at": l.get("exit_decided_at"), "exit_filled_at": l.get("exit_filled_at"), "exit_quote_at": l.get("exit_quote_at"),
             "entry_slippage_rs": None if entry is None or emid is None else round(abs(entry - emid) * qty, 2),
             "exit_premium": ex, "exit_mid": xmid, "exit_at": l.get("exit_at"), "exit_reason": l.get("exit_reason"),
             "exit_slippage_rs": None if ex is None or xmid is None else round(abs(ex - xmid) * qty, 2),
@@ -132,6 +138,7 @@ def trade_doc(s, sid: str, t: dict, open_: bool, book_id: Optional[str], engine_
         exit_slip = round(sum(xs), 2) if xs else None
     stop_rs, target_rs = _num(t.get("stop_rs")), _num(t.get("target_rs"))
     m = marks or {}
+    tm = timing(t, legs, opened, closed)
     d = {
         "_id": t["id"], "v": VERSION, "trade_id": t["id"], "strategy_id": sid, "sid": sid, "strategy_name": getattr(s, "name", sid),
         "short": getattr(s, "short", None), "strategy_version": getattr(s, "version", None), "version_id": version_id(s) if s is not None else None,
@@ -163,14 +170,48 @@ def trade_doc(s, sid: str, t: dict, open_: bool, book_id: Optional[str], engine_
         "net": net, "return_pct": None if net is None or not margin else round(100.0 * net / margin, 3),
         "result": None if open_ else result_of(net, margin), "won": None if net is None else net > 0,
         "exit_reason": None if open_ else t.get("exit_reason"), "exit_kind": None if open_ else exit_kind(t.get("exit_reason"), manual),
-        "manual": manual, "incomplete": t.get("incomplete"),
+        "manual": manual, "incomplete": t.get("incomplete"), "unresolved_exit": t.get("unresolved_exit") if not open_ else None,
         "entry_slippage_rs": round(entry_slip, 2), "exit_slippage_rs": exit_slip,
         "mfe_rs": m.get("mfe"), "mae_rs": m.get("mae"), "mfe_at": m.get("mfe_at"), "mae_at": m.get("mae_at"), "marks": m.get("n"),
         "signal_id": refs.get("signal_id"), "signal_snapshot_id": refs.get("signal_snapshot_id"), "decision_snapshot_id": refs.get("decision_snapshot_id"),
         "entry_snapshot_id": refs.get("entry_snapshot_id"), "exit_decision_snapshot_id": refs.get("exit_decision_snapshot_id"),
         "exit_snapshot_id": refs.get("exit_snapshot_id"), "recorded_at": time.time(),
+        **tm,
     }
     return d
+
+
+def _obs(legs: Sequence[dict], key: str, fn) -> Optional[float]:
+    v = [_num(l.get(key)) for l in legs if (_num(l.get(key)) or 0) > 0]  # epoch times: 0 or none is unknown (a quote with no exchange time)
+    return round(fn(v), 3) if v else None
+
+
+def timing(t: dict, legs: Sequence[dict], opened: Optional[float], closed: Optional[float]) -> dict:
+    """A trade's times (Phase 3.1). Logical: entry_at / exit_at, the trial's look that opened / closed it (the strategy's
+    own timing; its rules and the books use these, unchanged). Observed, from the trial's clock at the moment: decision_at
+    (the strategy's decide() returned the signal: the signal and the decision are that one moment; the contracts and the
+    margin follow), fill_at (the last leg's paper fill), quote_at (the oldest exchange time of the quotes the legs filled
+    on), exit_decision_at (the exit rule fired), exit_fill_at, exit_quote_at. A time the trial did not record (a trade
+    from before 25 Dec 2026, a rebuilt one) falls back to the logical time and its *_source says "look"; persisted_at and
+    outcome_available_at are set when the record is written (recorder)."""
+    decided = _num(t.get("decided_at"))
+    fill = _obs(legs, "filled_at", max)
+    x_dec = _num(t.get("exit_decided_at")) if t.get("exit_decided_at") is not None else _obs(legs, "exit_decided_at", min)
+    x_fill = _obs(legs, "exit_filled_at", max)
+    return {
+        "decision_at": decided if decided is not None else opened, "decision_at_source": "observed" if decided is not None else "look",
+        "signal_observed_at": decided,
+        "fill_at": fill if fill is not None else (max((_num(l.get("entry_at")) or 0 for l in legs), default=0) or None),
+        "fill_at_source": "observed" if fill is not None else "look",
+        "quote_at": _obs(legs, "quote_at", min),
+        "exit_decision_at": None if closed is None else (x_dec if x_dec is not None else closed),
+        "exit_decision_at_source": None if closed is None else ("observed" if x_dec is not None else "look"),
+        "exit_fill_at": None if closed is None else (x_fill if x_fill is not None else closed),
+        "exit_fill_at_source": None if closed is None else ("observed" if x_fill is not None else "look"),
+        "exit_quote_at": None if closed is None else _obs(legs, "exit_quote_at", min),
+        "fill_delay_s": round(fill - decided, 3) if fill is not None and decided is not None else None,
+        "logical_entry_at": opened, "logical_exit_at": closed,
+    }
 
 
 # --- signals ---------------------------------------------------------------------------------------------------------------
@@ -203,12 +244,179 @@ def signal_doc(sig_id: str, s, sid: str, sig: dict, now: float, snap_id: Optiona
             "outcome": "pending", "attempts": 0, "trade_id": None, "rejection": None}
 
 
+# --- one opportunity (Phase 3 P0 6) ----------------------------------------------------------------------------------------
+
+EPISODE_GAP_S = 120.0  # a setup not seen for this long, or decided (traded / finally refused), is over: seen again, it is a new opportunity
+
+
+OPPORTUNITY_RULE = 2  # 2 (Phase 3.1): the reason's and the plan's numbers are not part of a setup's identity
+
+
+def _shape(x: Any) -> str:
+    """A reason or plan without its numbers: "a 5-minute close 24012.35 above the opening range" and "... 24018.10 ..."
+    are one setup seen at two looks (the price moved), not two."""
+    return re.sub(r"-?\d+(?:[.,]\d+)*", "#", json.dumps(x, sort_keys=True, default=str) if isinstance(x, (dict, list)) else str(x))
+
+
+def opportunity_base(s, sid: str, book: str, day: str, st_before: dict, sig: dict) -> str:
+    """What makes two sightings the same setup: the strategy and its rules version, the paper book, the day, the
+    book's trades before it, the direction, the expiry rule, the legs (or the chain-picking rule), and the reason and
+    plan as the strategy writes them WITHOUT their numbers (Phase 3.1: the numbers are the look's prices, the close or
+    the level reached, and moved at every look, so one setup seen for three minutes counted as three opportunities; the
+    strategies' signals carry no trigger id of their own and their rules are not changed to add one). Two sightings
+    with the same base are one opportunity only while it is continuously seen (Episodes: within EPISODE_GAP_S, not
+    decided yet): the same setup later in the day, or after a trade, is a new one. Each sighting's own words are kept
+    on the record (why, last_why)."""
+    legs = sig.get("legs") or []
+    spec = json.dumps(legs, sort_keys=True, default=str) if legs else ("pick" if sig.get("pick") else "")
+    return "|".join([sid, str(version_id(s) if s is not None else ""), str(book), day, str(st_before.get("trades", 0)), str(sig.get("dir")),
+                     str(sig.get("expiry", "nearest")), spec, _shape(sig.get("why")), _shape(sig.get("plan"))])
+
+
+class Episodes:
+    """Each setup's current opportunity: a sighting within EPISODE_GAP_S of the last one, before the opportunity was
+    decided, is a retry of it; otherwise a new opportunity starts (its id has its first sighting's time, so a later one
+    never takes an earlier one's id, after a restart neither)."""
+
+    def __init__(self) -> None:
+        self.by: Dict[str, dict] = {}
+
+    def current(self, base: str, now: float) -> Optional[str]:
+        ep = self.by.get(base)
+        if ep and not ep["ended"] and now - ep["last_at"] <= EPISODE_GAP_S:
+            return ep["key"]
+        return None
+
+    def start(self, base: str, key: str, now: float) -> Optional[dict]:
+        prev = self.by.get(base)
+        self.by[base] = {"key": key, "first_at": now, "last_at": now, "ended": False}
+        return prev
+
+    def seen(self, base: Optional[str], now: float) -> None:
+        if base in self.by:
+            self.by[base]["last_at"] = now
+
+    def end(self, base: Optional[str]) -> None:
+        if base in self.by:
+            self.by[base]["ended"] = True
+
+    def resume(self, base: str, key: str, last_at: float) -> bool:
+        """After a restart: an opportunity recorded open by an earlier run (its last write within EPISODE_GAP_S) is
+        continued under its id, unless this run already started one for the setup."""
+        if base in self.by:
+            return False
+        self.by[base] = {"key": key, "first_at": last_at, "last_at": last_at, "ended": False}
+        return True
+
+
 def rejected_doc(sig: dict, why: str, final: bool, now: float) -> dict:
     return {"_id": sig["_id"], "v": VERSION, "signal_id": sig["_id"], "sid": sig["sid"], "strategy_name": sig.get("strategy_name"), "day": sig["day"],
             "at": sig["at"], "rejected_at": now, "time": sig.get("time"), "why_signalled": sig.get("why"), "reason": why, "final": final,
             "flags": flags_of(why), "snapshot_id": sig.get("snapshot_id"), "fut_ltp": sig.get("fut_ltp"), "attempts": sig.get("attempts"),
+            "occurrence": sig.get("occurrence"), "book_id": sig.get("book_id"), "version_id": sig.get("version_id"),
+            "strategy_version": sig.get("strategy_version"), "opportunity_id": sig.get("opportunity_id"),
             "subsequent": None, "hypothetical": {"status": "not computed", "why": "a rejected signal's would-be P&L needs its legs' premium path; kept "
                                                                                   "apart from the paper P&L when computed"}}
+
+
+TRADED = ("traded", "traded (hypothetical)")
+FIRST_SEEN = ("at", "time", "weekday", "snapshot_id", "event_snapshot_id", "fut_ltp")
+# a signal's state, in the only order it can move (Phase 3.1): PENDING -> RETRYING -> REJECTED | TRADED | LAPSED.
+# A final state is never moved back by an older or replayed event (a retry written late, a WAL replayed).
+STATE_FIELDS = ("outcome", "rejection", "rejected_at", "final", "reason", "flags", "ended", "ended_at", "trade_id", "traded_at", "later")
+
+
+def signal_state(d: Optional[dict]) -> Tuple[int, str]:
+    """(rank, state) of a signal or rejected-signal record: 0 pending, 1 retrying, 2 rejected / lapsed / settled at the
+    day's close, 3 traded."""
+    if not d:
+        return -1, "none"
+    if d.get("outcome") in TRADED or d.get("later") == "traded":
+        return 3, "traded"
+    if d.get("ended") == "lapsed":
+        return 2, "lapsed"
+    if str(d.get("outcome") or "").startswith("not entered") or d.get("outcome") == "not resolved":
+        return 2, "day_closed"  # still open at the day's close: settled then (Recorder.close_day)
+    if d.get("outcome") == "rejected" or d.get("final") is True:
+        return 2, "rejected"
+    if d.get("outcome") == "retrying" or d.get("final") is False:
+        return 1, "retrying"
+    return 0, "pending"
+
+
+def signal_merged(doc: dict, cur: Optional[dict]) -> dict:
+    """A signal (or rejected signal) record over the one already written for the same signal: its attempts are added
+    per sighting (attempts_by_run: one run's sighting -> its attempts, so the same write twice counts once and a
+    restart adds, never resets), the first sighting's time and snapshot stay. Its state moves only forward
+    (signal_state): an event of a lower state, or an older revision of the same state, never replaces the stored
+    state (a REJECTED signal never goes back to RETRYING, a traded one stays traded, two final states never flip);
+    `_srev` is the revision of the state kept."""
+    occ = doc.get("occurrence") or "unknown"
+    if not cur:
+        return {**doc, "attempts_by_run": {occ: doc.get("attempts") or 0}, "occurrences": 1, "_srev": doc.get("_rev")}
+    by = dict(cur.get("attempts_by_run") or {})
+    if not by and cur.get("attempts"):
+        by["before"] = cur["attempts"]  # written before attempts_by_run
+    by[occ] = max(by.get(occ, 0), doc.get("attempts") or 0)
+    out = {**doc, "attempts_by_run": by, "attempts": sum(by.values()), "occurrences": len(by)}
+    if cur.get("at") is not None and (doc.get("at") is None or cur["at"] <= doc["at"]):
+        for k in FIRST_SEEN:
+            if cur.get(k) is not None:
+                out[k] = cur[k]
+    (rd, sd), (rc, sc) = signal_state(doc), signal_state(cur)
+    cur_rev = cur.get("_srev", cur.get("_rev"))
+    older = doc.get("_rev") is not None and cur_rev is not None and doc["_rev"] < cur_rev
+    if rc > rd or (rc == rd and (older or (rc >= 2 and sc != sd))):
+        for k in STATE_FIELDS:  # the stored state stays, whole
+            if k in cur:
+                out[k] = cur[k]
+            else:
+                out.pop(k, None)
+        out["_srev"] = cur_rev
+        out["state_kept"] = {"stored": sc, "ignored": sd, "older": older}
+    else:
+        out["_srev"] = doc.get("_rev")
+        out.pop("state_kept", None)
+    if cur.get("last_at") is not None and (out.get("last_at") is None or cur["last_at"] > out["last_at"]):
+        out["last_at"] = cur["last_at"]
+    for k in ("later", "trade_id", "traded_at", "subsequent"):
+        if out.get(k) is None and cur.get(k) is not None:
+            out[k] = cur[k]
+    return out
+
+
+def _frev_key(path: str) -> str:
+    return path.replace(".", "|").replace("$", "_")  # MongoDB field names: no dots in a key of _frev
+
+
+def fields_merged(cur: Optional[dict], _id: str, fields: dict, rev: Optional[int]) -> Optional[dict]:
+    """A merge of some fields ("a.b" sets a nested one) over the stored record, each field kept with the revision of its
+    last write (_frev): an older write of a field (a retry written late, a WAL replayed) never replaces a newer one,
+    and a merge from before revisions existed (rev None) sets only a field never written with one. None: nothing to
+    change."""
+    out = copy.deepcopy(cur) if cur else {"_id": _id}
+    frev = dict(out.get("_frev") or {})
+    changed = False
+    for k, v in fields.items():
+        fk = _frev_key(k)
+        have = frev.get(fk)
+        if have is not None and (rev is None or int(rev) < int(have)):
+            continue
+        node = out
+        parts = k.split(".")
+        for p_ in parts[:-1]:
+            if not isinstance(node.get(p_), dict):
+                node[p_] = {}
+            node = node[p_]
+        if node.get(parts[-1]) != v or have is None:
+            node[parts[-1]] = copy.deepcopy(v)
+            changed = True
+        if rev is not None:
+            frev[fk] = int(rev)
+    if not changed:
+        return None
+    out["_frev"] = frev
+    return out
 
 
 def subsequent_move(rows: List[list], at: float, ref: Optional[float]) -> Optional[dict]:
@@ -342,3 +550,105 @@ def day_metrics(day: str, sid: str, s, trades: List[dict], signals: int, rejecte
             "profit_factor": round(sum(wins) / -sum(losses), 3) if losses else None, "avg_win": round(sum(wins) / len(wins), 2) if wins else None,
             "avg_loss": round(sum(losses) / len(losses), 2) if losses else None, "max_drawdown_rs": round(dd, 2), "signals": signals, "rejected": rejected,
             "skipped": (state or {}).get("skipped"), "blocked": (state or {}).get("blocked"), "close_snapshot_id": close_snap_id, "recorded_at": time.time()}
+
+
+# --- the day's evaluations, availability and book check (Phase 3 D) -------------------------------------------------
+
+
+def eval_totals(docs: List[dict]) -> dict:
+    """strategy_evaluations (kind evaluations) of one strategy and day, every run added up: looks, signals and
+    executions apart (Phase 3.1), each look status's count, what came of the signals (outcomes), the most frequent
+    reasons, and how many changes were kept. A run recorded before 3.1 (format 1) counted each signal's outcome as a
+    second look: its looks are corrected (each signal had exactly one outcome in its look) and its outcomes by status
+    are not known apart from its look statuses (outcomes_unknown_runs)."""
+    looks, counts, reasons, changes, dropped = 0, {}, {}, 0, 0
+    signals = executions = old_runs = 0
+    outcomes: Dict[str, int] = {}
+    for d in docs:
+        for part in (d.get("runs") or {}).values():
+            c = part.get("counts") or {}
+            sig = int(part.get("signals") if part.get("signals") is not None else c.get("SIGNAL_GENERATED") or 0)
+            if part.get("format") == 2:
+                looks += int(part.get("looks") or 0)
+                executions += int(part.get("executions") or 0)
+                for k, v in (part.get("outcomes") or {}).items():
+                    outcomes[k] = outcomes.get(k, 0) + int(v)
+            else:  # format 1: looks and counts held the outcomes too
+                old_runs += 1
+                looks += max(0, int(part.get("looks") or 0) - sig)
+                executions += int(c.get("TRADE_EXECUTED") or 0)
+            signals += sig
+            for k, v in c.items():
+                counts[k] = counts.get(k, 0) + int(v)
+            for k, v in (part.get("reasons") or {}).items():
+                reasons[k] = reasons.get(k, 0) + int(v)
+            changes += len(part.get("changes") or [])
+            dropped += int(part.get("changes_dropped") or 0)
+    top = sorted(reasons.items(), key=lambda kv: -kv[1])[:10]
+    return {"looks": looks, "signals": signals, "executions": executions, "outcomes": outcomes, "counts": counts,
+            "top_reasons": [{"reason": k, "looks": v} for k, v in top], "changes_kept": changes, "changes_not_kept": dropped,
+            "runs": sum(len(d.get("runs") or {}) for d in docs), "outcomes_unknown_runs": old_runs}
+
+
+SESSION_MINUTES = 375  # 09:15-15:30
+
+
+def avail_totals(docs: List[dict], session_minutes: Optional[int] = None) -> dict:
+    """strategy_evaluations (kind availability) of one strategy and day: minutes switched on / off, as sampled once a
+    minute by the recorder (every run added up). session_minutes (the session's minutes so far): the minutes nobody
+    sampled are unobserved (the recorder down or not holding the lease): never counted as on, off or no-trade time.
+    Records since 3.1 are one a strategy version and book (version_id, book_id); by_book splits them."""
+    on = off = 0
+    first = last = None
+    switches: List[dict] = []
+    books: Dict[str, dict] = {}
+    for d in docs:
+        bk = f"{d.get('version_id') or '?'}|{d.get('book_id') or '?'}"
+        b = books.setdefault(bk, {"version_id": d.get("version_id"), "book_id": d.get("book_id"), "minutes_on": 0, "minutes_off": 0})
+        for part in (d.get("runs") or {}).values():
+            b["minutes_on"] += int(part.get("minutes_on") or 0)
+            b["minutes_off"] += int(part.get("minutes_off") or 0)
+        for part in (d.get("runs") or {}).values():
+            on += int(part.get("minutes_on") or 0)
+            off += int(part.get("minutes_off") or 0)
+            if part.get("first_on_at") is not None:
+                first = part["first_on_at"] if first is None else min(first, part["first_on_at"])
+            if part.get("last_on_at") is not None:
+                last = part["last_on_at"] if last is None else max(last, part["last_on_at"])
+            switches += part.get("switches") or []
+    sampled = on + off  # each sampled minute is under one version and book (a book reset that day: its minutes under each)
+    return {"minutes_on": on, "minutes_off": off, "minutes_sampled": on + off, "first_on_at": first, "last_on_at": last,
+            "minutes_unobserved": max(0, session_minutes - sampled) if session_minutes is not None else None, "session_minutes": session_minutes,
+            "by_book": sorted(books.values(), key=lambda b: (str(b["version_id"]), str(b["book_id"]))),
+            "switches": sorted(switches, key=lambda x: x.get("at") or 0)[:100], "basis": "sampled once a minute by the recorder"}
+
+
+def by_book(trades: List[dict]) -> Dict[str, dict]:
+    """One strategy's closed trades of a day by paper book and rules version (a book reset the same day is apart)."""
+    out: Dict[str, dict] = {}
+    for t in trades:
+        if t.get("open") or t.get("net") is None:
+            continue
+        ver = t.get("version_id") or t.get("strategy_version")
+        k = f"{t.get('book_id') or t.get('sid')}|{ver if ver is not None else '?'}"
+        b = out.setdefault(k, {"book_id": t.get("book_id"), "version_id": t.get("version_id"), "strategy_version": t.get("strategy_version"),
+                               "trades": 0, "wins": 0, "net": 0.0})
+        b["trades"] += 1
+        b["wins"] += 1 if t["net"] > 0 else 0
+        b["net"] = round(b["net"] + t["net"], 2)
+    return out
+
+
+def reconcile_book(book_trades: List[dict], recorded: List[dict], book_id: Optional[str]) -> dict:
+    """The day's closed trades in the trial's book against those recorded for it (ids and net P&L)."""
+    mine = [t for t in recorded if not t.get("open") and (book_id is None or t.get("book_id") in (book_id, None))]
+    ids_b = {t["id"] for t in book_trades}
+    ids_r = {t["_id"] for t in mine}
+    net_b = round(sum(float(t.get("net") or 0) for t in book_trades), 2)
+    net_r = round(sum(float(t.get("net") or 0) for t in mine if t["_id"] in ids_b), 2)
+    missing = sorted(ids_b - ids_r)
+    extra = sorted(ids_r - ids_b)
+    ok = not missing and abs(net_b - net_r) < 0.01
+    return {"ok": ok, "book_id": book_id, "book_trades": len(ids_b), "recorded_trades": len(ids_r), "book_net": net_b, "recorded_net_of_book_trades": net_r,
+            "missing_in_records": missing[:20], "recorded_not_in_book": extra[:20],
+            "note": None if ok else "the trial's book is the source of truth: reconcile rebuilds a missing trade from it"}

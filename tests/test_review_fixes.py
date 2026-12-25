@@ -93,7 +93,7 @@ def test_an_entry_that_would_break_the_portfolio_limits_is_not_sent():
         tr = _trader(sid=sid)
         await tr.load()
         tr.gov.s.limits.max_exposure_all_pct = 1.0  # ₹10,000 across all traders
-        tr.portfolio = lambda: [{"capital": 1e6, "open": 0, "exposure": 9_000.0}]  # another trader already holds ₹9,000
+        tr.portfolio = lambda: [{"capital": 1e6, "day_pnl": 0.0, "open": 0, "exposure": 9_000.0}]  # another trader already holds ₹9,000
         await replay_day(tr, tr.view)
         async with db.sessions()() as s:
             events = (await s.execute(select(db.TradingEvent.message).where(db.TradingEvent.kind == "reject"))).scalars().all()
@@ -117,7 +117,7 @@ def test_an_entry_on_its_way_holds_its_room_until_it_is_on_the_book():
         tr = box["tr"] = _trader(sid=sid)
         await tr.load()
         tr._broker = Spy(tr.cfg.risk.slippage_bps)
-        tr.portfolio = lambda: [{"capital": 1e6, "open": len(tr.positions), "exposure": 0.0}]
+        tr.portfolio = lambda: [{"capital": 1e6, "day_pnl": 0.0, "open": len(tr.positions), "exposure": 0.0}]
         await replay_day(tr, tr.view)
         return tr
 

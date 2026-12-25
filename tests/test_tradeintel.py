@@ -28,7 +28,8 @@ from .conftest import KEY, run
 from .test_opt_trial import DAY, F0, FakeFeed, LeaseCache, daily_rows, ep, history, session
 
 SID = "opt-straddle-920-sl25"  # sells the ATM straddle at 09:20, out by 15:15
-ID = f"{SID}:{DAY.isoformat()}:1"
+UID = "t0book"  # the test book's uid (pinned): a trade's id is sid:day:n:uid (opt_trial.trade_id)
+ID = f"{SID}:{DAY.isoformat()}:1:{UID}"
 
 
 class IntelFeed(FakeFeed):
@@ -109,6 +110,9 @@ def setup(store=None, cache=None, sentiment=None, settings=None, intel=True, dep
         rec.trial = tr
     if switch:
         asyncio.run(tr.set_on(SID, True, now=feed.now))
+        tr.books[SID]["uid"] = UID
+        tr._dirty.add(SID)
+        asyncio.run(tr.save())  # the trial reads its books again from the cache when it takes its lease
     return feed, tr, rec, store
 
 
@@ -196,7 +200,7 @@ def test_a_trade_is_recorded_with_its_signal_legs_events_marks_exit_and_analysis
     assert t["result"] == R.result_of(bt["net"], bt["margin"]) and t["exit_kind"] == "time" and t["exit_time"].startswith("15:15")
     assert t["legs_n"] == 2 and sorted(t["structure"].split(" + ")) == sorted(f"SELL {l['type'].upper()} {l['strike']}" for l in bt["legs"])
     assert t["strategy_name"] == tr.strats[SID].name and t["verified"] == tr.strats[SID].verified and t["version_id"].startswith(f"{SID}:v")
-    assert t["book_id"] == f"{SID}:{tr.books[SID]['started_day']}" and t["engine_version"] == O.VERSION
+    assert t["book_id"] == f"{SID}:{tr.books[SID]['started_day']}:{UID}" and t["engine_version"] == O.VERSION
     assert t["days_to_expiry"] == 6 and t["weekday"] == "Wednesday" and t["capital_used"] == bt["margin"]
     assert t["return_pct"] == pytest.approx(100 * bt["net"] / bt["margin"], abs=0.001)
     assert t["mfe_rs"] >= t["net"] >= t["mae_rs"] and t["marks"] > 300
@@ -474,35 +478,43 @@ class Unreachable(MemoryStore):
         super()._w(name)
 
 
-def test_a_stop_while_the_database_is_down_spools_the_queue_and_the_next_start_writes_it_once(tmp_path):
+def test_a_stop_while_the_database_is_down_keeps_the_queue_in_the_wal_and_the_next_start_writes_it_once(tmp_path):
+    from app.tradeintel import durable as D
+
     st, cache = Unreachable(), LeaseCache()
     feed, tr, rec, _ = setup(store=st, cache=cache, settings=cfg(spool_dir=str(tmp_path)))
     run_both(tr, rec, feed, (9, 14, 0), (9, 16, 0))
     st.down = True
     run_both(tr, rec, feed, (9, 16, 5), (9, 30, 0))
     assert ID not in st.d["strategy_trade_history"] and tr.books[SID]["position"] is not None
-    asyncio.run(rec.stop())  # a deploy while the database is down: the queue (with the minute of marks so far and the outage's row) is spooled
+    asyncio.run(rec.stop())  # a deploy while the database is down: the queue (the minute of marks so far and the outage's row) stays in the log
     queued = len(rec._q)
-    files = list(tmp_path.glob("*.jsonl"))
-    assert queued > 0 and len(files) == 1 and sum(1 for _ in open(files[0])) == queued
+    left, _ = D.read_run(str(tmp_path / rec.owner))
+    assert queued > 0 and len(left) == queued and (tmp_path / rec.owner / "closed").exists()
     st.down = False
     rec2 = Recorder(feed, st, cache, tr, FakeSentiment(), FakeYahoo(feed), cfg(spool_dir=str(tmp_path)))
     tr.intel = rec2
     asyncio.run(rec2.recover(ep(DAY, 9, 30, 5)))
-    assert rec2.status["from_spool"] == queued and not list(tmp_path.glob("*.jsonl*"))
+    # the claimed log is gone only once its records are in the new run's own log (a crash now loses nothing)
+    assert rec2.status["from_spool"] == queued and sorted(p.name for p in tmp_path.iterdir()) == [rec2.owner]
+    assert rec2.wal.sync() and len(D.read_run(str(tmp_path / rec2.owner))[0]) == queued + 1  # and the recovery's own row
     run_both(tr, rec2, feed, (9, 30, 5), (9, 40, 0))
+    assert rec2.wal.sync() and D.read_run(str(tmp_path / rec2.owner))[0] == []  # written and acked
     t = st.d["strategy_trade_history"][ID]
     assert t["open"] is True and t["signal_id"] and not t.get("rebuilt")
     assert t["entry_snapshot_id"] is None and t["market_complete"] is False  # no snapshot could be written at the entry: said, not made up
     dq = st.d["data_quality_events"].values()
     assert [x for x in dq if x["kind"] == "spool_recovered"] and [x for x in dq if x["kind"] == "gap"] and [x for x in dq if x["kind"] == "db_outage"]
     before = {c: len(v) for c, v in st.d.items()}
-    rec2.spool.owner = "replay"
-    rec2.spool.save([("put", "strategy_trade_history", dict(t), 0)])  # the same record again (a spool read twice)
+    replay = D.WAL(str(tmp_path), "ti-replay")  # the same record again (a log read twice)
+    replay.append(1, "ti-replay:1", 1.0, ("put", "strategy_trade_history", dict(t), 0))
+    assert replay.close(clean=True)
     rec3 = Recorder(feed, st, cache, tr, FakeSentiment(), FakeYahoo(feed), cfg(spool_dir=str(tmp_path)))
     asyncio.run(rec3.recover(ep(DAY, 9, 40, 5)))
     asyncio.run(rec3.flush(ep(DAY, 9, 40, 5)))
     assert len(st.d["strategy_trade_history"]) == before["strategy_trade_history"] == 1  # one record, not two
+    for r in (rec2, rec3):
+        r.wal.close()
 
 
 def test_a_crash_on_a_new_disk_rebuilds_the_trade_from_the_book_and_says_what_was_lost():
@@ -559,7 +571,7 @@ def test_a_refused_critical_record_is_kept_whole_in_its_write_failed_row():
 def _row(i: int, day: str, net: float, regime: str, vix: float, at: float = 0.0) -> dict:
     return {"trade_id": f"t{i}", "sid": "s", "strategy_name": "S", "day": day, "open": False, "net": net, "result": "WIN" if net > 25 else "LOSS",
             "return_pct": net / 1000, "entry_at": at, "entry_time": "09:20:00", "weekday": "Monday", "days_to_expiry": 3,
-            "m_snapshot_id": f"m{i}", "m_at": at - 30, "m_regime": regime, "m_vix": vix}
+            "m_snapshot_id": f"m{i}", "m_at": at - 30, "m_available_at": at - 25, "m_regime": regime, "m_vix": vix}
 
 
 def test_results_by_market_condition_show_counts_and_draw_no_conclusion_from_few():
@@ -575,9 +587,10 @@ def test_results_by_market_condition_show_counts_and_draw_no_conclusion_from_few
 def test_the_dataset_is_point_in_time_split_by_day_with_an_embargo_and_says_insufficient_data():
     rows = [_row(i, f"2026-12-{1 + i // 2:02d}", 50.0, "sideways", 14.0, at=1e9 + i * 86400 / 2) for i in range(40)]
     rows[5]["m_at"] = rows[5]["entry_at"] + 60  # its snapshot after its entry: left out
+    rows[5]["m_available_at"] = rows[5]["entry_at"] + 61
     rows[7]["m_snapshot_id"] = None
     ds = A.dataset(rows, 0.6, 0.2, 1)
-    assert ds["left_out"] == {"snapshot_after_entry": ["t5"], "no_snapshot": ["t7"]}
+    assert ds["left_out"] == {"snapshot_after_decision": ["t5"], "no_snapshot": ["t7"], "pit_unverified_v1": [], "not_normal": []}
     sp = ds["splits"]
     assert sp["train"]["to"] < sp["valid"]["from"] and sp["valid"]["to"] < sp["test"]["from"] and len(ds["embargoed_days"]) == 2
     assert {r["split"] for r in ds["rows"]} == {"train", "valid", "test"} and all("y_net" in r and "m_vix" in r for r in ds["rows"])
@@ -665,7 +678,10 @@ def test_the_research_routes(client, day):
     assert "never a feature" in fe["retrospective"]
     rk = client.get(f"/v1/tradeintel/ranking{q}&period=day", headers=KEY).json()
     assert rk["status"] == "PRELIMINARY" and rk["periods"][0]["period"] == d and not rk["periods"][0]["ranked"]  # 1 trade: under the gate
-    assert any(x["sid"] == SID and x["trades"] == 1 for x in rk["periods"][0]["not_ranked"])
+    assert any(x["sid"] == f"{SID}|{t['version_id']}" and x["trades"] == 1 for x in rk["periods"][0]["not_ranked"])  # by rules version
+    rk_s = client.get(f"/v1/tradeintel/ranking{q}&period=day&by=strategy", headers=KEY).json()
+    assert any(x["sid"] == SID and x["trades"] == 1 for x in rk_s["periods"][0]["not_ranked"]) and rk_s["by"] == "strategy"
+    assert client.get(f"/v1/tradeintel/ranking{q}&by=nope", headers=KEY).status_code == 400
     assert client.get(f"/v1/tradeintel/ranking{q}&weights=nope:1", headers=KEY).status_code == 400
     assert client.get(f"/v1/tradeintel/ranking{q}&period=year", headers=KEY).status_code == 400
     rd = client.get("/v1/tradeintel/ml/readiness", headers=KEY).json()
@@ -724,6 +740,9 @@ def test_the_records_on_mongodb():
             # a short session recorded on MongoDB, read back as the API reads it
             feed, tr, rec, _ = setup(store=st, switch=False)
             await tr.set_on(SID, True, now=feed.now)
+            tr.books[SID]["uid"] = UID
+            tr._dirty.add(SID)
+            await tr.save()
             for i in range(0, 8 * 60, 5):
                 feed.now = ep(DAY, 9, 15, 5) + i
                 await tr.tick(feed.now)
@@ -753,6 +772,11 @@ def _shadow_day(paper_sids, shadow_sids):
             await O.set_mode(tr, sh, sid, "paper", now=feed.now)
         for sid in shadow_sids:
             await O.set_mode(tr, sh, sid, "shadow", now=feed.now)
+        for trial in (tr, sh):  # the books' uids pinned (a trade's id carries its book's uid): the two days compare
+            for b in trial.books.values():
+                b["uid"] = UID
+            trial._dirty.update(trial.books)
+            await trial.save()
         t, end = ep(DAY, 9, 4, 0), ep(DAY, 15, 33, 0)
         while t <= end:
             feed.now = t
