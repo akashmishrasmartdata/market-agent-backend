@@ -56,6 +56,16 @@ def run(coro):
     return asyncio.run(wrapped())
 
 
+def confirmed(r: dict, at=None) -> dict:
+    """A fixture trade row whose outcome is one version confirmed in the database (Phase 3.2: a strict dataset leaves
+    out a row whose outcome availability is not confirmed). at: when it was confirmed (default: the row's
+    outcome_available_at, its exit, or a minute after its entry)."""
+    av = at if at is not None else (r.get("outcome_available_at") or r.get("exit_at") or ((r.get("entry_at") or 0) + 60))
+    r["outcome_versions"] = {"1": {"v": 1, "net": r.get("net"), "exit_at": r.get("exit_at"), "available_at": av, "written_at": av,
+                                   **{k: r.get(k) for k in ("manual", "unresolved_exit", "incomplete")}, "rebuilt": bool(r.get("rebuilt"))}}
+    return r
+
+
 async def _drop_all() -> None:
     await db.mongo().drop_all()
     await db.dispose()

@@ -1315,7 +1315,9 @@ class Recorder:
         w["spilled"] = self._spill_n
         self.status["wal"] = w
         w["claims_kept"] = len(self._held_claims)
-        bad = not w.get("on") or w.get("failed_since") is not None or bool(w.get("held"))
+        # a line held only while the writer thread takes it is not a failure (Phase 3.2: under load that moment made a
+        # false wal_unavailable row, and the day's sessions downtime); lines the disk refused set failed_since
+        bad = not w.get("on") or w.get("failed_since") is not None or bool(w.get("missing"))
         if bad and not self._wal_down_said:
             self._wal_down_said = True
             self._push("put", "data_quality_events", {"_id": f"dq:wal_unavailable:{self.owner}:{int(now)}", "day": S.day_of(now), "at": now,

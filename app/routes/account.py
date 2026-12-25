@@ -11,6 +11,7 @@ The owner's real Upstox account and the dashboard's Demo / Real switch (app/upst
   GET    /v1/account/summary            (admin) funds, holdings, positions
   GET    /v1/account/orders | trades    (admin) today's order book / executed trades
   GET    /v1/account/history            (admin) ?start&end&segment: earlier trades
+  GET    /v1/account/analysis           (admin) ?start&end&segment&filters&fresh: earlier trades matched and analysed
   POST   /v1/account/orders             (admin, Real account) a real order placed by hand (NSE / BSE shares and ETFs)
   PUT    /v1/account/orders/{id}        (admin, Real account) change a working order
   DELETE /v1/account/orders/{id}        (admin) cancel a working order (also on Demo: it only lowers risk)
@@ -29,7 +30,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from .. import config, upstox_account
+from .. import config, trade_analysis, upstox_account
 from ..security import current_principal, require_api_key
 from ..sessions import Principal
 from ..trading.broker import BrokerError, OrderRequest, UpstoxBroker
@@ -188,6 +189,7 @@ async def callback(request: Request, code: str = "", state: str = "", error: str
 @router.delete("/upstox", status_code=204, response_class=Response)
 async def disconnect(request: Request, who: Principal = Depends(owner)) -> Response:
     await upstox_account.disconnect()
+    trade_analysis.forget()  # the account's trades are not kept after signing out
     m = request.app.state.trading
     await m.ready()
     await m.gov.audit("upstox_disconnected", None, "Upstox signed out here" + (" (the dashboard stays on Real, but nothing reaches Upstox until you connect again)" if m.gov.s.account_mode == "real" else ""),
@@ -235,6 +237,27 @@ async def history(start: Optional[date] = None, end: Optional[date] = None, segm
         return {"trades": await Account().history(start, end, segment), "start": start.isoformat(), "end": end.isoformat(), "segment": segment}
     except AccountError as exc:
         raise _fail(exc) from exc
+
+
+@router.get("/analysis")
+async def analysis(start: Optional[date] = None, end: Optional[date] = None, segment: Literal["ALL", "EQ", "FO", "COM", "CD"] = "ALL",
+                   underlying: str = "", kind: str = "", expiry: str = "", direction: str = "", holding: str = "", result: str = "",
+                   fresh: bool = False, who: Principal = Depends(owner)) -> dict:
+    """Earlier trades analysed (app/trade_analysis.py): closed trades with their P&L, by day / month / underlying / kind /
+    weekday / days to expiry / holding, Upstox's P&L statement and charges. The filters narrow everything but the
+    statement and the charges, which are for the whole range."""
+    today = trade_analysis.today_ist()
+    end = end or today
+    start = start or end - timedelta(days=364)
+    if start > end:
+        raise HTTPException(400, "The start date is after the end date.")
+    if (end - start).days > 3 * 366:
+        raise HTTPException(400, "Upstox keeps the last three financial years: ask for three years at most.")
+    try:
+        data = await trade_analysis.load(start, end, segment, fresh)
+    except AccountError as exc:
+        raise _fail(exc) from exc
+    return trade_analysis.build(data, trade_analysis.Filters.parse(underlying, kind, expiry, direction, holding, result), today)
 
 
 # --- orders by hand ------------------------------------------------------------------------------------------------------

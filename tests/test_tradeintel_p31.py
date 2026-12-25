@@ -354,7 +354,7 @@ def test_extremes_written_while_a_trade_is_merged_are_never_lost():
 from app.tradeintel import analytics as A, archive as AR  # noqa: E402
 from app.tradeintel.store import MISSING, MongoStore  # noqa: E402
 
-from .conftest import run  # noqa: E402
+from .conftest import confirmed, run  # noqa: E402
 
 
 def _pos(**kw) -> dict:
@@ -414,7 +414,7 @@ def _row(tid: str, day: str, dec: float, exit_: float, avail, net: float = 100.0
          "m_available_at": dec - 5, "m_at": dec - 10, "fill_at": dec + 1.5, "quote_at": dec - 0.5, "fill_at_source": "observed", "fill_delay_s": 1.5,
          "f_fill_delay_s": 1.5, "f_quote_age_s": 2.0, "f_entry_slippage_rs": 12.0}
     r.update(kw)
-    return r
+    return confirmed(r, avail) if avail is not None else r  # Phase 3.2: its outcome a version confirmed at avail (None: a record from before)
 
 
 def _ds(rows, **kw):
@@ -943,6 +943,8 @@ def test_a_version_s_risk_adjusted_return_uses_only_that_version_s_own_sessions(
     from .conftest import KEY
 
     st = MemoryStore()
+    # Phase 3.2: a session counts as a 0 only when it was watched with its data (its looks and availability recorded)
+    _watched = {"evaluations": {"looks": 375, "counts": {"NO_SIGNAL": 375}}, "availability": {"minutes_on": 375, "minutes_unobserved": 0}}
     days1 = [f"2026-11-{d:02d}" for d in (2, 3, 4, 5, 6, 9)]
     days2 = [f"2026-11-{d:02d}" for d in (10, 11, 12, 13, 16, 17, 18, 19, 20, 23)]
     for i, d in enumerate(days1[:5]):
@@ -950,11 +952,11 @@ def test_a_version_s_risk_adjusted_return_uses_only_that_version_s_own_sessions(
     for d in days1:
         run(st.put("strategy_evaluations", {"_id": f"av:s:{d}:1", "kind": "availability", "sid": "s", "day": d, "version_id": "v1", "book_id": "b1",
                                             "runs": {"r": {"minutes_on": 375, "minutes_off": 0}}}))
-        run(st.put("daily_strategy_metrics", {"_id": f"{d}:s", "day": d, "sid": "s", "on": True, "version_id": "v1"}))
+        run(st.put("daily_strategy_metrics", {"_id": f"{d}:s", "day": d, "sid": "s", "on": True, "version_id": "v1", **_watched}))
     for d in days2:  # the next version's sessions (switched on, its own trades or none)
         run(st.put("strategy_evaluations", {"_id": f"av:s:{d}:2", "kind": "availability", "sid": "s", "day": d, "version_id": "v2", "book_id": "b1",
                                             "runs": {"r": {"minutes_on": 375, "minutes_off": 0}}}))
-        run(st.put("daily_strategy_metrics", {"_id": f"{d}:s", "day": d, "sid": "s", "on": True, "version_id": "v2"}))
+        run(st.put("daily_strategy_metrics", {"_id": f"{d}:s", "day": d, "sid": "s", "on": True, "version_id": "v2", **_watched}))
     app = create_app()
     app.state.trade_intel_store = st
     with TestClient(app) as c:
@@ -963,4 +965,4 @@ def test_a_version_s_risk_adjusted_return_uses_only_that_version_s_own_sessions(
     rows = r.json()["periods"][0]
     allm = {x["sid"]: x for x in rows.get("ranked", []) + rows.get("not_ranked", [])}
     v1 = allm["s|v1"]
-    assert v1["risk_adjusted_days"] == 6 and v1["risk_adjusted_basis"].startswith("every session")  # before: 16 (the other version's sessions as zeros)
+    assert v1["risk_adjusted_days"] == 6 and v1["risk_adjusted_basis"].startswith("days with trades and the no-trade sessions")  # before: 16 (the other version's sessions as zeros)

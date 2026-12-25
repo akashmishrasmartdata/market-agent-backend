@@ -26,7 +26,7 @@ from app.tradeintel.shadow import ShadowNotes
 from app.tradeintel.store import MISSING, MemoryStore, MongoStore
 from app.trading import opt_strats, opt_trial as O
 
-from .conftest import KEY, run
+from .conftest import KEY, confirmed, run
 from .test_opt_trial import DAY, F0, FakeFeed, _BuyCall, daily_rows, ep, history, run_day, session, trial_with
 from .test_tradeintel import SID, cfg, run_both, setup
 
@@ -269,7 +269,7 @@ def test_a_snapshot_taken_after_a_slow_flush_is_known_only_after_that_flush():
 def test_a_dataset_row_leaves_out_each_feature_group_read_after_its_decision():
     base = {"sid": "s", "day": D_, "open": False, "result": "WIN", "market_complete": True, "net": 5.0, "entry_at": 1000.0, "decision_at": 999.0,
             "exit_at": 1100.0, "outcome_available_at": 1100.0, "m_snapshot_id": "a", "m_at": 900.0, "m_available_at": 950.0, "c_spread_pct": 1.2}
-    rows = [{**base, "trade_id": "ok", "c_available_at": 990.0}, {**base, "trade_id": "late_chain", "c_available_at": 1001.0}]
+    rows = [confirmed({**base, "trade_id": "ok", "c_available_at": 990.0}), confirmed({**base, "trade_id": "late_chain", "c_available_at": 1001.0})]
     ds = A.dataset(rows, embargo_days=0)
     by = {r["trade_id"]: r for r in ds["rows"]}
     assert by["ok"]["pit_features"]["contract"] == "verified" and by["ok"]["c_spread_pct"] == 1.2
@@ -284,6 +284,7 @@ def test_training_defaults_leave_out_unverified_and_manual_trades_and_fill_time_
     rows = [{**base, "trade_id": "ok", "m_snapshot_id": "a", "m_at": 900.0, "m_available_at": 950.0},
             {**base, "trade_id": "v1", "m_snapshot_id": "c", "m_at": 900.0},
             {**base, "trade_id": "manual", "m_snapshot_id": "f", "m_at": 900.0, "m_available_at": 910.0, "manual": True}]
+    rows = [confirmed(r) for r in rows]  # each outcome confirmed at its exit (Phase 3.2)
     ds = A.dataset(rows, embargo_days=0)
     assert [r["trade_id"] for r in ds["rows"]] == ["ok"]
     assert "net_delta" not in ds["features"] and "rr_planned" not in ds["features"]  # known only at the fill
@@ -396,7 +397,7 @@ def _rows(n, sid="s", start=1, net=lambda i: 10.0 if i % 3 else -8.0, **kw):
         out.append({"trade_id": f"{sid}{i}", "sid": sid, "day": d, "open": False, "net": net(i), "result": "WIN" if net(i) > 0 else "LOSS",
                     "entry_at": at, "exit_at": at + 600, "decision_at": at - 1, "m_snapshot_id": f"m{i}", "m_at": at - 60, "m_available_at": at - 50,
                     "market_complete": True, "charges": 40.0, "r_volatility": "high" if i % 2 else "low", "version_id": "v1", "book_id": f"{sid}:b", **kw})
-    return out
+    return [confirmed(r) for r in out]  # each outcome confirmed at its exit (Phase 3.2)
 
 
 def test_freezing_keeps_the_exact_rows_once_and_a_tampered_chunk_is_caught(monkeypatch):

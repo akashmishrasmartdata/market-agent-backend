@@ -281,6 +281,71 @@ def _i(x: Any) -> int:
         return 0
 
 
+_DAY_FORMATS = ("%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y", "%d%b%Y", "%d-%b-%y", "%d %b %y", "%Y/%m/%d", "%d-%B-%Y", "%d %B %Y")
+
+
+def parse_day(x: Any) -> Optional[date]:
+    """A day as Upstox writes it in its reports (2026-08-14, 14-08-2026, 14-AUG-2026, 2026-08-14T00:00:00 …); None if not a day."""
+    if x is None or x == "":
+        return None
+    if isinstance(x, datetime):
+        return x.date()
+    if isinstance(x, date):
+        return x
+    s = str(x).strip()
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        pass
+    for fmt in _DAY_FORMATS:
+        try:
+            return datetime.strptime(s.title() if "%b" in fmt or "%B" in fmt else s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def fy_chunks(start: date, end: date) -> List[tuple]:
+    """The range cut at India's financial years (1 April – 31 March), as Upstox's P&L statement wants them:
+    [(from, to, "2526"), …] where "2526" is the year 2025-26."""
+    out, d = [], start
+    while d <= end:
+        y = d.year if d.month >= 4 else d.year - 1
+        e = min(end, date(y + 1, 3, 31))
+        out.append((d, e, f"{y % 100:02d}{(y + 1) % 100:02d}"))
+        d = e + timedelta(days=1)
+    return out
+
+
+HIST_PAGE = 500  # trades asked for per page of the trade list
+HIST_MAX_PAGES = 60  # 30,000 trades per segment and range at most
+PNL_HEADERS = {"Api-Version": "2.0"}  # Upstox's P&L statement calls name the API version
+CHARGE_KEYS = ("total", "brokerage", "gst", "stt", "stamp_duty", "transaction", "clearing", "others", "sebi_turnover", "demat_transaction")
+
+
+def _iso_day(x: Any) -> Optional[str]:
+    d = parse_day(x)
+    return d.isoformat() if d else (str(x) if x not in (None, "") else None)
+
+
+def _trade_row(t: dict, segment: str) -> dict:
+    """One fill from Upstox's trade list (the contract's strike, expiry and CE / PE kept for options)."""
+    return {"day": _iso_day(t.get("trade_date")), "symbol": t.get("symbol") or t.get("scrip_name"), "scrip_name": t.get("scrip_name"),
+            "isin": t.get("isin"), "exchange": t.get("exchange"), "side": str(t.get("transaction_type") or "").lower(),
+            "qty": _i(t.get("quantity")), "price": _f(t.get("price")), "amount": _f(t.get("amount")), "trade_id": t.get("trade_id"),
+            "segment": t.get("segment") or segment, "asked_segment": segment, "option_type": t.get("option_type") or None,
+            "strike": _f(t.get("strike_price")) or None, "expiry": _iso_day(t.get("expiry")), "instrument_key": t.get("instrument_token") or None}
+
+
+def _report_row(r: dict, segment: str) -> dict:
+    """One line of Upstox's P&L statement: a quantity bought and sold, with each side's day and average."""
+    buy, sell = _f(r.get("buy_amount")), _f(r.get("sell_amount"))
+    return {"name": r.get("scrip_name"), "isin": r.get("isin"), "type": r.get("trade_type"), "segment": segment, "qty": _f(r.get("quantity")),
+            "buy_date": _iso_day(r.get("buy_date")), "buy_avg": _f(r.get("buy_average")), "buy_amount": buy,
+            "sell_date": _iso_day(r.get("sell_date")), "sell_avg": _f(r.get("sell_average")), "sell_amount": sell,
+            "pnl": round(sell - buy, 2) if buy is not None and sell is not None else None}
+
+
 class Account:
     """Reads the account with the access token (works with real orders off: it never writes)."""
 
@@ -291,9 +356,13 @@ class Account:
         self.transport = transport or TRANSPORT
 
     async def get(self, path: str, params: Optional[dict] = None) -> Any:
-        headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
+        return (await self.get_body(path, params)).get("data")
+
+    async def get_body(self, path: str, params: Optional[dict] = None, extra_headers: Optional[dict] = None) -> dict:
+        """Upstox's whole answer (data plus its page counts)."""
+        headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json", **(extra_headers or {})}
         try:
-            async with httpx.AsyncClient(base_url=config.UPSTOX_API_BASE, headers=headers, timeout=15.0, transport=self.transport) as c:
+            async with httpx.AsyncClient(base_url=config.UPSTOX_API_BASE, headers=headers, timeout=20.0, transport=self.transport) as c:
                 r = await c.get(path, params=params)
         except httpx.HTTPError as exc:
             raise AccountError(f"Upstox could not be reached ({type(exc).__name__}). Try again in a minute.", 502) from exc
@@ -301,9 +370,15 @@ class Account:
             raise AccountError("Upstox says the sign-in is no longer valid: press Connect Upstox and sign in again.", 409)
         if r.status_code == 423 or "UDAPI100072" in r.text:
             raise AccountError("Upstox does not show funds between midnight and 5:30 IST (its daily maintenance). Try after 5:30.", 503)
+        if r.status_code == 429:
+            raise AccountError("Upstox is getting too many requests right now. Try again in a minute.", 503)
         if r.status_code >= 400:
             raise AccountError(f"Upstox answered: {_upstox_message(r)}", 502)
-        return r.json().get("data")
+        try:
+            body = r.json()
+        except ValueError as exc:
+            raise AccountError("Upstox sent an answer that is not JSON. Try again in a minute.", 502) from exc
+        return body if isinstance(body, dict) else {"data": body}
 
     async def profile(self) -> dict:
         d = await self.get("/v2/user/profile") or {}
@@ -361,16 +436,55 @@ class Account:
 
     async def history(self, start: date, end: date, segment: str = "EQ") -> List[dict]:
         """Earlier days' trades (Upstox keeps the last 3 financial years)."""
+        return (await self.trades_between(start, end, segment))["rows"]
+
+    async def trades_between(self, start: date, end: date, segment: str = "EQ", max_pages: int = HIST_MAX_PAGES) -> dict:
+        """Every trade of one segment between two days, page by page (Upstox's trade list): {"rows", "truncated"}.
+        Asked one financial year at a time, so a long range never goes over what one call may ask for."""
         out: List[dict] = []
-        for page in range(1, 11):
-            headers_page = {"segment": segment, "start_date": start.isoformat(), "end_date": end.isoformat(), "page_number": page, "page_size": 500}
-            rows = await self.get("/v2/charges/historical-trades", headers_page) or []
-            out += [{"day": t.get("trade_date"), "symbol": t.get("symbol") or t.get("scrip_name"), "isin": t.get("isin"),
-                     "exchange": t.get("exchange"), "side": str(t.get("transaction_type") or "").lower(), "qty": _i(t.get("quantity")),
-                     "price": _f(t.get("price")), "amount": _f(t.get("amount")), "trade_id": t.get("trade_id"), "segment": t.get("segment")} for t in rows]
-            if len(rows) < 500:
-                break
-        return sorted(out, key=lambda t: str(t.get("day") or ""), reverse=True)
+        truncated = False
+        for a, b, _fy in fy_chunks(start, end):
+            for page in range(1, max_pages + 1):
+                params = {"segment": segment, "start_date": a.isoformat(), "end_date": b.isoformat(), "page_number": page, "page_size": HIST_PAGE}
+                body = await self.get_body("/v2/charges/historical-trades", params)
+                rows = body.get("data") or []
+                out += [_trade_row(t, segment) for t in rows if isinstance(t, dict)]
+                total_pages = _i(((body.get("meta_data") or {}).get("page") or {}).get("total_pages"))
+                if (total_pages and page >= total_pages) or (not total_pages and len(rows) < HIST_PAGE) or not rows:
+                    break
+            else:
+                truncated = True
+        return {"rows": sorted(out, key=lambda t: (str(t.get("day") or ""), str(t.get("trade_id") or "")), reverse=True), "truncated": truncated}
+
+    async def pnl_report(self, start: date, end: date, segment: str = "EQ") -> List[dict]:
+        """Upstox's own P&L statement (each closed buy-sell pair with its dates and averages), one financial year at a time."""
+        out: List[dict] = []
+        for a, b, fy in fy_chunks(start, end):
+            params = {"segment": segment, "financial_year": fy, "from_date": a.strftime("%d-%m-%Y"), "to_date": b.strftime("%d-%m-%Y")}
+            meta = (await self.get_body("/v2/trade/profit-loss/metadata", params, PNL_HEADERS)).get("data") or {}
+            count, size = _i(meta.get("trades_count")), _i(meta.get("page_size_limit")) or 1000
+            if not count:
+                continue
+            for page in range(1, min(50, -(-count // size)) + 1):
+                rows = (await self.get_body("/v2/trade/profit-loss/data", {**params, "page_number": page, "page_size": size}, PNL_HEADERS)).get("data") or []
+                out += [_report_row(r, segment) for r in rows if isinstance(r, dict)]
+                if len(rows) < size:
+                    break
+        return out
+
+    async def charges(self, start: date, end: date, segment: str = "EQ") -> Dict[str, float]:
+        """What the trades cost (brokerage, taxes, exchange charges), as totals for the range."""
+        total = {k: 0.0 for k in CHARGE_KEYS}
+        for a, b, fy in fy_chunks(start, end):
+            params = {"segment": segment, "financial_year": fy, "from_date": a.strftime("%d-%m-%Y"), "to_date": b.strftime("%d-%m-%Y")}
+            d = (await self.get_body("/v2/trade/profit-loss/charges", params, PNL_HEADERS)).get("data") or {}
+            br = d.get("charges_breakdown") or {}
+            taxes, other = br.get("taxes") or {}, br.get("charges") or {}
+            got = {"total": br.get("total"), "brokerage": br.get("brokerage"), **{k: taxes.get(k) for k in ("gst", "stt", "stamp_duty")},
+                   **{k: other.get(k) for k in ("transaction", "clearing", "others", "sebi_turnover", "demat_transaction")}}
+            for k, v in got.items():
+                total[k] += _f(v) or 0.0
+        return {k: round(v, 2) for k, v in total.items()}
 
     async def summary(self) -> dict:
         """Funds, holdings and positions together; a part that fails says why and the rest still shows."""

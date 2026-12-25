@@ -16,6 +16,7 @@ from app.tradeintel import analytics as A, archive as AR, features as F, researc
 from app.tradeintel.durable import CRITICAL
 from app.tradeintel.store import RAW, MemoryStore
 
+from .conftest import confirmed
 from .test_opt_trial import DAY, ep
 
 
@@ -89,7 +90,7 @@ def test_the_retrospective_day_is_never_a_feature():
     assert not [k for k in A.FEATURES if "retro" in k] and not [k for k in A.CATEGORIES if "retro" in k]
     row = {"trade_id": "t", "day": DAY.isoformat(), "open": False, "net": 10.0, "result": "WIN", "entry_at": ep(DAY, 10, 0), "m_snapshot_id": "m",
            "m_at": ep(DAY, 9, 59, 30), "m_available_at": ep(DAY, 9, 59, 35), "retro_day": retro, "retro_direction": "bullish"}
-    ds = A.dataset([row])
+    ds = A.dataset([confirmed(row)])
     assert not [k for k in ds["rows"][0] if "retro" in k]
 
 
@@ -114,7 +115,7 @@ def trow(i, day, entry, exit_, net, sid="s", **kw):
     r = {"trade_id": f"t{i}", "sid": sid, "day": day, "open": False, "net": net, "result": "WIN" if net > 0 else "LOSS", "entry_at": entry,
          "exit_at": exit_, "m_snapshot_id": f"m{i}", "m_at": entry - 30, "m_available_at": entry - 25, "m_regime": "sideways", "market_complete": True}
     r.update(kw)
-    return r
+    return confirmed(r)  # its outcome confirmed in the database at its exit (Phase 3.2: a strict dataset needs that)
 
 
 def test_the_strategy_s_history_counts_only_trades_closed_before_the_entry():

@@ -533,12 +533,15 @@ class Trader:
             closed = (await s.execute(select(T).where(*mine, T.status == "closed", T.exit_time >= start, T.exit_time < end)
                                       .order_by(T.exit_time))).scalars().all()
             entries = int((await s.execute(select(func.count()).select_from(T).where(*mine, T.entry_time >= start, T.entry_time < end))).scalar_one() or 0)
+        # A state saved before this check existed (no 'streak_from' until its next day starts) may hide an owner's resume
+        # earlier today: its losses in a row stand as saved; the cool-downs and the day's trades are still checked.
+        known = "streak_from" in self.state
         since = self.state.get("streak_from")
         run, last = 0, {}
         for t in closed:
             at = db.aware(t.exit_time).timestamp()
             loss = float(t.net or 0.0) < 0
-            if since is None or at > float(since):
+            if known and (since is None or at > float(since)):
                 run = run + 1 if loss else 0  # as _book_close counts them: a loss adds one, anything else starts again
             if loss:
                 last[t.underlying] = max(last.get(t.underlying, 0.0), at)

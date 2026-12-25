@@ -24,7 +24,7 @@ from app.tradeintel.recorder import Recorder, Settings
 from app.tradeintel.store import RAW, MemoryStore, MongoStore
 from app.trading import opt_trial as O
 
-from .conftest import KEY, run
+from .conftest import KEY, confirmed, run
 from .test_opt_trial import DAY, F0, FakeFeed, LeaseCache, daily_rows, ep, history, session
 
 SID = "opt-straddle-920-sl25"  # sells the ATM straddle at 09:20, out by 15:15
@@ -569,9 +569,9 @@ def test_a_refused_critical_record_is_kept_whole_in_its_write_failed_row():
 
 
 def _row(i: int, day: str, net: float, regime: str, vix: float, at: float = 0.0) -> dict:
-    return {"trade_id": f"t{i}", "sid": "s", "strategy_name": "S", "day": day, "open": False, "net": net, "result": "WIN" if net > 25 else "LOSS",
+    return confirmed({"trade_id": f"t{i}", "sid": "s", "strategy_name": "S", "day": day, "open": False, "net": net, "result": "WIN" if net > 25 else "LOSS",
             "return_pct": net / 1000, "entry_at": at, "entry_time": "09:20:00", "weekday": "Monday", "days_to_expiry": 3,
-            "m_snapshot_id": f"m{i}", "m_at": at - 30, "m_available_at": at - 25, "m_regime": regime, "m_vix": vix}
+            "m_snapshot_id": f"m{i}", "m_at": at - 30, "m_available_at": at - 25, "m_regime": regime, "m_vix": vix})
 
 
 def test_results_by_market_condition_show_counts_and_draw_no_conclusion_from_few():
@@ -590,7 +590,8 @@ def test_the_dataset_is_point_in_time_split_by_day_with_an_embargo_and_says_insu
     rows[5]["m_available_at"] = rows[5]["entry_at"] + 61
     rows[7]["m_snapshot_id"] = None
     ds = A.dataset(rows, 0.6, 0.2, 1)
-    assert ds["left_out"] == {"snapshot_after_decision": ["t5"], "no_snapshot": ["t7"], "pit_unverified_v1": [], "not_normal": []}
+    assert ds["left_out"] == {"snapshot_after_decision": ["t5"], "no_snapshot": ["t7"], "pit_unverified_v1": [], "label_availability_unknown": [],
+                              "not_normal": []}
     sp = ds["splits"]
     assert sp["train"]["to"] < sp["valid"]["from"] and sp["valid"]["to"] < sp["test"]["from"] and len(ds["embargoed_days"]) == 2
     assert {r["split"] for r in ds["rows"]} == {"train", "valid", "test"} and all("y_net" in r and "m_vix" in r for r in ds["rows"])

@@ -23,6 +23,7 @@ from app.tradeintel.shadow import ShadowNotes
 from app.tradeintel.store import RAW, MemoryStore
 from app.trading import opt_trial as O
 
+from .conftest import confirmed
 from .test_opt_trial import DAY, ep
 from .test_tradeintel import ID, SID, UID, a_day, cfg, run_both, setup
 
@@ -90,6 +91,7 @@ def test_the_dataset_leaves_out_a_snapshot_completed_after_the_decision():
         {**base, "trade_id": "manual", "net": -5.0, "entry_at": 1000.0, "exit_at": 1100.0, "m_snapshot_id": "f", "m_at": 900.0, "m_available_at": 910.0,
          "manual": True},
     ]
+    rows = [confirmed(r) for r in rows]  # each outcome confirmed at its exit (Phase 3.2)
     assert [A.pit_state(r) for r in rows] == ["verified", "after_decision", "unverified_v1", "after_decision", "verified"]
     ds = A.dataset(rows, embargo_days=0, pit_strict=False, normal_only=False)  # research: every trade
     kept = {r["trade_id"]: r["pit"] for r in ds["rows"]}
@@ -376,6 +378,7 @@ def test_a_frozen_split_keeps_its_trades_in_their_parts_and_puts_newer_ones_apar
     rows = [{"trade_id": f"t{i}", "sid": "s", "day": d, "open": False, "net": 1.0, "result": "WIN", "entry_at": 1e9 + i * 86400,
              "exit_at": 1e9 + i * 86400 + 60, "m_snapshot_id": f"m{i}", "m_at": 1e9 + i * 86400 - 60, "m_available_at": 1e9 + i * 86400 - 50,
              "market_complete": True} for i, d in enumerate(days)]
+    rows = [confirmed(r) for r in rows]  # each outcome confirmed at its exit (Phase 3.2)
     ds = A.dataset(rows[:8], embargo_days=0)
     kept = A.dataset_meta(ds, {})
     again = A.dataset(rows, embargo_days=0, frozen=kept["split_of"])

@@ -137,6 +137,21 @@ def test_spilled_records_held_in_memory_are_read_back_never_counted_lost(tmp_pat
     rec.wal.close()
 
 
+def test_a_line_on_its_way_to_the_wal_writer_is_not_a_wal_failure(tmp_path):
+    # found by the candidate's full run: the status read while the writer thread held a fresh line made a false
+    # wal_unavailable row (a recorder-down kind: the day's sessions became downtime)
+    rec = Recorder(None, MemoryStore(), None, settings=cfg(spool_dir=str(tmp_path)))
+    real = rec.wal.status
+    rec.wal.status = lambda: {**real(), "on": True, "failed_since": None, "held": 3, "missing": 0}
+    rec._wal_watch(time.time())
+    assert not [it for it in rec._q if it[1] == "data_quality_events"]  # before: a wal_unavailable row
+    rec.wal.status = lambda: {**real(), "on": True, "failed_since": time.time(), "held": 3, "missing": 0}  # the disk refused them
+    rec._wal_watch(time.time())
+    assert [it[2]["kind"] for it in rec._q if it[1] == "data_quality_events"] == ["wal_unavailable"]
+    rec.wal.status = real
+    rec.wal.close()
+
+
 # --- P0 3: revisions --------------------------------------------------------------------------------------------------
 
 

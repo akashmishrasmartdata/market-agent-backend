@@ -1104,6 +1104,41 @@ trader or the autonomous engine.
       old weight name is still read), win-rate intervals by session bootstrap, completeness counts (complete /
       incomplete / unknown), the mark-to-market drawdown per book, a version's risk-adjusted return over its own
       sessions, and the report's switched-on sessions without a trade split into no-trade, downtime and missing data.
+  - **Phase 3.2 corrections** (the review of TradeIntel-Review-4; no strategy rule, stop, target, sizing or risk
+    limit changed; tests in `tests/test_tradeintel_p32.py`, `tests/test_opt_trial_p32.py`, `tests/test_p0_engine_safety.py`):
+    - The WAL never says "durable" while a record it had no room for (past `WAL_HELD_MAX`) is not in the database:
+      `sync()`, `close()` and `ok` stay False and the status shows `missing` until the database acks it, so a claimed
+      dead log is kept. Spilled records are read back from the disk or from the lines held in memory (`read_back`);
+      one in neither is waited for, never counted lost. A line only on its way to the writer thread is no WAL failure
+      (it made a false `wal_unavailable` row, and so a downtime day, under load).
+    - A newer write of the same value moves the field's revision; a whole trade (or hypothetical trade) record keeps
+      every field merged after it at a newer revision (signal and snapshot references), and sets its own at its
+      revision (`records.revision_kept`).
+    - Outcome versions: each distinct outcome of a closed trade (net, gross, charges, exit, result and the manual /
+      rebuilt / unresolved / incomplete marks) is `outcome_versions["n"]`, with `written_at` and `available_at`
+      stamped only after its write is committed (a lost confirmation is redone at the day's close, later, never
+      earlier). A strategy's history at a decision uses the version known then (`analytics.outcome_known`): a later
+      correction never enters an earlier decision. Strict datasets (`pit_strict`, the default) leave out a row whose
+      label availability is not confirmed (`left_out.label_availability_unknown`, records from before versions
+      included) and purge by the label's own version (`label_available_at`, no exit-time fallback); contracts whose
+      chain time is unknown are left empty; unresolved exits are their own `kind=unresolved`, never normal.
+      `DATASET_VERSION` 6.
+    - Reconciliation compares each closed trade's net, gross, charges and each leg's entry and exit with its book;
+      a record that differs is written again from the book, marked `corrected`, its earlier figures kept as the
+      earlier outcome version.
+    - Research: a switched-on session with no look or no availability recorded is `unknown` (never no-trade); every
+      period of the report is classified, those without trades too; the ranking's and matrix's drawdown is per book
+      (the worst book; `max_drawdown_basis`); the risk-adjusted return counts only trade days and watched no-trade
+      sessions (downtime, missing-data and unknown sessions are not zero-return days).
+    - The NIFTY options trial: a fill is checked just before each leg against the lease, the trial's window, the
+      strategy's own last entry minute (read from its own rules: `opt_trial.last_entry_min`), the futures' age and the
+      leg's quote age; a passed window refuses the entry (final, OUTSIDE_ENTRY_WINDOW), and a failure after a leg was
+      filled closes the filled legs through the existing incomplete-entry procedure. Books changed by the exits are
+      written (fenced) before any entry waits, and a trade's execution records reach the recorder only after its book's
+      write succeeded (dropped and counted in `executions_not_committed` when the lease was lost).
+    - The autonomous trader: an open position's save is one conditional update (only while its record is open), later
+      writes to a closed record are compare-and-swaps, and after a restart the day's losses in a row, each stock's last
+      loss and the day's entries are rebuilt from the records (never looser than the state saved).
 - **Storage.** Measured on a test session (indicators every 15 minutes), as uncompressed JSON:
   - about 6.2 MB a session of market data, the features and regimes (0.46 MB) included;
   - plus about 1.9 KB a minute for each open 2-leg trade's premium marks (looks every 5 s), which is about 0.65 MB for

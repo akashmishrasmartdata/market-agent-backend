@@ -507,6 +507,9 @@ def test_a_restart_after_a_close_written_but_never_booked_restores_the_days_risk
     assert saved["consecutive_losses"] == 2 and set(saved["last_loss_at"]) == {"AAA", "BBB"}  # what the crash left in the saved state
     assert all(t.status == "closed" and t.net < 0 for t in rows.values())
     assert nxt.realized == pytest.approx(sum(t.net for t in rows.values()), abs=1e-6)  # realized P&L rebuilt exactly from the closed records
+    # the daily loss and drawdown checks read that equity against the saved day start and peak: all three losses count
+    assert book.equity == pytest.approx(nxt.cfg.risk.capital + sum(t.net for t in rows.values()), abs=1e-6)
+    assert book.day_start_equity == saved["day_start_equity"] and book.peak_equity >= saved["peak_equity"]
     lost_at = db.aware(rows["t-3"].exit_time).timestamp()
     assert book.consecutive_losses == 3  # the 3rd loss in a row counted again from its record
     assert book.last_loss_at["CCC"] == pytest.approx(lost_at, abs=0.001) and book.last_loss_at["AAA"] == saved["last_loss_at"]["AAA"]
@@ -540,9 +543,10 @@ def test_a_restart_counts_an_entry_written_before_the_process_died_in_the_days_t
     assert not _named(check, "Trades today")["ok"]  # the day's limit (2) holds after the restart
 
 
-def test_a_restart_keeps_the_owners_resume_after_losses_in_a_row():
-    """Coverage (passes before and after): the rebuild from the records never undoes the owner's resume, which counts
-    losses in a row again from then."""
+@pytest.mark.parametrize("saved_by", ["this-code", "older-code"])
+def test_a_restart_keeps_the_owners_resume_after_losses_in_a_row(saved_by):
+    """Coverage (passes before and after): the check against the records never undoes the owner's resume, which counts
+    losses in a row again from then; nor does it for a state saved by the code before it (no 'streak_from' kept)."""
 
     async def go():
         sid = await _strategy()
@@ -564,6 +568,8 @@ def test_a_restart_keeps_the_owners_resume_after_losses_in_a_row():
         p = tr.positions["t-4"]
         assert await tr.close(p, "stop", t0 + 240, {}, level=p.cur_stop)  # one more loss after the resume
         saved = copy.deepcopy(tr.state)
+        if saved_by == "older-code":
+            saved.pop("streak_from", None)
         nxt = _trader(sid=sid)
         nxt.state = copy.deepcopy(saved)
         nxt.view.advance(t0 + 300)
